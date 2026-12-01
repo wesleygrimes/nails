@@ -34,6 +34,8 @@ serde_yaml = "0.9"
 sha2 = "0.11"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "fs"] }
 tokio-tungstenite = { version = "0.30.0", optional = true }
+tower = { version = "0.5.3", default-features = false, features = ["util"] }
+tower-http = { version = "0.7.1", default-features = false, features = ["fs"] }
 
 [features]
 # `SystemTest`: browser tests through headless Chrome. Apps turn it on in
