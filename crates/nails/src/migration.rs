@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use crate::db::{Connection, Dialect, Row, ToValue};
+use crate::db::{Config, Connection, Dialect, Row, ToValue};
 use crate::error::{Error, Result};
 use crate::record::with_connection;
 
@@ -472,23 +472,71 @@ fn run(migration: &Migration, direction_up: bool) -> Result<()> {
 
 /// `bin/rails db:migrate`
 pub fn migrate(migrations: &[Migration]) -> Result<()> {
-    let applied = applied_versions()?;
-    let mut pending: Vec<&Migration> = migrations.iter().filter(|m| !applied.iter().any(|v| v == m.version)).collect();
-    pending.sort_by_key(|m| m.version);
-    for m in pending {
-        run(m, true)?;
-    }
-    Ok(())
+    with_migration_lock(|| {
+        let applied = applied_versions()?;
+        let mut pending: Vec<&Migration> = migrations.iter().filter(|m| !applied.iter().any(|v| v == m.version)).collect();
+        pending.sort_by_key(|m| m.version);
+        for m in pending {
+            run(m, true)?;
+        }
+        Ok(())
+    })
 }
 
 /// `bin/rails db:rollback STEP=n`
 pub fn rollback(migrations: &[Migration], steps: usize) -> Result<()> {
-    let applied = applied_versions()?;
-    for version in applied.iter().rev().take(steps) {
-        let m = migrations.iter().find(|m| m.version == version).ok_or_else(|| Error::Other(format!("No migration with version {version}")))?;
-        run(m, false)?;
+    with_migration_lock(|| {
+        let applied = applied_versions()?;
+        for version in applied.iter().rev().take(steps) {
+            let m = migrations.iter().find(|m| m.version == version).ok_or_else(|| Error::Other(format!("No migration with version {version}")))?;
+            run(m, false)?;
+        }
+        Ok(())
+    })
+}
+
+/// Holds a lock across a whole migrate or rollback, so app servers booting
+/// together don't apply the same migration twice. Postgres takes a session
+/// advisory lock keyed like Rails', but waits for it rather than raising
+/// `ConcurrentMigrationError`: a second container's `db:prepare` then finds
+/// nothing pending instead of failing the boot. SQLite locks a file beside
+/// the database; a `:memory:` database is private to its connection.
+fn with_migration_lock<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    match crate::record::database_config() {
+        Some(Config::Postgres(_)) => {
+            let key = with_connection(|c| {
+                let key = advisory_lock_key(&c.query_row::<String>("SELECT current_database()", &[])?);
+                c.execute("SELECT pg_advisory_lock(?)", &[key.to_value()])?;
+                Ok(key)
+            })?;
+            let result = f();
+            let unlocked = with_connection(|c| c.execute("SELECT pg_advisory_unlock(?)", &[key.to_value()]));
+            let value = result?;
+            unlocked?;
+            Ok(value)
+        }
+        Some(Config::Sqlite(path)) if path.as_os_str() != ":memory:" => {
+            let mut lock_path = path.clone().into_os_string();
+            lock_path.push(".migrate.lock");
+            let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(lock_path)?;
+            file.lock()?;
+            f()
+        }
+        _ => f(),
     }
-    Ok(())
+}
+
+/// `ActiveRecord::Migrator#generate_migrator_advisory_lock_id`.
+fn advisory_lock_key(database: &str) -> i64 {
+    const MIGRATOR_SALT: i64 = 2053462845;
+    let mut crc = !0u32;
+    for &byte in database.as_bytes() {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+        }
+    }
+    MIGRATOR_SALT * i64::from(!crc)
 }
 
 /// `bin/rails db:migrate:status`
@@ -524,4 +572,14 @@ pub fn dump_schema(path: &std::path::Path) -> Result<()> {
     }
     std::fs::write(path, out)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn advisory_lock_key_matches_rails() {
+        assert_eq!(advisory_lock_key("nails_test"), 1472907414662105310);
+    }
 }

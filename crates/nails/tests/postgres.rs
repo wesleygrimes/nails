@@ -121,7 +121,14 @@ fn postgres() {
     nails::record::establish(config);
     assert_eq!(with_connection(|c| Ok(c.dialect())).unwrap(), Dialect::Postgres);
 
-    migration::migrate(&migrations()).unwrap();
+    // Servers booting together each migrate; the advisory lock makes the
+    // others wait, then find nothing pending.
+    std::thread::scope(|s| {
+        let runs: Vec<_> = (0..4).map(|_| s.spawn(|| migration::migrate(&migrations()))).collect();
+        for run in runs {
+            run.join().unwrap().unwrap();
+        }
+    });
     assert_eq!(migration::applied_versions().unwrap(), ["1", "2", "3"]);
     let columns = with_connection(|c| c.columns("posts")).unwrap();
     assert_eq!(columns, ["id", "title", "published", "rating", "views", "publish_on", "created_at", "updated_at"]);
