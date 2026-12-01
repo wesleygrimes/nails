@@ -378,6 +378,28 @@ Generators: `scaffold`, `model`, `migration`, `controller`, `job`, `mailer`,
 `script` and `system_test`. Field types: `string`, `text`, `integer`, `float`,
 `decimal`, `boolean`, `date`, `datetime` and `references`.
 
+## How Nails compares
+
+**[Loco](https://loco.rs)** is also a Rails-inspired Rust framework, with a
+CLI, generators, workers and mailers. The differences:
+
+- Loco app code is async. In Nails, models and controllers are plain
+  synchronous functions, like Rails.
+- Loco uses SeaORM, with entity files and SeaORM's query API. Nails has its
+  own Active Record layer: `Post::find`, `has_many`, `through`, polymorphic
+  associations, callbacks and `includes`.
+- Loco is shaped by Rails but has its own layout and names. Nails copies Rails
+  as closely as Rust allows: the same app layout, generators, `db:` tasks,
+  fixtures, `assert_select`, system tests, credentials, `console` and
+  `dbconsole`.
+- Loco is older, with releases and a community. Nails is new.
+
+**[Rust on Nails](https://rust-on-nails.com)** has a similar name but is a
+guide and starter template for a full-stack Rust architecture (axum, Postgres,
+typed SQL, migrations, deployment). It isn't a framework and has no
+generators or ORM. You assemble the pieces yourself. The two projects aren't
+related.
+
 ## Workspace layout
 
 ```text
