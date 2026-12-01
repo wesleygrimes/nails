@@ -19,7 +19,7 @@ pub use config::Config;
 
 /// One SQL value. Timestamps and booleans keep their type here, so a backend
 /// with strict types can bind them as such.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Value {
     Null,
     Integer(i64),
@@ -255,6 +255,10 @@ pub struct Row {
 }
 
 impl Row {
+    pub(crate) fn new(columns: Vec<String>, values: Vec<Value>) -> Self {
+        Self { columns: columns.into(), values }
+    }
+
     pub fn get<T: FromValue>(&self, column: &str) -> Result<T> {
         let i = self.columns.iter().position(|c| c == column).ok_or_else(|| Error::Database(format!("no column named {column:?} in the result")))?;
         T::from_value(&self.values[i]).map_err(|e| Error::Database(format!("column {column:?}: {e}")))

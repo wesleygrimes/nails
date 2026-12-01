@@ -97,7 +97,7 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | `bin/rails runner "Post.count"` | `nails runner 'Post::count()?'` |
 | `bin/rails generate authentication` | `nails g authentication`, then `require_authentication(c)` in a controller's `before_action` and `Current::user(c)` (no password resets yet) |
 | `bin/rails generate script backfill` | `nails g script backfill` → `nails runner script/backfill.rs` |
-| `bin/rails console` | `nails console` (one expression per line, no saved variables) |
+| `bin/rails console` | `nails console` (one line at a time; `let` variables carry over: records, `Vec`s of records and serde values are saved as they are, anything else runs its `let` again) |
 | `bin/rails dbconsole` | `nails dbconsole` (psql or sqlite3) |
 | `config/credentials.yml.enc` + `master.key` | same files (AES-128-GCM; YAML payload, not Rails-interchangeable) |
 | `bin/rails credentials:edit -e production` | `nails credentials:edit -e production` |

@@ -11,6 +11,8 @@
 
 pub mod app;
 pub mod assoc;
+#[doc(hidden)]
+pub mod console;
 pub mod controller;
 pub mod cookies;
 pub mod credentials;
