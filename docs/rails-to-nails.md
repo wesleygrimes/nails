@@ -51,6 +51,14 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 |---|---|
 | `resources :posts` | `r.resources::<PostsController>("posts")` |
 | `resource :session, only: [:new, :create, :destroy]` | `r.resource_only::<SessionsController>("session", &["new", "create", "destroy"])` |
+| `resources :posts, except: [:destroy]` | `r.resources::<PostsController>("posts").except(&["destroy"])` |
+| `resources :passwords, param: :token` | `r.resources::<PasswordsController>("passwords").param("token")` → `params["token"]` |
+| `resources :posts do resources :comments end` | `r.resources::<PostsController>("posts").draw(\|r\| { r.resources::<CommentsController>("comments"); })` → `/posts/:post_id/comments`, `post_comments_path(post)` |
+| `member { post :publish }`, `collection { get :search }` | inside `.draw`: `r.member(\|r\| { r.post("publish", PostsController::publish); })`, `r.collection(\|r\| { r.get("search", PostsController::search); })` |
+| `namespace :admin do ... end` | `r.namespace("admin", \|r\| { ... })` → `/admin/...`, `admin_` helpers, `Admin::PostsController`, `app/views/admin/posts` |
+| `scope "/v1" do ... end` | `r.scope("/v1", \|r\| { ... })` |
+| `get "/old", to: redirect("/new/%{id}")` | `r.get_redirect("/old", "/new/%{id}")` (301) |
+| `get "/files/*path"` | same pattern; `params["path"]` keeps the slashes |
 | `root "posts#index"` | `r.root(PostsController::index)` |
 | `params.expect(post: [:title, tag_ids: []])`, `post_params[:tag_ids]` | `c.params().expect("post", &["title", "tag_ids[]"])`, `post_params.get_all("tag_ids")` |
 | `before_action :authenticate, only: [:edit]` | `fn before_action(c)` + `c.action_in(&["edit"])` |

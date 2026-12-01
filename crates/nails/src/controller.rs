@@ -375,7 +375,7 @@ impl Ctx {
         Ok(self.redirect(url, 302))
     }
 
-    fn redirect(&mut self, location: &str, status: u16) -> Response {
+    pub(crate) fn redirect(&mut self, location: &str, status: u16) -> Response {
         let origin = if location.starts_with('/') { self.request.base_url() } else { String::new() };
         self.log_lines.push(format!("Redirected to {origin}{location}"));
         Response::redirect(location, status)

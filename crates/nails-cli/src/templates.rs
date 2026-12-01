@@ -1198,7 +1198,7 @@ impl Controller for PasswordsController {
 
     // GET /passwords/:token/edit
     fn edit(c: &mut Ctx) -> Result<Response> {
-        let token = c.params().get("id").unwrap_or_default().to_string();
+        let token = c.params().get("token").unwrap_or_default().to_string();
         if User::find_by_password_reset_token(&token)?.is_none() {
             return invalid_token(c);
         }
@@ -1207,7 +1207,7 @@ impl Controller for PasswordsController {
 
     // PATCH/PUT /passwords/:token
     fn update(c: &mut Ctx) -> Result<Response> {
-        let token = c.params().get("id").unwrap_or_default().to_string();
+        let token = c.params().get("token").unwrap_or_default().to_string();
         let Some(mut user) = User::find_by_password_reset_token(&token)? else {
             return invalid_token(c);
         };

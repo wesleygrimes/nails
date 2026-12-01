@@ -662,7 +662,7 @@ fn process(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
     if format != "html" {
         params.insert("format", format.clone());
     }
-    let wrapper = cruet::to_singular(&route.controller);
+    let wrapper = cruet::to_singular(route.controller.rsplit('/').next().unwrap_or_default());
     if !json_keys.is_empty() && !json_keys.contains(&wrapper) {
         params.wrap(&wrapper, &json_keys);
     }
@@ -679,7 +679,9 @@ fn process(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
     } else {
         "HTML"
     };
-    crate::log(format!("Processing by {}#{} as {accepts}", route.controller_class, route.action));
+    if !route.controller_class.is_empty() {
+        crate::log(format!("Processing by {}#{} as {accepts}", route.controller_class, route.action));
+    }
     if params.iter().any(|(k, _)| k != "authenticity_token" && k != "_method") {
         crate::log(format!("  Parameters: {}", params.inspect()));
     }
@@ -802,12 +804,11 @@ fn routing_error(app: &AppState, verb: &str, path: &str) -> Response {
         .iter()
         .map(|r| {
             format!(
-                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}#{}</td></tr>",
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
                 r.name.clone().map(|n| format!("{n}_path")).unwrap_or_default(),
                 r.verb,
                 h(&r.pattern),
-                r.controller,
-                r.action
+                h(&r.endpoint())
             )
         })
         .collect();
@@ -1077,6 +1078,21 @@ mod tests {
         let cookies: Vec<_> = https.headers.iter().filter(|(k, _)| k == "set-cookie").map(|(_, v)| v).collect();
         assert_eq!(cookies.len(), 2);
         assert!(cookies.iter().all(|c| c.ends_with("; secure")));
+    }
+
+    #[test]
+    fn redirect_routes_are_301s_with_interpolated_params() {
+        let mut routes = Routes::new();
+        routes.get_redirect("/old", "/new");
+        routes.get_redirect("/docs/*path", "/guides/%{path}");
+        let app = Arc::new(app("test", routes));
+        let location = |path: &str| {
+            let response = call(&app, "GET", path, &[], "");
+            assert_eq!(response.status, 301);
+            response.headers.iter().find(|(k, _)| k == "location").map(|(_, v)| v.clone()).unwrap()
+        };
+        assert_eq!(location("/old"), "/new");
+        assert_eq!(location("/docs/a/b%0Ac"), "/guides/a/b%0Ac");
     }
 
     #[test]

@@ -637,7 +637,7 @@ fn authentication(root: &Path) -> Result<(), String> {
     append_line(root, "app/controllers/mod.rs", "pub use passwords_controller::PasswordsController;")?;
     create_file(root, "app/views/passwords/new.html.jinja", a::NEW_PASSWORD)?;
     create_file(root, "app/views/passwords/edit.html.jinja", a::EDIT_PASSWORD)?;
-    add_route(root, "    r.resources_only::<PasswordsController>(\"passwords\", &[\"new\", \"create\", \"edit\", \"update\"]);")?;
+    add_route(root, "    r.resources_only::<PasswordsController>(\"passwords\", &[\"new\", \"create\", \"edit\", \"update\"]).param(\"token\");")?;
 
     ensure_test_setup(root)?;
     create_file(root, "test/fixtures/users.yml", a::USERS_FIXTURE)?;

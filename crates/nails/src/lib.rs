@@ -47,7 +47,7 @@ pub use nails_macros::Model;
 pub use nails_macros::model;
 pub use params::Params;
 pub use record::{Callbacks, Comparison, Errors, Model, Numericality, Relation, ToParam, Validations, transaction};
-pub use routing::Routes;
+pub use routing::{Resources, Routes};
 pub use token::GeneratesTokenFor;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
