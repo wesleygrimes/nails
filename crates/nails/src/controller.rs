@@ -290,7 +290,7 @@ impl Ctx {
     }
 
     pub fn path_with(&self, name: &str, args: &[String]) -> String {
-        self.app.routes.path(name, args).unwrap_or_else(|| panic!("undefined route helper `{name}_path`"))
+        self.app.routes.path(name, args).unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// Implicit render: `app/views/{controller}/{action}.html.jinja` in the

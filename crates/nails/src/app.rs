@@ -605,6 +605,11 @@ fn process(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
         return resp;
     }
 
+    if percent_encoding::percent_decode_str(&path).decode_utf8().is_err() {
+        crate::log("ActionController::BadRequest (Invalid path parameters: Invalid encoding)");
+        return Response::text(400, "Bad Request");
+    }
+
     let Some((route, path_params)) = app.routes.recognize(&verb, &path) else {
         let resp = if request.path == "/" && !app.routes.all().iter().any(|r| r.pattern == "/") {
             Response::html(200, welcome_page())

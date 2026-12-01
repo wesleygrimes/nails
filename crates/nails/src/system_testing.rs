@@ -114,12 +114,12 @@ impl SystemTest {
 
     /// `posts_path` is `t.path("posts")`.
     pub fn path(&self, name: &str) -> String {
-        self.server.app.routes.path(name, &[]).unwrap_or_else(|| panic!("undefined route helper `{name}_path`"))
+        self.server.app.routes.path(name, &[]).unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// `post_path(@post)` is `t.path_for("post", &post)`.
     pub fn path_for(&self, name: &str, record: &impl ToParam) -> String {
-        self.server.app.routes.path(name, &[record.to_param()]).unwrap_or_else(|| panic!("undefined route helper `{name}_path`"))
+        self.server.app.routes.path(name, &[record.to_param()]).unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// `execute_script`: runs JavaScript in the page and returns its value.

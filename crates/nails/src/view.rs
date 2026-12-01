@@ -115,6 +115,10 @@ fn arg_to_param(v: &Value) -> String {
     }
 }
 
+fn route_error(message: String) -> TemplateError {
+    TemplateError::new(ErrorKind::InvalidOperation, message)
+}
+
 /// The template environment. Outside development it is built once, so
 /// templates are read and compiled on first use and then reused.
 fn environment(app: &Arc<AppState>) -> Arc<Environment<'static>> {
@@ -151,7 +155,7 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
                 move |state: &State, args: Rest<Value>, kwargs: Kwargs| -> std::result::Result<String, TemplateError> {
                     let format: Option<String> = kwargs.get("format")?;
                     let args: Vec<String> = args.iter().map(arg_to_param).collect();
-                    let path = app.routes.path(&route, &args).unwrap_or_default();
+                    let path = app.routes.path(&route, &args).map_err(route_error)?;
                     let prefix = if absolute { ViewRequest::from_state(state)?.host.clone() } else { String::new() };
                     Ok(match format {
                         Some(f) => format!("{prefix}{path}.{f}"),
@@ -194,8 +198,8 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
         let persisted = model.get_attr("id").map(|id| id.is_true()).unwrap_or(false);
         let (url, method) = match (url, &scope) {
             (Some(u), _) => (u, method.unwrap_or_else(|| "post".into())),
-            (None, Some(scope)) if persisted => (a.routes.path(scope, &[arg_to_param(&model)]).unwrap_or_default(), method.unwrap_or_else(|| "patch".into())),
-            (None, Some(scope)) => (a.routes.path(&cruet::to_plural(scope), &[]).unwrap_or_default(), method.unwrap_or_else(|| "post".into())),
+            (None, Some(scope)) if persisted => (a.routes.path(scope, &[arg_to_param(&model)]).map_err(route_error)?, method.unwrap_or_else(|| "patch".into())),
+            (None, Some(scope)) => (a.routes.path(&cruet::to_plural(scope), &[]).map_err(route_error)?, method.unwrap_or_else(|| "post".into())),
             (None, None) => return Err(TemplateError::new(ErrorKind::MissingArgument, "form_with needs `url` or `scope`")),
         };
         let request = ViewRequest::from_state(state)?;

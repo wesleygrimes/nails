@@ -4,11 +4,33 @@
 use std::any::type_name;
 use std::sync::Arc;
 
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+
 use crate::controller::{Controller, Ctx, Response, run_action};
 use crate::error::Result;
 
 pub type Handler = Arc<dyn Fn(&mut Ctx) -> Result<Response> + Send + Sync>;
 type Filter = Arc<dyn Fn(&mut Ctx, &dyn Fn(&mut Ctx) -> Result<Response>) -> Result<Response> + Send + Sync>;
+
+/// What Rails' `escape_segment` leaves alone: unreserved, sub-delims, `:` and `@`.
+const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~')
+    .remove(b'!')
+    .remove(b'$')
+    .remove(b'&')
+    .remove(b'\'')
+    .remove(b'(')
+    .remove(b')')
+    .remove(b'*')
+    .remove(b'+')
+    .remove(b',')
+    .remove(b';')
+    .remove(b'=')
+    .remove(b':')
+    .remove(b'@');
 
 #[derive(Clone, Debug, PartialEq)]
 enum Segment {
@@ -47,32 +69,28 @@ impl Route {
             match seg {
                 Segment::Literal(l) if l == part => {}
                 Segment::Literal(_) => return None,
-                Segment::Param(name) => params.push((name.clone(), percent_decode(part))),
+                Segment::Param(name) => params.push((name.clone(), percent_decode_str(part).decode_utf8_lossy().into_owned())),
             }
         }
         Some(params)
     }
 
-    fn generate(&self, args: &[String]) -> String {
+    fn generate(&self, args: &[String]) -> std::result::Result<String, String> {
         let mut args = args.iter();
-        let path: Vec<String> = self
+        let path = self
             .segments
             .iter()
             .map(|s| match s {
-                Segment::Literal(l) => l.clone(),
-                Segment::Param(p) => args.next().cloned().unwrap_or_else(|| format!(":{p}")),
+                Segment::Literal(l) => Ok(l.clone()),
+                Segment::Param(p) => args.next().map(|a| utf8_percent_encode(a, SEGMENT).to_string()).ok_or_else(|| format!("missing argument :{p}")),
             })
-            .collect();
-        format!("/{}", path.join("/"))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(format!("/{}", path.join("/")))
     }
 
     pub fn param_names(&self) -> Vec<&str> {
         self.segments.iter().filter_map(|s| if let Segment::Param(p) = s { Some(p.as_str()) } else { None }).collect()
     }
-}
-
-fn percent_decode(s: &str) -> String {
-    form_urlencoded::parse(format!("x={s}").as_bytes()).next().map(|(_, v)| v.into_owned()).unwrap_or_default()
 }
 
 fn parse_pattern(pattern: &str) -> Vec<Segment> {
@@ -294,14 +312,11 @@ impl Routes {
         self.routes.iter().filter(|r| r.verb == verb).find_map(|r| r.matches(path).map(|p| (r, p)))
     }
 
-    /// True when some other verb would match, for a 404 vs 405-ish message.
-    pub fn path_exists(&self, path: &str) -> bool {
-        self.routes.iter().any(|r| r.matches(path).is_some())
-    }
-
-    /// `post_path(@post)` is `routes.path("post", &["4"])`.
-    pub fn path(&self, name: &str, args: &[String]) -> Option<String> {
-        self.routes.iter().find(|r| r.name.as_deref() == Some(name)).map(|r| r.generate(args))
+    /// `post_path(@post)` is `routes.path("post", &["4"])`. Like Rails'
+    /// `UrlGenerationError`, an unknown name or a missing argument is an error.
+    pub fn path(&self, name: &str, args: &[String]) -> std::result::Result<String, String> {
+        let route = self.routes.iter().find(|r| r.name.as_deref() == Some(name)).ok_or_else(|| format!("undefined route helper `{name}_path`"))?;
+        route.generate(args).map_err(|e| format!("{e} for `{name}_path`"))
     }
 
     pub fn names(&self) -> impl Iterator<Item = &str> {
@@ -349,10 +364,23 @@ mod tests {
         assert_eq!(route.controller, "posts");
         assert_eq!(params, vec![("id".to_string(), "7".to_string())]);
         assert_eq!(r.recognize("DELETE", "/posts/7").unwrap().0.action, "destroy");
-        assert_eq!(r.path("edit_post", &["7".into()]).as_deref(), Some("/posts/7/edit"));
-        assert_eq!(r.path("posts", &[]).as_deref(), Some("/posts"));
-        assert_eq!(r.path("new_post", &[]).as_deref(), Some("/posts/new"));
+        assert_eq!(r.path("edit_post", &["7".into()]).as_deref(), Ok("/posts/7/edit"));
+        assert_eq!(r.path("posts", &[]).as_deref(), Ok("/posts"));
+        assert_eq!(r.path("new_post", &[]).as_deref(), Ok("/posts/new"));
         assert!(r.recognize("GET", "/nope").is_none());
+        assert_eq!(r.path("post", &[]).unwrap_err(), "missing argument :id for `post_path`");
+        assert_eq!(r.path("nope", &[]).unwrap_err(), "undefined route helper `nope_path`");
+    }
+
+    #[test]
+    fn params_round_trip() {
+        let mut r = Routes::new();
+        r.resources::<PostsController>("posts");
+        for id in ["c++", "a b", "a/b", "é", "100%"] {
+            let path = r.path("post", &[id.into()]).unwrap();
+            assert_eq!(r.recognize("GET", &path).unwrap().1, vec![("id".to_string(), id.to_string())], "{path}");
+        }
+        assert_eq!(r.path("post", &["a/b c".into()]).as_deref(), Ok("/posts/a%2Fb%20c"));
     }
 
     #[test]
@@ -367,8 +395,8 @@ mod tests {
         assert!(params.is_empty());
         assert_eq!(r.recognize("GET", "/session/new").unwrap().0.action, "new");
         assert!(r.recognize("GET", "/session").is_none());
-        assert_eq!(r.path("session", &[]).as_deref(), Some("/session"));
-        assert_eq!(r.path("new_session", &[]).as_deref(), Some("/session/new"));
+        assert_eq!(r.path("session", &[]).as_deref(), Ok("/session"));
+        assert_eq!(r.path("new_session", &[]).as_deref(), Ok("/session/new"));
     }
 
     #[test]

@@ -273,12 +273,12 @@ impl IntegrationTest {
 
     /// `posts_path` is `t.path("posts")`.
     pub fn path(&self, name: &str) -> String {
-        self.app.routes.path(name, &[]).unwrap_or_else(|| panic!("undefined route helper `{name}_path`"))
+        self.app.routes.path(name, &[]).unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// `post_path(@post)` is `t.path_for("post", &post)`.
     pub fn path_for(&self, name: &str, record: &impl ToParam) -> String {
-        self.app.routes.path(name, &[record.to_param()]).unwrap_or_else(|| panic!("undefined route helper `{name}_path`"))
+        self.app.routes.path(name, &[record.to_param()]).unwrap_or_else(|e| panic!("{e}"))
     }
 
     fn request(&mut self, method: &str, path: &str, body: Vec<u8>, content_type: Option<&str>, accept: Option<&str>) -> &Response {

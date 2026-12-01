@@ -1084,6 +1084,7 @@ dependencies = [
  "minijinja",
  "nails-macros",
  "pbkdf2",
+ "percent-encoding",
  "postgres",
  "rand",
  "rusqlite",
