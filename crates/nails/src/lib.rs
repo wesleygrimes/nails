@@ -56,10 +56,11 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub type DateTime = chrono::NaiveDateTime;
 pub type Date = chrono::NaiveDate;
 
-/// `Time.current`, truncated to microseconds like Rails stores it.
+/// `Time.current`, truncated to microseconds like Rails stores it. Tests
+/// can move it with [`testing::travel_to`].
 pub fn now() -> DateTime {
     use chrono::{DurationRound, TimeDelta};
-    let now = chrono::Utc::now().naive_utc();
+    let now = testing::travelled_now().unwrap_or_else(|| chrono::Utc::now().naive_utc());
     now.duration_trunc(TimeDelta::microseconds(1)).unwrap_or(now)
 }
 

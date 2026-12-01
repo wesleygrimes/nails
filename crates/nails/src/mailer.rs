@@ -102,7 +102,7 @@ impl Mail {
         }
         let (mailer, action) = self.template.rsplit_once('/').unwrap_or(("", &self.template));
         let host = crate::app::current().map(|a| a.default_host.clone()).unwrap_or_else(|| "localhost".into());
-        let now = chrono::Utc::now();
+        let now = crate::now().and_utc();
         Ok(Message {
             id: message_id(now.timestamp_micros(), host.split(':').next().unwrap_or("localhost")),
             mailer: format!("{}#{action}", cruet::to_pascal_case(mailer)),

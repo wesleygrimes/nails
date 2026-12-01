@@ -99,7 +99,13 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | `assert_select "h1", "Posts"`, `count: 2` | `t.assert_select_text("h1", "Posts")`, `t.assert_select_count("li", 2)` |
 | `assert_difference("Post.count") { }` | `assert_difference(\|\| Post::count().unwrap(), 1, \|\| { ... })` |
 | `assert_queries_count(2) { }` | `assert_queries_count(2, \|\| { ... })` |
-| `assert_enqueued_jobs`, `assert_emails` | same names, plus `perform_enqueued_jobs()` |
+| `assert_enqueued_jobs`, `assert_no_enqueued_jobs`, `assert_performed_jobs`, `assert_emails`, `assert_no_emails` | same names, plus `perform_enqueued_jobs()` |
+| `assert_enqueued_with(job: CleanupJob, args: [1]) { }` | `assert_enqueued_with(\|job: &CleanupJob\| job.post_id == 1, \|\| { ... })` |
+| `assert_changes -> { post.title }, from: "a", to: "b" { }`, `assert_no_changes` | `assert_changes(\|\| post.reload().unwrap().title, "a", "b", \|\| { ... })`, `assert_no_changes(\|\| ..., \|\| { ... })` |
+| `travel_to(time) { }`, `travel 1.day { }`, `freeze_time { }` | `travel_to(time, \|\| ...)`, `travel(Duration::from_secs(86_400), \|\| ...)`, `freeze_time(\|\| ...)` (moves `nails::now()` on the test's thread) |
+| `sign_in_as(user)` (from `g authentication`) | `sign_in_as(&mut t, &user)`, `sign_out(&mut t)` in test/test_helpers/session_test_helper.rs |
+| fixtures: `<%= 2.days.ago %>`, `<%= Time.current %>`, `<%= Date.current %>` | `{{ 2.days.ago }}`, `{{ 3.hours.from_now }}`, `{{ now }}`, `{{ today }}` (seconds to weeks; no other Ruby) |
+| `fixture_file_upload`, multipart posts | not yet (needs multipart params, #7) |
 | `bin/rails test:system` | `nails test:system` (headless Chrome; fixtures reloaded per test, one test at a time) |
 | `bin/rails g system_test posts` | `nails g system_test posts` (the first adds test/system and the `system-tests` feature) |
 | `visit posts_url; click_on "New post"` | `t.visit(&t.path("posts")); t.click_on("New post")` |

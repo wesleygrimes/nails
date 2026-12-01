@@ -641,6 +641,10 @@ fn authentication(root: &Path) -> Result<(), String> {
 
     ensure_test_setup(root)?;
     create_file(root, "test/fixtures/users.yml", a::USERS_FIXTURE)?;
+    create_file(root, "test/test_helpers/session_test_helper.rs", a::SESSION_TEST_HELPER)?;
+    append_line(root, "test/test_helpers/mod.rs", "pub mod session_test_helper;")?;
+    append_line(root, "test/main.rs", "mod test_helpers;")?;
+    append_line(root, "test/test_helper.rs", "pub use crate::test_helpers::session_test_helper::*;")?;
     create_file(root, "test/models/user_test.rs", a::USER_TEST)?;
     append_line(root, "test/models/mod.rs", "mod user_test;")?;
     create_file(root, "test/controllers/sessions_controller_test.rs", a::SESSIONS_CONTROLLER_TEST)?;

@@ -34,8 +34,8 @@ pub struct AppState {
     /// `config.force_ssl`: on in production unless `NAILS_FORCE_SSL=0`.
     pub force_ssl: bool,
     /// Derived from `secret_key_base`, like Rails' key generator.
-    cookie_encryption_key: [u8; 32],
-    cookie_signing_key: [u8; 32],
+    pub(crate) cookie_encryption_key: [u8; 32],
+    pub(crate) cookie_signing_key: [u8; 32],
     /// For `generates_token_for`. Derived on first use when the command
     /// didn't need `secret_key_base` at boot.
     token_key: OnceLock<[u8; 32]>,
