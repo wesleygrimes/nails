@@ -51,6 +51,36 @@ fn datetime_local_value(v: &str) -> &str {
     v.strip_suffix(":00").unwrap_or(v)
 }
 
+/// Serializes a template value for JSON views, dropping the hidden
+/// `__nails_*` fields models carry for view helpers and keeping key order.
+struct PublicJson<'a>(&'a Value);
+
+impl serde::Serialize for PublicJson<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::{Error, SerializeMap, SerializeSeq};
+        match self.0.kind() {
+            ValueKind::Map => {
+                let mut map = serializer.serialize_map(None)?;
+                for key in self.0.try_iter().map_err(S::Error::custom)? {
+                    if key.as_str().is_some_and(|k| k.starts_with("__nails_")) {
+                        continue;
+                    }
+                    map.serialize_entry(&key, &PublicJson(&self.0.get_item(&key).map_err(S::Error::custom)?))?;
+                }
+                map.end()
+            }
+            ValueKind::Seq => {
+                let mut seq = serializer.serialize_seq(self.0.len())?;
+                for item in self.0.try_iter().map_err(S::Error::custom)? {
+                    seq.serialize_element(&PublicJson(&item))?;
+                }
+                seq.end()
+            }
+            _ => self.0.serialize(serializer),
+        }
+    }
+}
+
 /// Rails' `sanitized_value`: the radio button id suffix for a value.
 fn sanitized_value(v: &str) -> String {
     v.chars()
@@ -171,7 +201,8 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
         if state.auto_escape() != AutoEscape::Json || value.is_safe() {
             return minijinja::escape_formatter(out, state, value);
         }
-        let json = serde_json::to_string(value).map_err(|e| TemplateError::new(ErrorKind::BadSerialization, "unable to format to JSON").with_source(e))?;
+        let json = serde_json::to_string(&PublicJson(value))
+            .map_err(|e| TemplateError::new(ErrorKind::BadSerialization, "unable to format to JSON").with_source(e))?;
         let json = json.replace('<', "\\u003c").replace('>', "\\u003e").replace('&', "\\u0026");
         out.write_str(&json).map_err(TemplateError::from)
     });
@@ -640,6 +671,10 @@ mod tests {
         }
         assert_eq!(render("t.json.jinja", "{{ x }} {{ post_url(1) }}"), r#""\u003cscript\u003e\"'\u0026" "/posts/1""#);
         assert_eq!(render("t.text.jinja", "{{ x }}"), x);
+        assert_eq!(
+            render("t.json.jinja", "{{ [new_post, post] }}"),
+            r#"[{"id":null},{"id":1,"title":"\u003cscript\u003e\"'\u0026","body":"\u003cscript\u003e\"'\u0026","status":"\u003cscript\u003e\"'\u0026","tag_ids":[1,3]}]"#
+        );
     }
 
     #[test]
