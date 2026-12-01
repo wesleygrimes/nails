@@ -39,7 +39,7 @@ pub use controller::{Controller, Ctx, Disposition, Request, Response};
 pub use credentials::credentials;
 pub use error::{Error, Result};
 pub use jobs::{Job, Jobs};
-pub use mailer::Mail;
+pub use mailer::{Mail, MailerPreviews};
 pub use migration::Migration;
 pub use minijinja::context;
 #[doc(hidden)]

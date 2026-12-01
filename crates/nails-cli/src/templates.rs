@@ -172,6 +172,15 @@ pub fn register(j: &mut Jobs) {
 
     pub const MAILERS_MOD: &str = "// Mailers are added here by `nails generate mailer`.\n";
 
+    pub const PREVIEWS_MOD: &str = r##"// Mailer previews, browsable at /nails/mailers in development. Added here
+// by `nails generate mailer`.
+use nails::MailerPreviews;
+
+#[allow(unused_variables)]
+pub fn register(p: &mut MailerPreviews) {
+}
+"##;
+
     pub const MAILER_LAYOUT_HTML: &str = r##"<!DOCTYPE html>
 <html>
   <head>
@@ -661,6 +670,12 @@ pub struct __CLASS__Mailer;
 
 impl __CLASS__Mailer {
 __ACTIONS__}
+"##;
+
+    pub const MAILER_PREVIEW: &str = r##"__IMPORTS__
+// Preview all emails at http://localhost:3000/nails/mailers/__FILE__
+pub fn register(p: &mut MailerPreviews) {
+__ADDS__}
 "##;
 
     pub const FIXTURE: &str = r##"# Read about fixtures at https://api.rubyonrails.org/classes/ActiveRecord/FixtureSet.html

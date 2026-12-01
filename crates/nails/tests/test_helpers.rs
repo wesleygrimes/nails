@@ -100,6 +100,7 @@ fn jobs_mail_and_fixtures() {
         html: None,
         text: Some("hi".into()),
         date: String::new(),
+        attachments: vec![],
     };
     assert!(fails(|| {
         assert_no_emails(|| message.deliver().unwrap());
