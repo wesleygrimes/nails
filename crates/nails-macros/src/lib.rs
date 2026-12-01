@@ -28,6 +28,8 @@ const RESERVED: &[&str] = &[
     "destroy_dependents",
     "sync_belongs_to",
     "query",
+    "unscoped",
+    "select",
     "all",
     "where_",
     "where_eq",
@@ -130,6 +132,10 @@ fn enum_collision(value: &str) -> Option<String> {
 ///   `create_profile`.
 /// - `#[has_many(Tag, through = Tagging)]` adds `post.tags()` via a JOIN;
 ///   with `dependent = destroy` it deletes the join records, not the tags.
+///   When `Tagging` has no `tag_id` column, it goes through a has_many
+///   instead: `#[has_many(Comment, through = Post)]` on `User` reads the
+///   comments whose `post_id` is one of the user's posts. `has_one` takes
+///   `through` too.
 ///
 /// Every has_many also gets `add_comment(&mut comment)` (`<<`) and
 /// `comment_ids()`. Through associations add `remove_tag(&tag)` and
@@ -148,6 +154,10 @@ fn enum_collision(value: &str) -> Option<String> {
 /// eager loading with `.includes(...)`.
 ///
 /// Callbacks: add `#[nails(callbacks)]` and implement `nails::Callbacks`.
+///
+/// `#[nails(default_order = "created_at DESC")]` orders every query that
+/// isn't given its own order (column names only, like `order`);
+/// `Post::unscoped()` skips it.
 ///
 /// `#[nails(enum(status = ["draft", "published"]))]` is Rails' `enum`, stored
 /// as the string itself on a `status: String` field. It adds `is_draft()`,
@@ -238,6 +248,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let mut table = cruet::to_plural(&cruet::to_snake_case(&model_name));
     let mut has_callbacks = false;
     let mut has_secure_password = false;
+    let mut default_order: Option<LitStr> = None;
     let mut has_many = vec![];
     let mut enums: Vec<(Ident, Vec<LitStr>)> = vec![];
     for attr in &input.attrs {
@@ -249,6 +260,8 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                     has_callbacks = true;
                 } else if meta.path.is_ident("has_secure_password") {
                     has_secure_password = true;
+                } else if meta.path.is_ident("default_order") {
+                    default_order = Some(meta.value()?.parse()?);
                 } else if meta.path.is_ident("enum") {
                     meta.parse_nested_meta(|e| {
                         let field = e.path.get_ident().cloned().ok_or_else(|| e.error("expected a field name"))?;
@@ -266,7 +279,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                         Ok(())
                     })?;
                 } else {
-                    return Err(meta.error("expected `table = \"...\"`, `callbacks`, `has_secure_password` or `enum(...)`"));
+                    return Err(meta.error("expected `table = \"...\"`, `callbacks`, `has_secure_password`, `default_order = \"...\"` or `enum(...)`"));
                 }
                 Ok(())
             })?;
@@ -290,9 +303,6 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                     let v: LitStr = meta.value()?.parse()?;
                     assoc.as_mut().ok_or_else(|| meta.error("name the model first"))?.foreign_key = Some(v.value());
                 } else if meta.path.is_ident("through") {
-                    if one {
-                        return Err(meta.error("`through` is only supported on has_many"));
-                    }
                     let v: Path = meta.value()?.parse()?;
                     assoc.as_mut().ok_or_else(|| meta.error("name the model first"))?.through = Some(v);
                 } else if meta.path.is_ident("as") {
@@ -309,8 +319,9 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             if assoc.as_name.is_some() && (assoc.through.is_some() || assoc.foreign_key.is_some()) {
                 return Err(syn::Error::new_spanned(attr, "`as` can't be combined with `through` or `foreign_key`"));
             }
-            if assoc.through.is_some() && assoc.dependent.as_ref().is_some_and(|d| d != "destroy") {
-                return Err(syn::Error::new_spanned(attr, "`through` only supports `dependent = destroy`"));
+            if assoc.through.is_some() && assoc.dependent.as_ref().is_some_and(|d| one || d != "destroy") {
+                let message = if one { "has_one `through` doesn't support `dependent`" } else { "`through` only supports `dependent = destroy`" };
+                return Err(syn::Error::new_spanned(attr, message));
             }
             has_many.push(assoc);
         }
@@ -495,15 +506,33 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         };
         if let Some(through) = &a.through {
             let target_key = format!("{}_id", cruet::to_snake_case(&last_ident(model)));
+            let through_key = format!("{}_id", cruet::to_snake_case(&last_ident(through)));
+            let one = a.one;
+            let constant_def = quote! {
+                pub const #constant: ::nails::Association<#ident, #model> = ::nails::Association::new(#name, ::nails::assoc::through(
+                    <#through as ::nails::Model>::TABLE,
+                    <#through as ::nails::Model>::COLUMNS,
+                    #fk,
+                    #target_key,
+                    #through_key,
+                    #one,
+                )) #order;
+            };
+            if one {
+                return quote! {
+                    #constant_def
+
+                    pub fn #method(&self) -> ::nails::Result<Option<#model>> {
+                        Self::#constant.through_relation(self.id).first()
+                    }
+                };
+            }
             return quote! {
-                pub const #constant: ::nails::Association<#ident, #model> = ::nails::Association::new(#name, ::nails::AssociationKind::Through {
-                    table: <#through as ::nails::Model>::TABLE,
-                    owner_key: #fk,
-                    target_key: #target_key,
-                }) #order;
+                #constant_def
 
                 /// `post.tags << tag`: creates the join record, saving `record` first if it's new.
                 pub fn #add(&self, record: &mut #model) -> ::nails::Result<()> {
+                    Self::#constant.check_join_table()?;
                     if self.id == 0 {
                         return Err(::nails::Error::Other(format!("can't add to the {} of an unsaved {}", #name, #model_name)));
                     }
@@ -518,6 +547,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
 
                 /// `post.tags.delete(tag)`: deletes the join records, not the tag.
                 pub fn #remove(&self, record: &#model) -> ::nails::Result<()> {
+                    Self::#constant.check_join_table()?;
                     ::nails::Relation::<#through>::new()
                         .where_eq(#fk, self.id)
                         .where_eq(#target_key, ::nails::Model::id(record))
@@ -532,6 +562,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
 
                 /// `post.tag_ids = [...]`: adds and removes join records to match.
                 pub fn #set_ids(&self, ids: &[i64]) -> ::nails::Result<()> {
+                    Self::#constant.check_join_table()?;
                     ::nails::transaction(|| {
                         let current = self.#ids()?;
                         let mut added: Vec<i64> = vec![];
@@ -551,11 +582,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 }
 
                 pub fn #method(&self) -> ::nails::Relation<#model> {
-                    let through = <#through as ::nails::Model>::TABLE;
-                    let target = <#model as ::nails::Model>::TABLE;
-                    Self::#constant.ordered(::nails::Relation::<#model>::new())
-                        .joins(&format!("INNER JOIN \"{through}\" ON \"{target}\".\"id\" = \"{through}\".\"{}\"", #target_key))
-                        .where_(&format!("\"{through}\".\"{}\" = ?", #fk), &[&self.id])
+                    Self::#constant.through_relation(self.id)
                 }
             };
         }
@@ -609,7 +636,10 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         let dependent = a.dependent.as_deref()?;
         if let Some(through) = &a.through {
             let fk = a.foreign_key.clone().unwrap_or_else(|| format!("{param_key}_id"));
-            return Some(quote! { ::nails::Relation::<#through>::new().where_eq(#fk, self.id).delete_all()?; });
+            return Some(quote! {
+                Self::#constant.check_join_table()?;
+                ::nails::Relation::<#through>::new().where_eq(#fk, self.id).delete_all()?;
+            });
         }
         Some(match (dependent, one) {
             ("destroy", true) => quote! {
@@ -786,6 +816,11 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         }
     });
 
+    let default_order = match &default_order {
+        Some(order) => quote! { Some(#order) },
+        None => quote! { None },
+    };
+
     let callbacks_impl = (!has_callbacks).then(|| quote! { impl ::nails::Callbacks for #ident {} });
 
     Ok(quote! {
@@ -796,6 +831,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             const COLUMNS: &'static [&'static str] = &[#(#column_names),*];
             const HAS_CALLBACKS: bool = #has_callbacks;
             const COUNTER_CACHES: &'static [(&'static str, &'static str)] = &[#(#counter_caches),*];
+            const DEFAULT_ORDER: Option<&'static str> = #default_order;
 
             fn id(&self) -> i64 { self.id }
             fn set_id(&mut self, id: i64) { self.id = id; }

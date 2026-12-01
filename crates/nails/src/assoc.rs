@@ -19,7 +19,7 @@ use serde::{Serialize, Serializer};
 
 use crate::db::{Value, quote_ident};
 use crate::error::{Error, Result};
-use crate::record::{Errors, Model, Relation, log_sql, with_connection};
+use crate::record::{Errors, Model, Relation, log_sql, qualified_order, with_connection};
 
 #[derive(Clone, Copy, Debug)]
 pub enum AssociationKind {
@@ -33,8 +33,40 @@ pub enum AssociationKind {
     HasOneAs { foreign_key: &'static str, type_column: &'static str, type_name: &'static str },
     /// `belongs_to :post` (foreign key on the owner)
     BelongsTo { foreign_key: &'static str },
-    /// `has_many :tags, through: :taggings`
-    Through { table: &'static str, owner_key: &'static str, target_key: &'static str },
+    /// `has_many :tags, through: :taggings` (both keys on the through table)
+    Through { table: &'static str, owner_key: &'static str, target_key: &'static str, one: bool },
+    /// `has_many :comments, through: :posts` (the target holds the through
+    /// table's key)
+    ThroughHasMany { table: &'static str, owner_key: &'static str, foreign_key: &'static str, one: bool },
+}
+
+/// The kind of a `through` association: over a join table when the through
+/// table has the target's key (`taggings.tag_id`), else over a has_many
+/// whose records the target points at (`comments.post_id`).
+#[doc(hidden)]
+pub const fn through(
+    table: &'static str,
+    columns: &[&str],
+    owner_key: &'static str,
+    target_key: &'static str,
+    foreign_key: &'static str,
+    one: bool,
+) -> AssociationKind {
+    let mut i = 0;
+    while i < columns.len() {
+        if columns[i].len() == target_key.len() {
+            let (a, b) = (columns[i].as_bytes(), target_key.as_bytes());
+            let mut j = 0;
+            while j < a.len() && a[j] == b[j] {
+                j += 1;
+            }
+            if j == a.len() {
+                return AssociationKind::Through { table, owner_key, target_key, one };
+            }
+        }
+        i += 1;
+    }
+    AssociationKind::ThroughHasMany { table, owner_key, foreign_key, one }
 }
 
 /// A typed association from `O` to `T`.
@@ -89,7 +121,7 @@ impl<O: Model, T: Model> Association<O, T> {
                     vec![(foreign_key.to_string(), Value::Integer(owner_id)), (type_column.to_string(), Value::Text(type_name.to_string()))],
                 )
             }
-            AssociationKind::BelongsTo { .. } | AssociationKind::Through { .. } => {
+            AssociationKind::BelongsTo { .. } | AssociationKind::Through { .. } | AssociationKind::ThroughHasMany { .. } => {
                 return Err(Error::Other(format!("dependent nullify isn't supported on {}", self.name)));
             }
         };
@@ -104,16 +136,46 @@ impl<O: Model, T: Model> Association<O, T> {
     /// the target table so joins can't make them ambiguous.
     #[doc(hidden)]
     pub fn ordered(&self, relation: Relation<T>) -> Relation<T> {
-        let Some(order) = self.order else {
-            return relation;
+        match self.order {
+            Some(order) => relation.order(&qualified_order(T::TABLE, order)),
+            None => relation,
+        }
+    }
+
+    /// The JOIN a `through` association reads its target through, and the
+    /// column there holding the owner's id.
+    fn through_join(&self) -> Option<(String, String)> {
+        let (table, owner_key, on) = match self.kind {
+            AssociationKind::Through { table, owner_key, target_key, .. } => {
+                (table, owner_key, format!("{}.\"id\" = {}.{}", quote_ident(T::TABLE), quote_ident(table), quote_ident(target_key)))
+            }
+            AssociationKind::ThroughHasMany { table, owner_key, foreign_key, .. } => {
+                (table, owner_key, format!("{}.{} = {}.\"id\"", quote_ident(T::TABLE), quote_ident(foreign_key), quote_ident(table)))
+            }
+            _ => return None,
         };
-        let table = quote_ident(T::TABLE);
-        let terms: Vec<String> = order
-            .split(',')
-            .map(str::trim)
-            .map(|term| if term.split_whitespace().next().is_some_and(|c| !c.contains('.')) { format!("{table}.{term}") } else { term.to_string() })
-            .collect();
-        relation.order(&terms.join(", "))
+        Some((format!("INNER JOIN {} ON {on}", quote_ident(table)), format!("{}.{}", quote_ident(table), quote_ident(owner_key))))
+    }
+
+    /// `post.tags()`: the targets of a `through` association.
+    #[doc(hidden)]
+    pub fn through_relation(&self, owner_id: i64) -> Relation<T> {
+        match self.through_join() {
+            Some((join, owner)) => self.ordered(Relation::new()).joins(&join).where_(&format!("{owner} = ?"), &[&owner_id]),
+            None => Relation::new().none(),
+        }
+    }
+
+    /// Adding and removing records only works through a join table, as in
+    /// Rails.
+    #[doc(hidden)]
+    pub fn check_join_table(&self) -> Result<()> {
+        match self.kind {
+            AssociationKind::ThroughHasMany { table, .. } => {
+                Err(Error::Other(format!("can't modify {} because it goes through a has_many of {table}, not a join table", self.name)))
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -172,11 +234,15 @@ where
                 let mut map = grouped(self.ordered(Relation::new()).where_in_expr(&column, &ids).load_pairs(&column)?);
                 ids.iter().map(|id| many_slot(map.remove(id).unwrap_or_default())).collect()
             }
-            AssociationKind::Through { table, owner_key, target_key } => {
-                let column = format!("\"{table}\".\"{owner_key}\"");
-                let join = format!("INNER JOIN \"{table}\" ON \"{}\".\"id\" = \"{table}\".\"{target_key}\"", T::TABLE);
+            AssociationKind::Through { one, .. } | AssociationKind::ThroughHasMany { one, .. } => {
+                let (join, column) = self.through_join().unwrap_or_default();
                 let mut map = grouped(self.ordered(Relation::new()).joins(&join).where_in_expr(&column, &ids).load_pairs(&column)?);
-                ids.iter().map(|id| many_slot(map.remove(id).unwrap_or_default())).collect()
+                ids.iter()
+                    .map(|id| {
+                        let records = map.remove(id).unwrap_or_default();
+                        if one { one_slot(records.into_iter().next()) } else { many_slot(records) }
+                    })
+                    .collect()
             }
             AssociationKind::HasManyAs { foreign_key, type_column, type_name } => {
                 let column = format!("\"{}\".\"{foreign_key}\"", T::TABLE);

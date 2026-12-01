@@ -23,6 +23,9 @@ pub enum Error {
     /// and the like given something other than column names, or a write to
     /// an unknown attribute.
     UnknownAttributeReference(String),
+    /// `ActiveModel::MissingAttributeError` -> 500: saving a change to a
+    /// column a `select` left out.
+    MissingAttribute(String),
     /// `ActiveRecord::IrreversibleOrderError` -> 500: `last` on an order it
     /// can't flip, such as `order_sql("LENGTH(title)")`.
     IrreversibleOrder(String),
@@ -64,6 +67,7 @@ impl Error {
             Error::InvalidAuthenticityToken => "ActionController::InvalidAuthenticityToken",
             Error::ActionNotFound(_) => "AbstractController::ActionNotFound",
             Error::UnknownAttributeReference(_) => "ActiveRecord::UnknownAttributeReference",
+            Error::MissingAttribute(_) => "ActiveModel::MissingAttributeError",
             Error::IrreversibleOrder(_) => "ActiveRecord::IrreversibleOrderError",
             Error::DeleteRestriction(_) => "ActiveRecord::DeleteRestrictionError",
             Error::UnsafeRedirect(_) => "ActionController::Redirecting::UnsafeRedirectError",
@@ -84,6 +88,7 @@ impl fmt::Display for Error {
             | Error::ParameterMissing(m)
             | Error::ActionNotFound(m)
             | Error::UnknownAttributeReference(m)
+            | Error::MissingAttribute(m)
             | Error::IrreversibleOrder(m)
             | Error::DeleteRestriction(m)
             | Error::Other(m) => f.write_str(m),

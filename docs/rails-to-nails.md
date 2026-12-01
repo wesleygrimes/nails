@@ -20,7 +20,9 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | `Post.find_or_create_by(title: "x")`, `find_or_initialize_by` | `Post::find_or_create_by(&[("title", &"x")])?` (also on relations, keeping their scope) |
 | `Post.pluck(:title)`, `pluck(:id, :title)`, `pick(:title)` | `Post::pluck::<String>("title")?`, `.pluck2::<i64, String>("id", "title")`, `.pick::<String>("title")` (column names only, like `order`) |
 | `Post.sum(:views)`, `average`, `minimum`, `maximum` | `Post::query().sum::<i64>("views")?`, `.average("views")` (`Option<f64>`), `.minimum::<i64>(..)`, `.maximum::<i64>(..)` |
-| `Post.group(:status).having("COUNT(*) > ?", 1).count` | `Post::query().group("status").having("COUNT(*) > ?", &[&1]).count::<String>()?` (a `BTreeMap`; also `.sum`) |
+| `Post.group(:status).having("COUNT(*) > ?", 1).count` | `Post::query().group("status").having("COUNT(*) > ?", &[&1]).count::<String>()?` (a `BTreeMap`; also `.sum`, `.average::<String, f64>(..)`, `.minimum`, `.maximum`) |
+| `Post.select(:id, :title)` | `Post::select(&["id", "title"]).load()?` (column names only; the rest stay at their defaults, `save` writes only the loaded columns and returns `Error::MissingAttribute` if a column left out, or `id`, is needed) |
+| `default_scope { order(created_at: :desc) }`, `Post.unscoped` | `#[nails(default_order = "created_at DESC")]` (used when a query has no `order`, not by `group`), `Post::unscoped()`. Default `where` conditions aren't supported: scope queries explicitly |
 | `Post.find_each(batch_size: 500) { }`, `find_in_batches`, `in_batches` | `Post::find_each(500, \|post\| { ... Ok(()) })?`, `.find_in_batches(500, \|posts\| ..)`, `.in_batches(500, \|batch\| batch.update_all(..))` (by id; order is ignored) |
 | `Post.where(...).update_all(views: 0)` | `.update_all(&[("views", &0)])?` (no validations, callbacks or `updated_at`) |
 | `post.update_column(s)`, `update_attribute` | `post.update_column("views", 0)?`, `update_columns(&[..])` (no validations, callbacks or `updated_at`), `update_attribute("title", "x")` (no validations) |
@@ -55,6 +57,8 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | `belongs_to :post, touch: true` | `#[belongs_to(Post, touch)]` sets the post's `updated_at` after the comment is saved or destroyed, skipping callbacks |
 | `has_one :profile, dependent: :destroy` | `#[has_one(Profile, dependent = destroy)]` → `profile()`, `create_profile` |
 | `has_many :tags, through: :taggings` | `#[has_many(Tag, through = Tagging)]` → `post.tags()`; `dependent = destroy` deletes the taggings |
+| `has_many :comments, through: :posts`, `has_one :avatar, through: :profile` | `#[has_many(Comment, through = Post)]`, `#[has_one(Avatar, through = Profile)]`: when the through table has no `comment_id`, the target's `post_id` is joined instead. Read-only, like Rails; `includes` works |
+| `inverse_of` | not supported: records don't cache associations, so `comment.post()` queries; use the post the comments were loaded from |
 | `post.comments.create(params)` | `post.comments().create(&params)?` |
 | `post.comments << comment`, `post.comment_ids` | `post.add_comment(&mut comment)?`, `post.comment_ids()?` |
 | `post.tags << tag`, `post.tags.delete(tag)` | `post.add_tag(&mut tag)?`, `post.remove_tag(&tag)?` (join records only) |

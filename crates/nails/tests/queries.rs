@@ -1,5 +1,5 @@
 //! has_one, has_many :through, belongs_to, dependent options, ordered
-//! associations and eager loading with includes.
+//! associations, eager loading with includes, select and default_order.
 
 use nails::migration::{self, Migration, Schema};
 use nails::prelude::*;
@@ -9,6 +9,8 @@ use nails::testing::assert_queries_count;
 #[derive(Debug, Clone, Default)]
 #[has_one(Profile, dependent = destroy)]
 #[has_many(Post, dependent = restrict_with_error)]
+#[has_many(Comment, through = Post)]
+#[has_one(Attachment, through = Profile)]
 pub struct User {
     pub id: i64,
     pub name: String,
@@ -50,6 +52,7 @@ impl Validations for Comment {}
 
 #[nails::model]
 #[derive(Debug, Clone, Default)]
+#[nails(default_order = "name")]
 #[has_many(Tagging, dependent = delete_all)]
 #[has_many(Attachment, as = attachable, dependent = nullify)]
 pub struct Tag {
@@ -116,6 +119,15 @@ pub struct Topic {
     pub title: String,
 }
 impl Validations for Topic {}
+
+#[nails::model]
+#[derive(Debug, Clone, Default)]
+#[nails(default_order = "id; DROP TABLE posts")]
+pub struct Draft {
+    pub id: i64,
+    pub name: String,
+}
+impl Validations for Draft {}
 
 fn schema(m: &mut Schema) {
     m.create_table("users", |t| {
@@ -199,6 +211,16 @@ fn associations_and_includes() {
     assert_eq!(Post::query().where_in("id", &[posts[0].id, posts[2].id]).count().unwrap(), 2);
     assert_eq!(Post::query().where_in("id", &[]).count().unwrap(), 0);
 
+    // default_order applies unless a query has its own; unscoped and group skip it
+    assert_eq!(Tag::pluck::<String>("name").unwrap(), ["rails", "rust"]);
+    assert_eq!(
+        (Tag::order("id").pluck::<String>("name").unwrap(), Tag::query().last().unwrap().unwrap().name),
+        (vec!["rust".to_string(), "rails".into()], "rust".into())
+    );
+    assert!(!Tag::unscoped().to_sql().contains("ORDER BY") && Tag::query().to_sql().ends_with("ORDER BY \"tags\".\"name\""));
+    assert_eq!(Tag::query().group("name").count::<String>().unwrap().len(), 2);
+    assert!(matches!(Draft::query().load(), Err(Error::UnknownAttributeReference(_))));
+
     // a column name can't break out of its quotes
     assert!(User::where_eq("name\" = \"name\" OR \"name", "nobody").count().is_err());
 
@@ -238,6 +260,13 @@ fn associations_and_includes() {
     assert_eq!(loaded[2].many(Post::COMMENTS).iter().map(|c| c.id).collect::<Vec<_>>(), comment_ids, "and to includes");
     assert_eq!(posts[2].tag_ids().unwrap(), [rails.id, rust.id], "an unqualified order isn't ambiguous across the join");
     assert_queries_count(1, || Post::where_eq("title", "Four").includes(Post::USER).includes(Post::COMMENTS).load_included().unwrap());
+
+    // has_many and has_one through a has_many: one JOIN, and preloadable
+    let attachment = ada.profile().unwrap().unwrap().attachments().create(&p(&[])).unwrap();
+    assert_eq!((ada.comments().count().unwrap(), ada.attachment().unwrap().map(|a| a.id)), (3, Some(attachment.id)));
+    let users = assert_queries_count(3, || User::query().includes(User::COMMENTS).includes(User::ATTACHMENT).load_included().unwrap());
+    assert_eq!((users[0].many(User::COMMENTS).len(), users[0].one(User::ATTACHMENT).map(|a| a.id)), (3, Some(attachment.id)));
+    assert!(ada.add_comment(&mut Comment::default()).is_err(), "only a join table can be added to");
 
     // templates see post.comments / post.user as plain fields
     let json = serde_json::to_value(&loaded[2]).unwrap();
@@ -285,6 +314,14 @@ fn associations_and_includes() {
     assert_eq!((commented().count().unwrap(), commented().distinct().count().unwrap(), commented().distinct().pluck::<i64>("id").unwrap().len()), (3, 2, 2));
     assert!(matches!(Post::find_by_bang("title", "Nope"), Err(Error::RecordNotFound(_))));
     assert_eq!(Comment::query().group("post_id").count::<i64>().unwrap().into_values().collect::<Vec<_>>(), [1, 2]);
+    let by_user = || Post::query().group("user_id");
+    let average = posts.iter().map(|p| p.id).sum::<i64>() as f64 / 3.0;
+    assert_eq!(
+        (by_user().minimum::<i64, String>("title").unwrap()[&ada.id].as_str(), by_user().maximum::<i64, String>("title").unwrap()[&ada.id].as_str()),
+        ("One", "Two")
+    );
+    assert_eq!(by_user().average::<i64, f64>("id").unwrap()[&ada.id], average);
+    assert!(by_user().maximum::<i64, i64>("id; --").is_err());
 
     // find_or_create_by through an association keeps its scope
     assert_eq!(ada.posts().find_or_create_by(&[("title", &"One")]).unwrap().id, posts[0].id);
@@ -339,6 +376,19 @@ fn associations_and_includes() {
     assert!(Forum::find_by("name", "go").unwrap().unwrap().created_at > DateTime::default());
     assert!(Forum::insert_all(&[&[("name; --", &"x")]]).is_err() && Forum::upsert_all(&[&[("name", &"x")]], &["nope"]).is_err());
     assert!(Forum::insert_all(&[&[("name", &"a")], &[("topics_count", &1)]]).is_err());
+
+    // select: partial records save only the columns they loaded
+    let mut partial = Forum::select(&["id", "name"]).where_eq("name", "rust").take().unwrap().unwrap();
+    assert_eq!((partial.name.as_str(), partial.topics_count), ("rust", 0));
+    partial.name = "rust-lang".into();
+    partial.save().unwrap();
+    assert_eq!(Forum::find(partial.id).unwrap().topics_count, 7);
+    partial.name = "rust".into();
+    partial.save().unwrap();
+    partial.topics_count = 1;
+    assert!(matches!(partial.save(), Err(Error::MissingAttribute(_))));
+    assert!(matches!(Forum::select(&["name"]).take().unwrap().unwrap().save(), Err(Error::MissingAttribute(_))), "without an id");
+    assert!(matches!(Forum::select(&["name; --"]).load(), Err(Error::UnknownAttributeReference(_))));
 
     // counter_cache and touch: create, move to another forum, destroy, reset
     let forum = |name: &str| Forum::find_by("name", name).unwrap().unwrap();

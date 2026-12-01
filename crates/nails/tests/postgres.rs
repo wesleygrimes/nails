@@ -220,6 +220,7 @@ fn postgres() {
     Post::where_eq("title", "Outer").update_all(&[("price", &Decimal::new(1, 2))]).unwrap();
     assert_eq!(posts().sum::<Decimal>("price").unwrap().to_string(), "0.31");
     assert_eq!(posts().group("published").count::<bool>().unwrap().into_iter().collect::<Vec<_>>(), [(false, 1), (true, 1)]);
+    assert_eq!(posts().group("published").average::<bool, f64>("views").unwrap().into_iter().collect::<Vec<_>>(), [(false, 0.0), (true, 9.0)]);
 
     // with_lock holds a row lock: another connection can't take it.
     let mut outer = Post::find_by("title", "Outer").unwrap().unwrap();

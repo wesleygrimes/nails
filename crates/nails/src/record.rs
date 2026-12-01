@@ -299,6 +299,9 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks +
     /// `(foreign_key, counter_column)` for each `belongs_to ..., counter_cache`.
     #[doc(hidden)]
     const COUNTER_CACHES: &'static [(&'static str, &'static str)] = &[];
+    /// `#[nails(default_order = "...")]`: the order queries use when they
+    /// aren't given one.
+    const DEFAULT_ORDER: Option<&'static str> = None;
 
     fn id(&self) -> i64;
     fn set_id(&mut self, id: i64);
@@ -336,6 +339,16 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks +
 
     fn query() -> Relation<Self> {
         Relation::new()
+    }
+
+    /// `Post.unscoped`: a query without the `default_order`.
+    fn unscoped() -> Relation<Self> {
+        Relation::unscoped()
+    }
+
+    /// `Post.select(:id, :title)`: loads only these columns (see [`Relation::select`]).
+    fn select(columns: &[&str]) -> Relation<Self> {
+        Self::query().select(columns)
     }
 
     /// `Post.all`
@@ -609,6 +622,10 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks +
     #[doc(hidden)]
     fn persist(&mut self, creating: bool) -> Result<()> {
         let tracked = self.dirty().original.is_some();
+        let missing = self.dirty().missing.clone();
+        if let Some(column) = missing.iter().find(|c| **c == "id" || self.changed_attributes().contains(c)) {
+            return Err(Error::MissingAttribute(format!("missing attribute '{column}' for {}", Self::MODEL_NAME)));
+        }
         if !creating && tracked && !self.changed() {
             self.dirty_mut().saved_changes.clear();
             return Ok(());
@@ -618,7 +635,7 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks +
         if let Some(version) = lock {
             self.assign_attribute(LOCK_COLUMN, &(version + 1).to_string());
         }
-        let changed = self.changed_attributes();
+        let changed: Vec<&'static str> = self.changed_attributes().into_iter().filter(|c| !missing.contains(c)).collect();
         let values = self.values();
         let mut binds: Vec<(String, Value)> = Self::COLUMNS
             .iter()
@@ -773,6 +790,9 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks +
 const LOCK_COLUMN: &str = "lock_version";
 
 fn lock_version<M: Model>(record: &M) -> Option<i64> {
+    if record.dirty().missing.contains(&LOCK_COLUMN) {
+        return None;
+    }
     let i = M::COLUMNS.iter().position(|c| *c == LOCK_COLUMN)?;
     match record.values().swap_remove(i) {
         Value::Integer(n) => Some(n),
@@ -923,6 +943,10 @@ pub struct Relation<M> {
     binds: Vec<(String, Value)>,
     order: Option<String>,
     unsafe_order: Option<String>,
+    /// Whether `order` is the model's `default_order`.
+    default_order: bool,
+    select: Option<Vec<&'static str>>,
+    unknown_select: Option<String>,
     limit: Option<i64>,
     offset: Option<i64>,
     /// Attributes new records built through this relation get (`post.comments.build`).
@@ -935,12 +959,26 @@ pub struct Relation<M> {
 }
 
 impl<M: Model> Relation<M> {
+    /// A query over every row, in the model's `default_order` if it has one.
     pub fn new() -> Self {
+        let Some(order) = M::DEFAULT_ORDER else {
+            return Self::unscoped();
+        };
+        let mut rel = Self::unscoped().order(&qualified_order(M::TABLE, order));
+        rel.default_order = true;
+        rel
+    }
+
+    /// A query over every row, without the model's `default_order`.
+    pub fn unscoped() -> Self {
         Self {
             wheres: vec![],
             binds: vec![],
             order: None,
             unsafe_order: None,
+            default_order: false,
+            select: None,
+            unknown_select: None,
             limit: None,
             offset: None,
             scope: vec![],
@@ -1063,12 +1101,28 @@ impl<M: Model> Relation<M> {
             Some(sql) => self.order = Some(sql),
             None => self.unsafe_order = Some(order.to_string()),
         }
+        self.default_order = false;
         self
     }
 
     /// `order(Arel.sql("..."))`: raw SQL, never from user input.
     pub fn order_sql(mut self, sql: &str) -> Self {
         self.order = Some(sql.to_string());
+        self.default_order = false;
+        self
+    }
+
+    /// `Post.select(:id, :title)`: loads only these columns, leaving the
+    /// rest at their defaults. Saving such a record writes only the loaded
+    /// columns, and returns `MissingAttribute` if one left out (or `id`)
+    /// is needed. Anything but column names fails when the query runs,
+    /// like `order`.
+    pub fn select(mut self, columns: &[&str]) -> Self {
+        let known: Option<Vec<&'static str>> = columns.iter().map(|c| std::iter::once(&"id").chain(M::COLUMNS).find(|k| *k == c).copied()).collect();
+        match known {
+            Some(known) => self.select = Some(known),
+            None => self.unknown_select = Some(columns.join(", ")),
+        }
         self
     }
 
@@ -1128,6 +1182,9 @@ impl<M: Model> Relation<M> {
     }
 
     fn check(&self) -> Result<()> {
+        if let Some(columns) = &self.unknown_select {
+            return Err(Error::UnknownAttributeReference(format!("select({columns:?}) names a column {} doesn't have", M::MODEL_NAME)));
+        }
         match &self.unsafe_order {
             Some(o) => Err(Error::UnknownAttributeReference(format!(
                 "Dangerous query method called with non-attribute argument: {o:?}. Use order_sql for known-safe SQL."
@@ -1146,7 +1203,11 @@ impl<M: Model> Relation<M> {
     }
 
     pub fn to_sql(&self) -> String {
-        self.select_sql(&format!("\"{}\".*", M::TABLE))
+        let table = quote_ident(M::TABLE);
+        match &self.select {
+            Some(columns) => self.select_sql(&columns.iter().map(|c| format!("{table}.{}", quote_ident(c))).collect::<Vec<_>>().join(", ")),
+            None => self.select_sql(&format!("{table}.*")),
+        }
     }
 
     fn select_sql(&self, select: &str) -> String {
@@ -1181,10 +1242,28 @@ impl<M: Model> Relation<M> {
             if self.lock && c.dialect() == Dialect::Postgres {
                 sql.push_str(" FOR UPDATE");
             }
-            c.query(&sql, &values)?.iter().map(M::from_row).collect::<Result<Vec<M>>>()
+            c.query(&sql, &values)?.iter().map(|row| self.record(row)).collect::<Result<Vec<M>>>()
         })?;
         log_sql(&format!("{} Load", M::MODEL_NAME), &sql, &self.binds, started);
         Ok(rows)
+    }
+
+    fn record(&self, row: &Row) -> Result<M> {
+        let Some(selected) = &self.select else {
+            return M::from_row(row);
+        };
+        let mut record = M::default();
+        for (i, column) in selected.iter().enumerate() {
+            let value: Value = row.get_index(i)?;
+            if *column == "id" {
+                record.set_id(i64::from_value(&value).map_err(Error::Database)?);
+            } else {
+                record.set_value(column, &value)?;
+            }
+        }
+        let missing = std::iter::once(&"id").chain(M::COLUMNS).filter(|c| !selected.contains(c)).copied().collect();
+        *record.dirty_mut() = Dirty { missing, ..Dirty::loaded(record.values()) };
+        Ok(record)
     }
 
     /// Loads records with the value of `owner_expr` alongside each, for
@@ -1299,7 +1378,15 @@ impl<M: Model> Relation<M> {
 
     /// A copy with this relation's conditions and joins only.
     fn conditions(&self) -> Self {
-        Self { wheres: self.wheres.clone(), binds: self.binds.clone(), joins: self.joins.clone(), distinct: self.distinct, ..Self::new() }
+        Self {
+            wheres: self.wheres.clone(),
+            binds: self.binds.clone(),
+            joins: self.joins.clone(),
+            distinct: self.distinct,
+            select: self.select.clone(),
+            unknown_select: self.unknown_select.clone(),
+            ..Self::unscoped()
+        }
     }
 
     /// `Post.sum(:views)`: 0 when nothing matches.
@@ -1341,8 +1428,12 @@ impl<M: Model> Relation<M> {
         Ok(value)
     }
 
-    /// `Post.group(:status)`, for `count` or `sum` per group.
-    pub fn group(self, column: &str) -> Grouped<M> {
+    /// `Post.group(:status)`, for an aggregate per group. A `default_order`
+    /// doesn't apply, since it would have to be grouped too.
+    pub fn group(mut self, column: &str) -> Grouped<M> {
+        if self.default_order {
+            self.order = None;
+        }
         Grouped { relation: self, column: column.to_string(), having: vec![], binds: vec![] }
     }
 
@@ -1457,6 +1548,25 @@ impl<M: Model> Grouped<M> {
         self.calculate("Sum", &format!("SUM({column})"))
     }
 
+    /// `Post.group(:status).average(:rating)`: `T` is `f64` or `Decimal`,
+    /// or an `Option` of one when a group's values can all be NULL.
+    pub fn average<K: FromValue + Ord, T: FromValue>(self, column: &str) -> Result<BTreeMap<K, T>> {
+        let column = column_sql::<M>(column)?;
+        self.calculate("Average", &format!("AVG({column})"))
+    }
+
+    /// `Post.group(:status).minimum(:views)`
+    pub fn minimum<K: FromValue + Ord, T: FromValue>(self, column: &str) -> Result<BTreeMap<K, T>> {
+        let column = column_sql::<M>(column)?;
+        self.calculate("Minimum", &format!("MIN({column})"))
+    }
+
+    /// `Post.group(:status).maximum(:views)`
+    pub fn maximum<K: FromValue + Ord, T: FromValue>(self, column: &str) -> Result<BTreeMap<K, T>> {
+        let column = column_sql::<M>(column)?;
+        self.calculate("Maximum", &format!("MAX({column})"))
+    }
+
     fn calculate<K: FromValue + Ord, T: FromValue>(self, name: &str, aggregate: &str) -> Result<BTreeMap<K, T>> {
         let rel = self.relation;
         rel.check()?;
@@ -1492,6 +1602,18 @@ fn column_sql<M: Model>(column: &str) -> Result<String> {
         Some([table, column]) => Ok(format!("{table}.{column}")),
         _ => Err(Error::UnknownAttributeReference(format!("{column:?} is not a column name"))),
     }
+}
+
+/// Qualifies each bare column name in `order` with `table`, so a join can't
+/// make it ambiguous.
+pub(crate) fn qualified_order(table: &str, order: &str) -> String {
+    let table = quote_ident(table);
+    let terms: Vec<String> = order
+        .split(',')
+        .map(str::trim)
+        .map(|term| if term.split_whitespace().next().is_some_and(|c| !c.contains('.')) { format!("{table}.{term}") } else { term.to_string() })
+        .collect();
+    terms.join(", ")
 }
 
 /// Flips each term of an order `safe_order` accepts; `None` for anything else.
@@ -1608,6 +1730,8 @@ pub struct Dirty {
     pub(crate) original: Option<Vec<Value>>,
     saved_changes: Vec<&'static str>,
     before_last_save: Option<Vec<Value>>,
+    /// Columns a `select` left out, which saves refuse to write.
+    missing: Vec<&'static str>,
 }
 
 impl Dirty {
