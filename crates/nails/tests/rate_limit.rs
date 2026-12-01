@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use nails::rate_limit::hit;
+use nails::testing::travel;
 
 #[test]
 fn rate_limit_store() {
@@ -20,6 +21,5 @@ fn rate_limit_store() {
     // an expired window starts over
     assert_eq!(hit("short", minute).unwrap(), 1);
     assert_eq!(hit("short", minute).unwrap(), 2);
-    nails::record::with_connection(|c| c.execute("UPDATE nails_rate_limits SET expires_at = '2000-01-01 00:00:00' WHERE key = 'short'", &[])).unwrap();
-    assert_eq!(hit("short", minute).unwrap(), 1);
+    travel(minute, || assert_eq!(hit("short", minute).unwrap(), 1));
 }

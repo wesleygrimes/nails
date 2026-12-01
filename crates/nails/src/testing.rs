@@ -4,11 +4,17 @@
 //! and `test/fixtures/*.yml` loaded, and every test runs inside a transaction
 //! that is rolled back when it ends, so tests are isolated and run in parallel.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::fmt::Debug;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
-use crate::db::{Connection, Value};
+use chrono::TimeDelta;
+
+use crate::DateTime;
+use crate::db::{Connection, ToValue, Value};
 
 use crate::app::{AppState, Application};
 use crate::controller::{Request, Response};
@@ -48,6 +54,41 @@ impl Drop for TestTransaction {
 pub fn setup(application: fn() -> Application) -> TestTransaction {
     boot(application);
     TestTransaction::begin()
+}
+
+// ---------------------------------------------------------------------------
+// Time travel
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    static CLOCK: Cell<Option<DateTime>> = const { Cell::new(None) };
+}
+
+pub(crate) fn travelled_now() -> Option<DateTime> {
+    CLOCK.get()
+}
+
+/// `travel_to(time) { ... }`: [`crate::now`] returns `time`, frozen, on this
+/// thread until `block` returns or panics.
+pub fn travel_to<T>(time: DateTime, block: impl FnOnce() -> T) -> T {
+    struct Restore(Option<DateTime>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CLOCK.set(self.0);
+        }
+    }
+    let _restore = Restore(CLOCK.replace(Some(time)));
+    block()
+}
+
+/// `travel(1.day) { ... }`
+pub fn travel<T>(duration: Duration, block: impl FnOnce() -> T) -> T {
+    travel_to(crate::now() + TimeDelta::from_std(duration).expect("travel duration out of range"), block)
+}
+
+/// `freeze_time { ... }`
+pub fn freeze_time<T>(block: impl FnOnce() -> T) -> T {
+    travel_to(crate::now(), block)
 }
 
 // ---------------------------------------------------------------------------
@@ -99,10 +140,49 @@ pub fn load_fixtures(dir: &Path) -> Result<()> {
     })
 }
 
+/// Fixtures' stand-in for ERB: `{{ now }}`, `{{ today }}` and
+/// `{{ 2.days.ago }}` or `{{ 3.hours.from_now }}` (seconds, minutes, hours,
+/// days or weeks).
+fn expand_placeholders(source: &str) -> std::result::Result<String, String> {
+    let mut out = String::new();
+    let mut rest = source;
+    while let Some(start) = rest.find("{{") {
+        let end = rest[start..].find("}}").ok_or("unclosed {{")? + start;
+        out.push_str(&rest[..start]);
+        out.push_str(&placeholder(rest[start + 2..end].trim())?);
+        rest = &rest[end + 2..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn placeholder(expr: &str) -> std::result::Result<String, String> {
+    let now = crate::now();
+    let unknown = || format!("unknown placeholder {{{{ {expr} }}}}");
+    let time = match expr.split('.').collect::<Vec<_>>()[..] {
+        ["now"] => now,
+        ["today"] => return Ok(now.date().to_string()),
+        [n, unit, direction @ ("ago" | "from_now")] => {
+            let n: i64 = n.parse().map_err(|_| unknown())?;
+            let delta = match unit.trim_end_matches('s') {
+                "second" => TimeDelta::seconds(n),
+                "minute" => TimeDelta::minutes(n),
+                "hour" => TimeDelta::hours(n),
+                "day" => TimeDelta::days(n),
+                "week" => TimeDelta::weeks(n),
+                _ => return Err(unknown()),
+            };
+            if direction == "ago" { now - delta } else { now + delta }
+        }
+        _ => return Err(unknown()),
+    };
+    Ok(crate::db::format_datetime(&time))
+}
+
 fn load_fixture_file(c: &Connection, file: &Path) -> Result<()> {
     let now = crate::record::to_value(&crate::now());
     let table = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-    let source = std::fs::read_to_string(file)?;
+    let source = expand_placeholders(&std::fs::read_to_string(file)?).map_err(|e| Error::Other(format!("{}: {e}", file.display())))?;
     let doc: BTreeMap<String, Option<BTreeMap<String, serde_yaml::Value>>> =
         serde_yaml::from_str(&source).map_err(|e| Error::Other(format!("{}: {e}", file.display())))?;
     let columns = c.columns(&table)?;
@@ -201,9 +281,57 @@ pub fn assert_enqueued_jobs<T>(n: i64, block: impl FnOnce() -> T) -> T {
     assert_difference(enqueued_jobs, n, block)
 }
 
+/// `assert_no_enqueued_jobs do ... end`
+#[track_caller]
+pub fn assert_no_enqueued_jobs<T>(block: impl FnOnce() -> T) -> T {
+    assert_enqueued_jobs(0, block)
+}
+
+/// `assert_enqueued_with(job: CleanupJob, args: ...) { ... }` is
+/// `assert_enqueued_with(|job: &CleanupJob| job.post_id == 1, || { ... })`:
+/// `block` enqueued a `CleanupJob` whose arguments match.
+#[track_caller]
+pub fn assert_enqueued_with<J: crate::Job, T>(matches: impl Fn(&J) -> bool, block: impl FnOnce() -> T) -> T {
+    let last_id = || -> i64 {
+        crate::jobs::ensure_table().expect("jobs table");
+        with_connection(|c| c.query_row("SELECT COALESCE(MAX(id), 0) FROM nails_jobs", &[])).expect("last job id")
+    };
+    let before = last_id();
+    let result = block();
+    let name = crate::jobs::job_name::<J>();
+    let enqueued: Vec<String> = with_connection(|c| {
+        c.query("SELECT arguments FROM nails_jobs WHERE id > ? AND class_name = ? ORDER BY id", &[before.to_value(), name.to_value()])?
+            .iter()
+            .map(|r| r.get_index(0))
+            .collect()
+    })
+    .expect("enqueued jobs");
+    let found = enqueued.iter().any(|args| serde_json::from_str::<J>(args).is_ok_and(|job| matches(&job)));
+    assert!(found, "No matching {name} was enqueued. Enqueued {name} arguments: {enqueued:?}");
+    result
+}
+
+thread_local! {
+    static PERFORMED: Cell<usize> = const { Cell::new(0) };
+}
+
 /// `perform_enqueued_jobs`: runs every due job on this thread.
 pub fn perform_enqueued_jobs() -> usize {
-    crate::jobs::work_off().expect("perform enqueued jobs")
+    let n = crate::jobs::work_off().expect("perform enqueued jobs");
+    PERFORMED.set(PERFORMED.get() + n);
+    n
+}
+
+/// `assert_performed_jobs 1 do ... end`: runs the jobs `block` enqueues and
+/// counts those plus any it performed itself.
+#[track_caller]
+pub fn assert_performed_jobs<T>(n: usize, block: impl FnOnce() -> T) -> T {
+    let before = PERFORMED.get();
+    let result = block();
+    perform_enqueued_jobs();
+    let ran = PERFORMED.get() - before;
+    assert_eq!(ran, n, "expected {n} performed jobs, but {ran} ran");
+    result
 }
 
 /// `ActionMailer::Base.deliveries`
@@ -215,6 +343,33 @@ pub fn deliveries() -> Vec<crate::mailer::Message> {
 #[track_caller]
 pub fn assert_emails<T>(n: i64, block: impl FnOnce() -> T) -> T {
     assert_difference(|| crate::mailer::deliveries().len() as i64, n, block)
+}
+
+/// `assert_no_emails do ... end`
+#[track_caller]
+pub fn assert_no_emails<T>(block: impl FnOnce() -> T) -> T {
+    assert_emails(0, block)
+}
+
+/// `assert_changes -> { post.title }, from: "a", to: "b" do ... end`
+#[track_caller]
+pub fn assert_changes<V: PartialEq<W> + Debug, W: Debug, T>(value: impl Fn() -> V, from: W, to: W, block: impl FnOnce() -> T) -> T {
+    let before = value();
+    assert!(before == from, "expected the value to change from {from:?}, but it was {before:?}");
+    let result = block();
+    let after = value();
+    assert!(after == to, "expected the value to change to {to:?}, but it became {after:?}");
+    result
+}
+
+/// `assert_no_changes -> { post.title } do ... end`
+#[track_caller]
+pub fn assert_no_changes<V: PartialEq + Debug, T>(value: impl Fn() -> V, block: impl FnOnce() -> T) -> T {
+    let before = value();
+    let result = block();
+    let after = value();
+    assert!(after == before, "expected the value not to change, but it changed from {before:?} to {after:?}");
+    result
 }
 
 /// What `assert_response` accepts: a status code or a Rails symbol name.
@@ -291,19 +446,49 @@ impl IntegrationTest {
             headers.push(("accept".into(), a.into()));
         }
         if !self.cookies.is_empty() {
-            let cookie = self.cookies.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ");
-            headers.push(("cookie".into(), cookie));
+            headers.push(("cookie".into(), self.cookie_header()));
         }
         let request = Request { method: method.into(), path, query_string: query, headers, remote_ip: "127.0.0.1".into() };
         let response = crate::app::dispatch(self.app.clone(), request, body);
         for (k, v) in &response.headers {
-            if k == "set-cookie"
-                && let Some((name, value)) = v.split(';').next().and_then(|c| c.split_once('='))
-            {
-                self.cookies.insert(name.to_string(), value.to_string());
+            if k == "set-cookie" {
+                self.store_cookie(v);
             }
         }
         self.response.insert(response)
+    }
+
+    fn cookie_header(&self) -> String {
+        self.cookies.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ")
+    }
+
+    fn store_cookie(&mut self, set_cookie: &str) {
+        if let Some((name, value)) = set_cookie.split(';').next().and_then(|c| c.split_once('=')) {
+            self.cookies.insert(name.to_string(), value.to_string());
+        }
+    }
+
+    fn cookie_jar(&self) -> crate::cookies::Cookies {
+        crate::cookies::Cookies::new(Some(&self.cookie_header()), self.app.cookie_signing_key, self.app.cookie_encryption_key)
+    }
+
+    /// `cookies.signed[:name]`, as the app would read it.
+    pub fn signed_cookie(&self, name: &str) -> Option<String> {
+        self.cookie_jar().signed(name)
+    }
+
+    /// Sets a cookie signed with the app's key, as if a response had set it.
+    pub fn set_signed_cookie(&mut self, name: &str, value: &str) {
+        let mut jar = self.cookie_jar();
+        jar.set_signed(name, value);
+        for set_cookie in std::mem::take(&mut jar.outgoing) {
+            self.store_cookie(&set_cookie);
+        }
+    }
+
+    /// `cookies.delete(:name)`
+    pub fn delete_cookie(&mut self, name: &str) {
+        self.cookies.remove(name);
     }
 
     fn form(params: &[(&str, String)]) -> Vec<u8> {

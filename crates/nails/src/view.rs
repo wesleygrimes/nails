@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use minijinja::value::ValueKind;
 use minijinja::value::{Kwargs, Object, Rest};
 use minijinja::{AutoEscape, Environment, Error as TemplateError, ErrorKind, State, Value};
 
@@ -48,6 +49,58 @@ fn present(v: &Value) -> bool {
 fn datetime_local_value(v: &str) -> &str {
     let v = v.get(..19).unwrap_or(v);
     v.strip_suffix(":00").unwrap_or(v)
+}
+
+/// Serializes a template value for JSON views, dropping the hidden
+/// `__nails_*` fields models carry for view helpers and keeping key order.
+struct PublicJson<'a>(&'a Value);
+
+impl serde::Serialize for PublicJson<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::{Error, SerializeMap, SerializeSeq};
+        match self.0.kind() {
+            ValueKind::Map => {
+                let mut map = serializer.serialize_map(None)?;
+                for key in self.0.try_iter().map_err(S::Error::custom)? {
+                    if key.as_str().is_some_and(|k| k.starts_with("__nails_")) {
+                        continue;
+                    }
+                    map.serialize_entry(&key, &PublicJson(&self.0.get_item(&key).map_err(S::Error::custom)?))?;
+                }
+                map.end()
+            }
+            ValueKind::Seq => {
+                let mut seq = serializer.serialize_seq(self.0.len())?;
+                for item in self.0.try_iter().map_err(S::Error::custom)? {
+                    seq.serialize_element(&PublicJson(&item))?;
+                }
+                seq.end()
+            }
+            _ => self.0.serialize(serializer),
+        }
+    }
+}
+
+/// Rails' `sanitized_value`: the radio button id suffix for a value.
+fn sanitized_value(v: &str) -> String {
+    v.chars()
+        .filter_map(|c| match c {
+            '.' => Some('_'),
+            c if c.is_whitespace() => Some('_'),
+            c if c.is_alphanumeric() || c == '_' || c == '-' => Some(c),
+            _ => None,
+        })
+        .collect::<String>()
+        .to_lowercase()
+}
+
+/// `#rrggbb` lowercased, or black like Rails' `color_field`.
+fn color_value(v: &str) -> String {
+    let hex = v.char_indices().find_map(|(i, c)| {
+        let candidate = v.get(i..i + 7)?;
+        (c == '#' && candidate[1..].chars().all(|c| c.is_ascii_hexdigit())).then_some(candidate)
+    });
+    hex.unwrap_or("#000000").to_lowercase()
 }
 
 #[derive(Debug, Default)]
@@ -148,7 +201,8 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
         if state.auto_escape() != AutoEscape::Json || value.is_safe() {
             return minijinja::escape_formatter(out, state, value);
         }
-        let json = serde_json::to_string(value).map_err(|e| TemplateError::new(ErrorKind::BadSerialization, "unable to format to JSON").with_source(e))?;
+        let json = serde_json::to_string(&PublicJson(value))
+            .map_err(|e| TemplateError::new(ErrorKind::BadSerialization, "unable to format to JSON").with_source(e))?;
         let json = json.replace('<', "\\u003c").replace('>', "\\u003e").replace('&', "\\u0026");
         out.write_str(&json).map_err(TemplateError::from)
     });
@@ -204,7 +258,8 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
         let scope: Option<String> = kwargs.get("scope")?;
         let url: Option<Value> = kwargs.get("url")?;
         let method: Option<String> = kwargs.get("method")?;
-        let attrs = html_attrs(&kwargs, &["model", "scope", "url", "method"])?;
+        let multipart: Option<bool> = kwargs.get("multipart")?;
+        let attrs = html_attrs(&kwargs, &["model", "scope", "url", "method", "multipart"])?;
         let model = model.unwrap_or(Value::UNDEFINED);
         let persisted = model.get_attr("id").map(|id| id.is_true()).unwrap_or(false);
         let (url, method) = match (url, &scope) {
@@ -220,8 +275,9 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
         let method = method.to_lowercase();
         let override_field = if method == "post" || method == "get" { String::new() } else { hidden("_method", &method) };
         let form_method = if method == "get" { "get" } else { "post" };
+        let enctype = if multipart.unwrap_or(false) { "enctype=\"multipart/form-data\" " } else { "" };
         Ok(safe(format!(
-            "<form action=\"{url}\" accept-charset=\"UTF-8\" method=\"{form_method}\"{attrs}>{override_field}{}",
+            "<form {enctype}action=\"{url}\" accept-charset=\"UTF-8\" method=\"{form_method}\"{attrs}>{override_field}{}",
             hidden("authenticity_token", &request.token)
         )))
     });
@@ -244,8 +300,12 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
 
     env.add_function("label", move |state: &State, name: String, text: Option<String>, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
         let (_, id, _) = field(state, &name)?;
-        let attrs = html_attrs(&kwargs, &[])?;
-        let text = text.unwrap_or_else(|| crate::record::humanize(&name));
+        let value: Option<String> = kwargs.get("value")?;
+        let attrs = html_attrs(&kwargs, &["value"])?;
+        let (id, text) = match value {
+            Some(v) => (format!("{id}_{}", sanitized_value(&v)), text.unwrap_or_else(|| crate::record::humanize(&v))),
+            None => (id, text.unwrap_or_else(|| crate::record::humanize(&name))),
+        };
         Ok(safe(format!("<label for=\"{id}\"{attrs}>{}</label>", h(&text))))
     });
 
@@ -259,11 +319,16 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
         ("hidden_field", "hidden"),
         ("url_field", "url"),
         ("telephone_field", "tel"),
+        ("search_field", "search"),
+        ("time_field", "time"),
+        ("color_field", "color"),
     ] {
         env.add_function(helper, move |state: &State, name: String, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
             let (input_name, id, value) = field(state, &name)?;
             let attrs = html_attrs(&kwargs, &[])?;
-            let value = if input_type != "password" && present(&value) {
+            let value = if input_type == "color" {
+                format!(" value=\"{}\"", color_value(&value.to_string()))
+            } else if input_type != "password" && present(&value) {
                 let v = value.to_string();
                 let v = if input_type == "datetime-local" { datetime_local_value(&v) } else { &v };
                 format!(" value=\"{}\"", h(v))
@@ -280,6 +345,96 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
         let value = if present(&value) { h(&value.to_string()) } else { String::new() };
         Ok(safe(format!("<textarea name=\"{}\" id=\"{id}\"{attrs}>\n{value}</textarea>", h(&input_name))))
     });
+
+    env.add_function("file_field", move |state: &State, name: String, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
+        let (input_name, id, _) = field(state, &name)?;
+        let multiple: Option<bool> = kwargs.get("multiple")?;
+        let attrs = html_attrs(&kwargs, &["multiple"])?;
+        let (multiple, input_name) = if multiple.unwrap_or(false) { ("multiple=\"multiple\" ", format!("{input_name}[]")) } else { ("", input_name) };
+        Ok(safe(format!("<input {multiple}type=\"file\" name=\"{}\" id=\"{id}\"{attrs}>", h(&input_name))))
+    });
+
+    env.add_function("radio_button", move |state: &State, name: String, tag_value: Value, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
+        let (input_name, id, value) = field(state, &name)?;
+        let attrs = html_attrs(&kwargs, &[])?;
+        let tag_value = tag_value.to_string();
+        let checked = if present(&value) && value.to_string() == tag_value { " checked=\"checked\"" } else { "" };
+        Ok(safe(format!(
+            "<input type=\"radio\" value=\"{}\"{checked} name=\"{}\" id=\"{id}_{}\"{attrs}>",
+            h(&tag_value),
+            h(&input_name),
+            sanitized_value(&tag_value)
+        )))
+    });
+
+    // Shared by select and collection_select; `choices` are (label, value) pairs.
+    let select = move |state: &State, name: &str, choices: Vec<(Value, Value)>, kwargs: &Kwargs| -> std::result::Result<Value, TemplateError> {
+        let (input_name, id, value) = field(state, name)?;
+        let selected: Option<Value> = kwargs.get("selected")?;
+        let include_blank: Option<Value> = kwargs.get("include_blank")?;
+        let prompt: Option<Value> = kwargs.get("prompt")?;
+        let multiple = kwargs.get::<Option<bool>>("multiple")?.unwrap_or(false);
+        let attrs = html_attrs(kwargs, &["selected", "include_blank", "prompt", "multiple"])?;
+        let selected = selected.unwrap_or(value);
+        let selected: Vec<String> = if selected.kind() == ValueKind::Seq {
+            selected.try_iter()?.map(|v| v.to_string()).collect()
+        } else if present(&selected) {
+            vec![selected.to_string()]
+        } else {
+            vec![]
+        };
+        let mut options: Vec<String> = choices
+            .iter()
+            .map(|(label, value)| {
+                let checked = if selected.contains(&value.to_string()) { " selected=\"selected\"" } else { "" };
+                format!("<option{checked} value=\"{}\">{}</option>", h_value(value), h_value(label))
+            })
+            .collect();
+        if let Some(blank) = include_blank.filter(Value::is_true) {
+            let blank = if blank.kind() == ValueKind::String {
+                format!("<option value=\"\">{}</option>", h_value(&blank))
+            } else {
+                "<option value=\"\" label=\" \"></option>".into()
+            };
+            options.insert(0, blank);
+        }
+        if let Some(prompt) = prompt.filter(|p| p.is_true() && selected.iter().all(String::is_empty)) {
+            let text = if prompt.kind() == ValueKind::String { h_value(&prompt) } else { "Please select".into() };
+            options.insert(0, format!("<option value=\"\">{text}</option>"));
+        }
+        let (name, hidden_input, multiple) = if multiple {
+            let name = h(&format!("{input_name}[]"));
+            let hidden_input = format!("<input name=\"{name}\" type=\"hidden\" value=\"\" autocomplete=\"off\">");
+            (name, hidden_input, " multiple=\"multiple\"")
+        } else {
+            (h(&input_name), String::new(), "")
+        };
+        Ok(safe(format!("{hidden_input}<select{multiple} name=\"{name}\" id=\"{id}\"{attrs}>{}</select>", options.join("\n"))))
+    };
+
+    env.add_function("select", move |state: &State, name: String, choices: Value, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
+        let choices = choices
+            .try_iter()?
+            .map(|c| if c.kind() == ValueKind::Seq { Ok((c.get_item(&Value::from(0))?, c.get_item(&Value::from(1))?)) } else { Ok((c.clone(), c)) })
+            .collect::<std::result::Result<_, TemplateError>>()?;
+        select(state, &name, choices, &kwargs)
+    });
+
+    // collection_select(name, collection, value_method, text_method); minijinja
+    // functions take at most five arguments, so the methods come in as `Rest`.
+    env.add_function(
+        "collection_select",
+        move |state: &State, name: String, collection: Value, methods: Rest<String>, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
+            let [value_method, text_method] = methods.as_slice() else {
+                return Err(TemplateError::new(ErrorKind::MissingArgument, "collection_select needs `value_method` and `text_method`"));
+            };
+            let choices = collection
+                .try_iter()?
+                .map(|item| Ok((item.get_attr(text_method)?, item.get_attr(value_method)?)))
+                .collect::<std::result::Result<_, TemplateError>>()?;
+            select(state, &name, choices, &kwargs)
+        },
+    );
 
     env.add_function("check_box", move |state: &State, name: String, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
         let (input_name, id, value) = field(state, &name)?;
@@ -305,6 +460,21 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
             }
         });
         Ok(safe(format!("<input type=\"submit\" name=\"commit\" value=\"{0}\" data-disable-with=\"{0}\"{attrs}>", h(&text))))
+    });
+
+    // dom_id(post) is `post_1`, or `new_post` unsaved; dom_id(post, "edit") is `edit_post_1`.
+    env.add_function("dom_id", |record: Value, prefix: Option<String>| -> std::result::Result<Value, TemplateError> {
+        let key = record.get_attr("__nails_model")?;
+        if !present(&key) {
+            return Err(TemplateError::new(ErrorKind::InvalidOperation, "dom_id needs a model"));
+        }
+        let id = record.get_attr("id")?;
+        let dom_id = match (id.is_true(), prefix) {
+            (true, Some(prefix)) => format!("{prefix}_{key}_{id}"),
+            (true, None) => format!("{key}_{id}"),
+            (false, prefix) => format!("{}_{key}", prefix.as_deref().unwrap_or("new")),
+        };
+        Ok(safe(h(&dom_id)))
     });
 
     env.add_function("csrf_meta_tags", |state: &State| -> std::result::Result<Value, TemplateError> {
@@ -420,9 +590,13 @@ mod tests {
         routes.resources::<PostsController>("posts");
         let env = build_environment(Arc::new(crate::app::tests::app("test", routes)));
         let x = r#"<script>"'&"#;
-        let post = minijinja::context! { id => 1, title => x, body => x, __nails_raw => minijinja::context! { views => x } };
+        let post = minijinja::context! {
+            id => 1, title => x, body => x, status => x, tag_ids => vec![1, 3], __nails_model => "post", __nails_raw => minijinja::context! { views => x }
+        };
+        let new_post = minijinja::context! { id => (), __nails_model => "post" };
+        let authors = vec![minijinja::context! { id => x, name => x }, minijinja::context! { id => 2, name => "b" }];
         let render = |name: &str, source: &str| {
-            let ctx = minijinja::context! { __nails_view_request => ViewRequest::value(String::new(), x.into()), x, post };
+            let ctx = minijinja::context! { __nails_view_request => ViewRequest::value(String::new(), x.into()), x, post, new_post, authors };
             env.render_named_str(name, source, ctx).unwrap()
         };
         let e = "&lt;script&gt;&quot;&#39;&amp;";
@@ -447,18 +621,71 @@ mod tests {
                      <label for=\"post_title\">{e}</label><input type=\"submit\" name=\"commit\" value=\"{e}\" data-disable-with=\"{e}\"></form>"
                 ),
             ),
+            (
+                "{{ form_with(model=post, scope='post', url='/posts', multipart=true) }}{{ end_form() }}",
+                format!("<form enctype=\"multipart/form-data\" action=\"/posts\" accept-charset=\"UTF-8\" method=\"post\">{token}</form>"),
+            ),
+            ("{{ dom_id(post) }} {{ dom_id(post, x) }} {{ dom_id(new_post) }} {{ dom_id(new_post, 'edit') }}", format!("post_1 {e}_post_1 new_post edit_post")),
             ("{{ simple_format(x ~ '\\n' ~ x) }}", format!("<p>{e}<br>\n{e}</p>")),
             ("{{ x | truncate(5) }}", "&lt;s...".to_string()),
         ] {
             assert_eq!(render("t.html.jinja", source), expected, "{source}");
         }
+        for (fields, expected) in [
+            (
+                "{{ select('status', [[x, x], 'a'], include_blank=true) }}",
+                format!(
+                    "<select name=\"post[status]\" id=\"post_status\"><option value=\"\" label=\" \"></option>\n\
+                     <option selected=\"selected\" value=\"{e}\">{e}</option>\n<option value=\"a\">a</option></select>"
+                ),
+            ),
+            (
+                "{{ select('tag_ids', [[x, 1], ['b', 2], ['c', 3]], multiple=true) }}",
+                format!(
+                    "<input name=\"post[tag_ids][]\" type=\"hidden\" value=\"\" autocomplete=\"off\"><select multiple=\"multiple\" name=\"post[tag_ids][]\" id=\"post_tag_ids\">\
+                     <option selected=\"selected\" value=\"1\">{e}</option>\n<option value=\"2\">b</option>\n<option selected=\"selected\" value=\"3\">c</option></select>"
+                ),
+            ),
+            (
+                "{{ collection_select('author_id', authors, 'id', 'name', prompt=x) }}",
+                format!(
+                    "<select name=\"post[author_id]\" id=\"post_author_id\"><option value=\"\">{e}</option>\n\
+                     <option value=\"{e}\">{e}</option>\n<option value=\"2\">b</option></select>"
+                ),
+            ),
+            (
+                "{{ radio_button('status', x) }}{{ label('status', value='in review') }}",
+                format!(
+                    "<input type=\"radio\" value=\"{e}\" checked=\"checked\" name=\"post[status]\" id=\"post_status_script\">\
+                     <label for=\"post_status_in_review\">In review</label>"
+                ),
+            ),
+            ("{{ time_field('title') }}", format!("<input type=\"time\" value=\"{e}\" name=\"post[title]\" id=\"post_title\">")),
+            ("{{ search_field('title') }}", format!("<input type=\"search\" value=\"{e}\" name=\"post[title]\" id=\"post_title\">")),
+            ("{{ color_field('title') }}", "<input type=\"color\" value=\"#000000\" name=\"post[title]\" id=\"post_title\">".to_string()),
+            ("{{ file_field('photos', multiple=true) }}", "<input multiple=\"multiple\" type=\"file\" name=\"post[photos][]\" id=\"post_photos\">".to_string()),
+        ] {
+            let source = format!("{{{{ form_with(model=post, scope='post', url='/posts') }}}}{fields}{{{{ end_form() }}}}");
+            let form = format!("<form action=\"/posts\" accept-charset=\"UTF-8\" method=\"post\">{token}{expected}</form>");
+            assert_eq!(render("t.html.jinja", &source), form, "{fields}");
+        }
         assert_eq!(render("t.json.jinja", "{{ x }} {{ post_url(1) }}"), r#""\u003cscript\u003e\"'\u0026" "/posts/1""#);
         assert_eq!(render("t.text.jinja", "{{ x }}"), x);
+        assert_eq!(
+            render("t.json.jinja", "{{ [new_post, post] }}"),
+            r#"[{"id":null},{"id":1,"title":"\u003cscript\u003e\"'\u0026","body":"\u003cscript\u003e\"'\u0026","status":"\u003cscript\u003e\"'\u0026","tag_ids":[1,3]}]"#
+        );
     }
 
     #[test]
     fn datetime_local_value_keeps_seconds_only_when_set() {
         assert_eq!(datetime_local_value("2026-12-01 20:59:00"), "2026-12-01 20:59");
         assert_eq!(datetime_local_value("2026-12-01 20:59:24.029562"), "2026-12-01 20:59:24");
+    }
+
+    #[test]
+    fn color_value_keeps_hex_colors_only() {
+        assert_eq!(color_value("#ABCdef"), "#abcdef");
+        assert_eq!(color_value("red"), "#000000");
     }
 }

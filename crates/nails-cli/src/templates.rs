@@ -507,7 +507,7 @@ fn __SINGULAR___params(c: &Ctx) -> Result<Params> {
 {{ link_to("New __HUMAN_LOWER__", new___SINGULAR___path()) }}
 "##;
 
-    pub const PARTIAL: &str = r##"<div id="__SINGULAR___{{ __SINGULAR__.id }}">
+    pub const PARTIAL: &str = r##"<div id="{{ dom_id(__SINGULAR__) }}">
 __ATTRIBUTES__</div>
 "##;
 
@@ -1136,6 +1136,7 @@ fn should_sign_in_with_valid_credentials() {
     let user = fixture::<User>("one");
     assert_difference(|| Session::count().unwrap(), 1, || sign_in(&mut t, &user, "password"));
     t.assert_redirected_to("/");
+    assert!(t.signed_cookie("session_id").is_some());
 }
 
 #[test]
@@ -1162,12 +1163,12 @@ fn should_rate_limit_sign_in() {
 #[test]
 fn should_sign_out() {
     let mut t = app();
-    let user = fixture::<User>("one");
-    sign_in(&mut t, &user, "password");
+    sign_in_as(&mut t, &fixture::<User>("one"));
     assert_difference(|| Session::count().unwrap(), -1, || {
         t.delete(&t.path("session"));
     });
     t.assert_redirected_to(&t.path("new_session"));
+    assert_eq!(t.signed_cookie("session_id"), None);
 }
 
 #[test]
@@ -1313,6 +1314,27 @@ impl PasswordsMailer {
 {{ edit_password_url(token) }}
 "##;
 
+    pub const SESSION_TEST_HELPER: &str = r##"// Signs users in and out of integration tests without the sign-in form,
+// like Rails' test/test_helpers/session_test_helper.rb.
+#![allow(dead_code)]
+
+use crate::test_helper::*;
+
+/// Signs `user` in with a new `Session` and its signed `session_id` cookie.
+pub fn sign_in_as(t: &mut IntegrationTest, user: &User) {
+    let session = user.sessions().create(&Params::new()).unwrap();
+    t.set_signed_cookie("session_id", &session.id.to_string());
+}
+
+/// Deletes the signed-in `Session` and its cookie.
+pub fn sign_out(t: &mut IntegrationTest) {
+    if let Some(id) = t.signed_cookie("session_id").and_then(|id| id.parse::<i64>().ok()) {
+        Session::find(id).unwrap().destroy().unwrap();
+    }
+    t.delete_cookie("session_id");
+}
+"##;
+
     pub const PASSWORDS_CONTROLLER_TEST: &str = r##"use crate::test_helper::*;
 
 fn reset_password(t: &mut IntegrationTest, token: &str, password: &str, confirmation: &str) {
@@ -1345,7 +1367,7 @@ fn should_email_reset_instructions() {
 #[test]
 fn should_respond_the_same_for_an_unknown_email_address() {
     let mut t = app();
-    assert_enqueued_jobs(0, || {
+    assert_no_enqueued_jobs(|| {
         t.post(&t.path("passwords"), &[("email_address", "missing@example.com".to_string())]);
     });
     t.assert_redirected_to(&t.path("new_session"));
@@ -1357,6 +1379,16 @@ fn should_get_edit_with_a_valid_token() {
     let token = fixture::<User>("one").password_reset_token();
     t.get(&t.path_for("edit_password", &token));
     t.assert_response("success");
+}
+
+#[test]
+fn should_reject_an_expired_token() {
+    let mut t = app();
+    let token = fixture::<User>("one").password_reset_token();
+    travel(std::time::Duration::from_secs(16 * 60), || {
+        t.get(&t.path_for("edit_password", &token));
+    });
+    t.assert_redirected_to(&t.path("new_password"));
 }
 
 #[test]

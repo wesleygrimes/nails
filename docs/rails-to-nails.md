@@ -43,9 +43,13 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | Rails | Nails |
 |---|---|
 | `has_many :comments, dependent: :destroy` | `#[has_many(Comment, dependent = destroy)]` on the struct |
+| `dependent: :delete_all` / `:nullify` | `dependent = delete_all` (`delete` on `has_one`) / `dependent = nullify` (also clears the type for `as =`) |
+| `dependent: :restrict_with_error` | `dependent = restrict_with_error`: `destroy()` returns `Error::RecordInvalid` with "Cannot delete record because dependent comments exist" on base |
+| `dependent: :restrict_with_exception` | `dependent = restrict_with_exception`: `destroy()` returns `Error::DeleteRestriction` (500) |
+| `has_many :comments, -> { order(created_at: :desc) }` | `#[has_many(Comment, order = "created_at DESC")]`: applies to `post.comments()` and `includes`; column names only, like `order`, and bare names are qualified with the target table |
 | `belongs_to :post` | `#[belongs_to(Post)] pub post_id: i64` |
 | `has_one :profile, dependent: :destroy` | `#[has_one(Profile, dependent = destroy)]` → `profile()`, `create_profile` |
-| `has_many :tags, through: :taggings` | `#[has_many(Tag, through = Tagging)]` → `post.tags()` |
+| `has_many :tags, through: :taggings` | `#[has_many(Tag, through = Tagging)]` → `post.tags()`; `dependent = destroy` deletes the taggings |
 | `post.comments.create(params)` | `post.comments().create(&params)?` |
 | `post.comments << comment`, `post.comment_ids` | `post.add_comment(&mut comment)?`, `post.comment_ids()?` |
 | `post.tags << tag`, `post.tags.delete(tag)` | `post.add_tag(&mut tag)?`, `post.remove_tag(&tag)?` (join records only) |
@@ -54,7 +58,7 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | `post.comments` (preloaded) | `post.many(Post::COMMENTS)`; `{{ post.comments }}` in templates |
 | `belongs_to :commentable, polymorphic: true` | `#[belongs_to(polymorphic)] commentable_id` + `commentable_type: String` → `comment.commentable::<Post>()?` (`None` for another type), `set_commentable(&post)` |
 | `Comment.includes(:commentable)` | `Comment::query().includes(Comment::COMMENTABLE.of::<Post>().of::<Article>()).load_included()?` (one query per type) → `comment.polymorphic::<Post>(Comment::COMMENTABLE)`; `{{ comment.commentable }}` in templates |
-| `has_many :comments, as: :commentable` | `#[has_many(Comment, as = commentable)]` (also `has_one`, `dependent = destroy`, `includes`) |
+| `has_many :comments, as: :commentable` | `#[has_many(Comment, as = commentable)]` (also `has_one`, `dependent`, `order`, `includes`) |
 | `g model Comment commentable:references{polymorphic}` | same; `t.references_polymorphic("commentable")` in the migration |
 | fixtures: `commentable: one (Post)` | same |
 
@@ -91,6 +95,8 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | `index.json.jbuilder` | `index.json.jinja` (values auto JSON-encoded) |
 | `<%= yield %>` / `content_for :title` | `{{ yield }}` / `{{ content_for("title", "...") }}` |
 | `link_to`, `button_to`, `form_with` | same names, Jinja call syntax |
+| `f.select :status, choices, include_blank: true`, `f.collection_select`, `f.radio_button`, `f.file_field` (`multipart: true`) | `select("status", choices, include_blank=true)`, `collection_select`, `radio_button`, `file_field` (`form_with(..., multipart=true)`), plus `time_field`, `search_field`, `color_field` |
+| `dom_id(post)`, `dom_id(post, :edit)` | `dom_id(post)`, `dom_id(post, "edit")` |
 | `rails new --api` | `nails new --api` (no sessions, CSRF or views) |
 | `rails new -d postgresql` | `nails new -d postgresql` |
 
@@ -117,7 +123,13 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | `assert_select "h1", "Posts"`, `count: 2` | `t.assert_select_text("h1", "Posts")`, `t.assert_select_count("li", 2)` |
 | `assert_difference("Post.count") { }` | `assert_difference(\|\| Post::count().unwrap(), 1, \|\| { ... })` |
 | `assert_queries_count(2) { }` | `assert_queries_count(2, \|\| { ... })` |
-| `assert_enqueued_jobs`, `assert_emails` | same names, plus `perform_enqueued_jobs()` |
+| `assert_enqueued_jobs`, `assert_no_enqueued_jobs`, `assert_performed_jobs`, `assert_emails`, `assert_no_emails` | same names, plus `perform_enqueued_jobs()` |
+| `assert_enqueued_with(job: CleanupJob, args: [1]) { }` | `assert_enqueued_with(\|job: &CleanupJob\| job.post_id == 1, \|\| { ... })` |
+| `assert_changes -> { post.title }, from: "a", to: "b" { }`, `assert_no_changes` | `assert_changes(\|\| post.reload().unwrap().title, "a", "b", \|\| { ... })`, `assert_no_changes(\|\| ..., \|\| { ... })` |
+| `travel_to(time) { }`, `travel 1.day { }`, `freeze_time { }` | `travel_to(time, \|\| ...)`, `travel(Duration::from_secs(86_400), \|\| ...)`, `freeze_time(\|\| ...)` (moves `nails::now()` on the test's thread) |
+| `sign_in_as(user)` (from `g authentication`) | `sign_in_as(&mut t, &user)`, `sign_out(&mut t)` in test/test_helpers/session_test_helper.rs |
+| fixtures: `<%= 2.days.ago %>`, `<%= Time.current %>`, `<%= Date.current %>` | `{{ 2.days.ago }}`, `{{ 3.hours.from_now }}`, `{{ now }}`, `{{ today }}` (seconds to weeks; no other Ruby) |
+| `fixture_file_upload`, multipart posts | not yet (needs multipart params, #7) |
 | `bin/rails test:system` | `nails test:system` (headless Chrome; fixtures reloaded per test, one test at a time) |
 | `bin/rails g system_test posts` | `nails g system_test posts` (the first adds test/system and the `system-tests` feature) |
 | `visit posts_url; click_on "New post"` | `t.visit(&t.path("posts")); t.click_on("New post")` |
