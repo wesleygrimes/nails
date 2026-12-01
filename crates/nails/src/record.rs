@@ -15,8 +15,8 @@ use serde::ser::SerializeStruct;
 use serde::{Serialize, Serializer};
 
 use crate::DateTime;
-use crate::assoc::{Loaded, Preload};
-use crate::db::{Config, Connection, Dialect, Row, ToValue, Value, quote_ident};
+use crate::assoc::{Association, AssociationKind, Loaded, Preload};
+use crate::db::{Config, Connection, Dialect, FromValue, Row, ToValue, Value, quote_ident};
 use crate::error::{Error, Result};
 use crate::params::Params;
 
@@ -99,6 +99,13 @@ pub fn on_connect(hook: impl Fn() -> Result<()> + Send + Sync + 'static) {
     let _ = ON_CONNECT.set(Box::new(hook));
 }
 
+type AfterCommit = Box<dyn FnOnce() -> Result<()>>;
+
+thread_local! {
+    static OPEN_TRANSACTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static AFTER_COMMIT: RefCell<Vec<AfterCommit>> = const { RefCell::new(Vec::new()) };
+}
+
 /// `ActiveRecord::Base.transaction { ... }`. Nests via savepoints, so a
 /// failure inside an inner block only rolls back that block. A panic rolls
 /// back too, so the thread's connection isn't left mid-transaction.
@@ -112,7 +119,11 @@ pub fn transaction<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     if outermost {
         log_sql("TRANSACTION", "BEGIN", &[], started);
     }
+    let queued = AFTER_COMMIT.with_borrow(Vec::len);
+    OPEN_TRANSACTIONS.set(OPEN_TRANSACTIONS.get() + 1);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|panic| {
+        OPEN_TRANSACTIONS.set(OPEN_TRANSACTIONS.get() - 1);
+        AFTER_COMMIT.with_borrow_mut(|q| q.truncate(queued));
         let started = Instant::now();
         let _ = with_connection(|c| c.rollback());
         if outermost {
@@ -120,15 +131,39 @@ pub fn transaction<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
         }
         std::panic::resume_unwind(panic)
     });
+    OPEN_TRANSACTIONS.set(OPEN_TRANSACTIONS.get() - 1);
     let started = Instant::now();
-    match &result {
-        Ok(_) => with_connection(|c| c.commit())?,
-        Err(_) => with_connection(|c| c.rollback())?,
+    let ended = match &result {
+        Ok(_) => with_connection(|c| c.commit()),
+        Err(_) => with_connection(|c| c.rollback()),
+    };
+    if result.is_err() || ended.is_err() {
+        AFTER_COMMIT.with_borrow_mut(|q| q.truncate(queued));
     }
+    ended?;
     if outermost {
         log_sql("TRANSACTION", if result.is_ok() { "COMMIT" } else { "ROLLBACK" }, &[], started);
     }
+    if OPEN_TRANSACTIONS.get() == 0 {
+        for callback in AFTER_COMMIT.take() {
+            if let Err(e) = callback() {
+                crate::log(format!("after_commit failed: {e}"));
+            }
+        }
+    }
     result
+}
+
+/// Runs `f` once the outermost [`transaction`] commits, or right away when
+/// none is open; dropped if the transaction rolls back. Errors are logged,
+/// since the data is already committed. A test's own transaction doesn't
+/// count, so callbacks still run in tests, as in Rails.
+pub fn after_commit(f: impl FnOnce() -> Result<()> + 'static) -> Result<()> {
+    if OPEN_TRANSACTIONS.get() == 0 {
+        return f();
+    }
+    AFTER_COMMIT.with_borrow_mut(|q| q.push(Box::new(f)));
+    Ok(())
 }
 
 /// Converts a field or parameter into a SQL [`Value`].
@@ -225,6 +260,12 @@ pub trait Callbacks {
     fn after_destroy(&self) -> Result<()> {
         Ok(())
     }
+    /// After a save or destroy, once the outermost transaction commits (see
+    /// [`after_commit`]). The place to enqueue jobs and mail, so they never
+    /// see a row that was rolled back.
+    fn after_commit(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Anything that can stand in a URL segment: `post_path(@post)`.
@@ -245,13 +286,19 @@ to_param_display!(i64, i32, u32, u64, str, String);
 
 /// The ActiveRecord API. Implemented by `#[nails::model]`; every query and
 /// persistence method is provided.
-pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks {
+pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks + 'static {
     const TABLE: &'static str;
     const MODEL_NAME: &'static str;
     /// The key forms are nested under: `post` for `post[title]`.
     const PARAM_KEY: &'static str;
     /// Every column except `id`, in struct order.
     const COLUMNS: &'static [&'static str];
+    /// Whether the model opted into `#[nails(callbacks)]`; without it,
+    /// saves skip queuing `after_commit`.
+    const HAS_CALLBACKS: bool = false;
+    /// `(foreign_key, counter_column)` for each `belongs_to ..., counter_cache`.
+    #[doc(hidden)]
+    const COUNTER_CACHES: &'static [(&'static str, &'static str)] = &[];
 
     fn id(&self) -> i64;
     fn set_id(&mut self, id: i64);
@@ -260,7 +307,10 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks {
     fn values(&self) -> Vec<Value>;
     /// Type-casts and assigns one attribute; returns false for unknown names.
     fn assign_attribute(&mut self, name: &str, value: &str) -> bool;
-    fn touch(&mut self, now: DateTime, creating: bool);
+    fn set_timestamps(&mut self, now: DateTime, creating: bool);
+    /// Assigns one column from a SQL value.
+    #[doc(hidden)]
+    fn set_value(&mut self, column: &str, value: &Value) -> Result<()>;
     #[doc(hidden)]
     fn dirty(&self) -> &Dirty;
     #[doc(hidden)]
@@ -272,6 +322,13 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks {
 
     /// `has_many ..., dependent: :destroy`, generated by the derive.
     fn destroy_dependents(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// `belongs_to ..., counter_cache: true, touch: true`, generated by the
+    /// derive. Runs after the row is written or deleted.
+    #[doc(hidden)]
+    fn sync_belongs_to(&self, _write: Write) -> Result<()> {
         Ok(())
     }
 
@@ -294,6 +351,11 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks {
     /// `Post.where(title: "Hello")`
     fn where_eq(column: &str, value: impl ToValue) -> Relation<Self> {
         Self::query().where_eq(column, value)
+    }
+
+    /// `Post.where.not(title: "Hello")`
+    fn where_not(column: &str, value: impl ToValue) -> Relation<Self> {
+        Self::query().where_not(column, value)
     }
 
     /// `Post.order(created_at: :desc)` is written `Post::order("created_at DESC")`.
@@ -334,6 +396,84 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks {
 
     fn exists(id: i64) -> Result<bool> {
         Self::query().where_eq("id", id).exists()
+    }
+
+    /// `Post.find_by!(title: "Hello")`: `RecordNotFound` (404) when missing.
+    fn find_by_bang(column: &str, value: impl ToValue) -> Result<Self> {
+        Self::find_by(column, value)?.ok_or_else(|| Error::RecordNotFound(format!("Couldn't find {}", Self::MODEL_NAME)))
+    }
+
+    /// `Post.find_or_initialize_by(title: "Hello")`
+    fn find_or_initialize_by(attributes: &[(&str, &dyn ToValue)]) -> Result<Self> {
+        Self::query().find_or_initialize_by(attributes)
+    }
+
+    /// `Post.find_or_create_by!(title: "Hello")`
+    fn find_or_create_by(attributes: &[(&str, &dyn ToValue)]) -> Result<Self> {
+        Self::query().find_or_create_by(attributes)
+    }
+
+    /// `Post.none`
+    fn none() -> Relation<Self> {
+        Self::query().none()
+    }
+
+    /// `Post.pluck(:title)`
+    fn pluck<T: FromValue>(column: &str) -> Result<Vec<T>> {
+        Self::query().pluck(column)
+    }
+
+    /// `Post.find_each(batch_size: 1000) { }`
+    fn find_each(batch_size: i64, f: impl FnMut(Self) -> Result<()>) -> Result<()> {
+        Self::query().find_each(batch_size, f)
+    }
+
+    /// `Post.update_all(views: 0)`
+    fn update_all(updates: &[(&str, &dyn ToValue)]) -> Result<usize> {
+        Self::query().update_all(updates)
+    }
+
+    /// `Post.update_counters(id, comments_count: 1)`: adds to each counter
+    /// in one UPDATE, skipping validations, callbacks and `updated_at`.
+    fn update_counters(id: i64, counters: &[(&str, i64)]) -> Result<usize> {
+        let mut sets = vec![];
+        let mut binds = vec![];
+        for (column, by) in counters {
+            if !Self::COLUMNS.contains(column) {
+                return Err(unknown_attribute::<Self>(column));
+            }
+            let quoted = quote_ident(column);
+            sets.push(format!("{quoted} = COALESCE({quoted}, 0) + ?"));
+            binds.push((column.to_string(), Value::Integer(*by)));
+        }
+        Self::query().where_eq("id", id).update_set(&sets.join(", "), binds)
+    }
+
+    /// `Post.reset_counters(id, :comments)`: recounts a has_many into its
+    /// counter cache column.
+    fn reset_counters<T: Model>(id: i64, association: Association<Self, T>) -> Result<()> {
+        let AssociationKind::HasMany { foreign_key } = association.kind else {
+            return Err(Error::Other(format!("reset_counters needs a has_many, not {}", association.name)));
+        };
+        let column = T::COUNTER_CACHES.iter().find(|(fk, _)| *fk == foreign_key).map_or_else(|| format!("{}_count", association.name), |(_, c)| c.to_string());
+        let count = Relation::<T>::new().where_eq(foreign_key, id).count()?;
+        Self::query().where_eq("id", id).update_all(&[(&column, &count)])?;
+        Ok(())
+    }
+
+    /// `Post.insert_all([...])`: one multi-row INSERT, skipping validations,
+    /// callbacks and rows that hit a unique index. Every row needs the same
+    /// columns; `created_at`/`updated_at` are filled in when left out.
+    /// Returns the number of rows inserted.
+    fn insert_all(rows: &[&[(&str, &dyn ToValue)]]) -> Result<usize> {
+        insert_rows::<Self>(rows, None)
+    }
+
+    /// `Post.upsert_all([...], unique_by: :slug)`: like `insert_all`, but a
+    /// row matching an existing one on the `unique_by` columns (which need a
+    /// unique index) updates it instead. Returns the rows inserted or updated.
+    fn upsert_all(rows: &[&[(&str, &dyn ToValue)]], unique_by: &[&str]) -> Result<usize> {
+        insert_rows::<Self>(rows, Some(unique_by))
     }
 
     // -- Building ----------------------------------------------------------
@@ -408,6 +548,12 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks {
         self.saved_changes().contains(&attribute)
     }
 
+    /// `post.attribute_before_last_save(:title)`; `None` after a create.
+    fn attribute_before_last_save(&self, attribute: &str) -> Option<Value> {
+        let i = Self::COLUMNS.iter().position(|c| *c == attribute)?;
+        Some(self.dirty().before_last_save.as_ref()?[i].clone())
+    }
+
     // -- Persistence -------------------------------------------------------
 
     /// `post.save`: validates, stamps timestamps, then INSERTs or UPDATEs.
@@ -420,6 +566,12 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks {
         if !errors.is_empty() {
             return Err(Error::RecordInvalid(errors));
         }
+        self.create_or_update()
+    }
+
+    /// `save(validate: false)`: callbacks and the write, without validations.
+    #[doc(hidden)]
+    fn create_or_update(&mut self) -> Result<()> {
         let before = self.clone();
         let result = transaction(|| {
             let creating = self.is_new_record();
@@ -430,12 +582,18 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks {
                 self.before_update()?
             }
             self.persist(creating)?;
+            self.sync_belongs_to(if creating { Write::Create } else { Write::Update })?;
             if creating {
                 self.after_create()?
             } else {
                 self.after_update()?
             }
-            self.after_save()
+            self.after_save()?;
+            if Self::HAS_CALLBACKS {
+                let record = self.clone();
+                after_commit(move || record.after_commit())?;
+            }
+            Ok(())
         });
         if result.is_err() {
             *self = before;
@@ -455,7 +613,7 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks {
             self.dirty_mut().saved_changes.clear();
             return Ok(());
         }
-        self.touch(crate::now(), creating);
+        self.set_timestamps(crate::now(), creating);
         let lock = if creating { None } else { lock_version(self) };
         if let Some(version) = lock {
             self.assign_attribute(LOCK_COLUMN, &(version + 1).to_string());
@@ -492,7 +650,7 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks {
         }
         let dirty = self.dirty_mut();
         dirty.saved_changes = changed;
-        dirty.original = Some(values);
+        dirty.before_last_save = dirty.original.replace(values);
         Ok(())
     }
 
@@ -502,16 +660,88 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks {
         self.save()
     }
 
+    /// `post.update_attribute(:title, "x")`: assigns and saves without
+    /// validations. Callbacks still run.
+    fn update_attribute(&mut self, column: &str, value: impl ToValue) -> Result<()> {
+        self.set_value(column, &value.to_value())?;
+        self.create_or_update()
+    }
+
+    /// `post.update_columns(views: 0)`: one UPDATE of these columns, skipping
+    /// validations, callbacks and `updated_at`.
+    fn update_columns(&mut self, updates: &[(&str, &dyn ToValue)]) -> Result<()> {
+        if self.is_new_record() {
+            return Err(Error::Other(format!("can't update columns of a new {}", Self::MODEL_NAME)));
+        }
+        let mut record = self.clone();
+        for (column, value) in updates {
+            record.set_value(column, &value.to_value())?;
+        }
+        Self::query().where_eq("id", self.id()).update_all(updates)?;
+        *self = record;
+        mark_saved(self, updates.iter().map(|(c, _)| *c));
+        Ok(())
+    }
+
+    /// `post.update_column(:views, 0)`
+    fn update_column(&mut self, column: &str, value: impl ToValue) -> Result<()> {
+        self.update_columns(&[(column, &value)])
+    }
+
+    /// `post.increment!(:views, by)`: adds `by` in the database, so
+    /// concurrent increments all count. Skips validations, callbacks and
+    /// `updated_at`.
+    fn increment(&mut self, column: &str, by: i64) -> Result<()> {
+        if self.is_new_record() {
+            return Err(Error::Other(format!("can't increment a new {}", Self::MODEL_NAME)));
+        }
+        let current: Option<i64> = FromValue::from_value(&column_value(self, column)?).map_err(Error::Database)?;
+        let mut record = self.clone();
+        record.set_value(column, &Value::Integer(current.unwrap_or(0) + by))?;
+        Self::update_counters(self.id(), &[(column, by)])?;
+        *self = record;
+        mark_saved(self, [column]);
+        Ok(())
+    }
+
+    /// `post.decrement!(:views, by)`
+    fn decrement(&mut self, column: &str, by: i64) -> Result<()> {
+        self.increment(column, -by)
+    }
+
+    /// `post.toggle!(:published)`: flips a boolean and saves it without
+    /// validations.
+    fn toggle(&mut self, column: &str) -> Result<()> {
+        let current = bool::from_value(&column_value(self, column)?).map_err(Error::Database)?;
+        self.update_attribute(column, !current)
+    }
+
+    /// `post.touch`: sets `updated_at` to now, skipping validations and
+    /// callbacks. Does nothing without an `updated_at` column.
+    fn touch(&mut self) -> Result<()> {
+        if !Self::COLUMNS.contains(&"updated_at") {
+            return Ok(());
+        }
+        self.update_column("updated_at", crate::now())
+    }
+
     /// `post.destroy`
     fn destroy(&self) -> Result<()> {
         transaction(|| {
             self.before_destroy()?;
             self.destroy_dependents()?;
             let lock = lock_version(self);
-            if delete_row(self, lock)? == 0 && lock.is_some() {
-                return Err(Error::StaleObject(format!("Attempted to destroy a stale object: {}.", Self::MODEL_NAME)));
+            match delete_row(self, lock)? {
+                0 if lock.is_some() => return Err(Error::StaleObject(format!("Attempted to destroy a stale object: {}.", Self::MODEL_NAME))),
+                0 => {}
+                _ => self.sync_belongs_to(Write::Destroy)?,
             }
-            self.after_destroy()
+            self.after_destroy()?;
+            if Self::HAS_CALLBACKS {
+                let record = self.clone();
+                after_commit(move || record.after_commit())?;
+            }
+            Ok(())
         })
     }
 
@@ -550,6 +780,122 @@ fn lock_version<M: Model>(record: &M) -> Option<i64> {
     }
 }
 
+fn column_value<M: Model>(record: &M, column: &str) -> Result<Value> {
+    let i = M::COLUMNS.iter().position(|c| *c == column).ok_or_else(|| unknown_attribute::<M>(column))?;
+    Ok(record.values().swap_remove(i))
+}
+
+fn unknown_attribute<M: Model>(column: &str) -> Error {
+    Error::UnknownAttributeReference(format!("unknown attribute '{column}' for {}", M::MODEL_NAME))
+}
+
+/// Records `columns` as written, so they no longer count as changed.
+fn mark_saved<'a, M: Model>(record: &mut M, columns: impl IntoIterator<Item = &'a str>) {
+    let values = record.values();
+    if let Some(original) = record.dirty_mut().original.as_mut() {
+        for column in columns {
+            if let Some(i) = M::COLUMNS.iter().position(|c| *c == column) {
+                original[i] = values[i].clone();
+            }
+        }
+    }
+}
+
+/// The write `sync_belongs_to` follows.
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq)]
+pub enum Write {
+    Create,
+    Update,
+    Destroy,
+}
+
+/// `belongs_to ..., counter_cache: true, touch: true`: after `record` is
+/// saved or destroyed, moves its parent's counter and touches the parents it
+/// left and points at. An update only moves the counter when the foreign
+/// key's value before the save is known.
+#[doc(hidden)]
+pub fn sync_belongs_to<C: Model, P: Model>(record: &C, foreign_key: &str, counter_cache: Option<&str>, touch: bool, write: Write) -> Result<()> {
+    let id = |v: Option<Value>| match v {
+        Some(Value::Integer(id)) => Some(id),
+        _ => None,
+    };
+    let current = id(Some(column_value(record, foreign_key)?));
+    let (from, to) = match write {
+        Write::Destroy => (current, None),
+        _ if !record.saved_change_to(foreign_key) => (None, None),
+        Write::Create => (None, current),
+        Write::Update => match record.attribute_before_last_save(foreign_key) {
+            Some(before) => (id(Some(before)), current),
+            None => (None, None),
+        },
+    };
+    if let Some(column) = counter_cache {
+        for (parent, by) in [(from, -1), (to, 1)] {
+            if let Some(parent) = parent {
+                P::update_counters(parent, &[(column, by)])?;
+            }
+        }
+    }
+    if touch && P::COLUMNS.contains(&"updated_at") && (write == Write::Destroy || !record.saved_changes().is_empty()) {
+        let mut ids: Vec<i64> = [from, current].into_iter().flatten().collect();
+        ids.dedup();
+        P::query().where_in("id", &ids).update_all(&[("updated_at", &crate::now())])?;
+    }
+    Ok(())
+}
+
+/// The INSERT behind `insert_all` and, with `unique_by`, `upsert_all`.
+fn insert_rows<M: Model>(rows: &[&[(&str, &dyn ToValue)]], unique_by: Option<&[&str]>) -> Result<usize> {
+    let Some(first) = rows.first() else {
+        return Ok(0);
+    };
+    let given: Vec<&str> = first.iter().map(|(c, _)| *c).collect();
+    for column in given.iter().chain(unique_by.unwrap_or_default()) {
+        if *column != "id" && !M::COLUMNS.contains(column) {
+            return Err(unknown_attribute::<M>(column));
+        }
+    }
+    let stamps: Vec<&str> = ["created_at", "updated_at"].into_iter().filter(|c| M::COLUMNS.contains(c) && !given.contains(c)).collect();
+    let now = crate::now().to_value();
+    let mismatch = || Error::Other(format!("{} insert_all rows must all have the same columns", M::MODEL_NAME));
+    let mut binds = vec![];
+    for row in rows {
+        if row.len() != given.len() {
+            return Err(mismatch());
+        }
+        for column in &given {
+            let (_, value) = row.iter().find(|(c, _)| c == column).ok_or_else(mismatch)?;
+            binds.push((column.to_string(), value.to_value()));
+        }
+        binds.extend(stamps.iter().map(|c| (c.to_string(), now.clone())));
+    }
+    let columns: Vec<&str> = given.iter().chain(&stamps).copied().collect();
+    let conflict = match unique_by {
+        None => "ON CONFLICT DO NOTHING".to_string(),
+        Some(keys) => {
+            let target = keys.iter().map(|k| quote_ident(k)).collect::<Vec<_>>().join(", ");
+            let sets: Vec<String> = columns
+                .iter()
+                .filter(|c| !keys.contains(c) && !(**c == "created_at" && stamps.contains(c)))
+                .map(|c| format!("{0} = excluded.{0}", quote_ident(c)))
+                .collect();
+            if sets.is_empty() { format!("ON CONFLICT ({target}) DO NOTHING") } else { format!("ON CONFLICT ({target}) DO UPDATE SET {}", sets.join(", ")) }
+        }
+    };
+    let row_sql = format!("({})", vec!["?"; columns.len()].join(", "));
+    let sql = format!(
+        "INSERT INTO {} ({}) VALUES {} {conflict}",
+        quote_ident(M::TABLE),
+        columns.iter().map(|c| quote_ident(c)).collect::<Vec<_>>().join(", "),
+        vec![row_sql; rows.len()].join(", ")
+    );
+    let started = Instant::now();
+    let n = with_connection(|c| c.execute(&sql, &bind_values(&binds)))?;
+    log_sql(&format!("{} Bulk {}", M::MODEL_NAME, if unique_by.is_some() { "Upsert" } else { "Insert" }), &sql, &binds, started);
+    Ok(n)
+}
+
 fn bind_values(binds: &[(String, Value)]) -> Vec<Value> {
     binds.iter().map(|(_, v)| v.clone()).collect()
 }
@@ -584,6 +930,7 @@ pub struct Relation<M> {
     joins: Vec<String>,
     includes: Vec<Box<dyn Preload<M>>>,
     lock: bool,
+    distinct: bool,
     _model: PhantomData<M>,
 }
 
@@ -600,6 +947,7 @@ impl<M: Model> Relation<M> {
             joins: vec![],
             includes: vec![],
             lock: false,
+            distinct: false,
             _model: PhantomData,
         }
     }
@@ -613,6 +961,36 @@ impl<M: Model> Relation<M> {
     pub fn where_eq(mut self, column: &str, value: impl ToValue) -> Self {
         self.wheres.push(format!("{}.{} = ?", quote_ident(M::TABLE), quote_ident(column)));
         self.binds.push((column.to_string(), value.to_value()));
+        self
+    }
+
+    /// `Post.where.not(title: "Hello")`
+    pub fn where_not(mut self, column: &str, value: impl ToValue) -> Self {
+        self.wheres.push(format!("NOT ({}.{} = ?)", quote_ident(M::TABLE), quote_ident(column)));
+        self.binds.push((column.to_string(), value.to_value()));
+        self
+    }
+
+    /// `Post.where(a).or(Post.where(b))`: rows matching either relation's
+    /// conditions. Only `other`'s conditions are used, not its order,
+    /// limit or joins.
+    pub fn or(mut self, other: Self) -> Self {
+        let all = |wheres: &[String]| if wheres.is_empty() { "1=1".to_string() } else { wheres.join(" AND ") };
+        self.wheres = vec![format!("(({}) OR ({}))", all(&self.wheres), all(&other.wheres))];
+        self.binds.extend(other.binds);
+        self
+    }
+
+    /// `Post.none`: matches no rows.
+    pub fn none(mut self) -> Self {
+        self.wheres.push("1=0".into());
+        self
+    }
+
+    /// `Post.distinct`: `SELECT DISTINCT`, for `load`, `pluck`, `count` and
+    /// the aggregates.
+    pub fn distinct(mut self) -> Self {
+        self.distinct = true;
         self
     }
 
@@ -645,6 +1023,34 @@ impl<M: Model> Relation<M> {
     pub fn create(&self, attributes: &Params) -> Result<M> {
         let mut record = self.build(attributes);
         record.save()?;
+        Ok(record)
+    }
+
+    /// `find_or_initialize_by(title: "x")`: the first match, or a new
+    /// unsaved record with these attributes (and the relation's scope).
+    pub fn find_or_initialize_by(self, attributes: &[(&str, &dyn ToValue)]) -> Result<M> {
+        let mut rel = self.conditions();
+        for (column, value) in attributes {
+            rel = rel.where_eq(column, value);
+        }
+        if let Some(found) = rel.take()? {
+            return Ok(found);
+        }
+        let mut record = self.build(&Params::default());
+        for (column, value) in attributes {
+            record.set_value(column, &value.to_value())?;
+        }
+        Ok(record)
+    }
+
+    /// `find_or_create_by!(title: "x")`: the first match, or a record
+    /// created with these attributes. `RecordInvalid` if that fails
+    /// validation.
+    pub fn find_or_create_by(self, attributes: &[(&str, &dyn ToValue)]) -> Result<M> {
+        let mut record = self.find_or_initialize_by(attributes)?;
+        if record.is_new_record() {
+            record.save()?;
+        }
         Ok(record)
     }
 
@@ -744,7 +1150,13 @@ impl<M: Model> Relation<M> {
     }
 
     fn select_sql(&self, select: &str) -> String {
-        let mut sql = format!("SELECT {select}{}", self.sql_from());
+        let distinct = if self.distinct { "DISTINCT " } else { "" };
+        format!("SELECT {distinct}{select}{}{}", self.sql_from(), self.tail())
+    }
+
+    /// ORDER BY, LIMIT and OFFSET.
+    fn tail(&self) -> String {
+        let mut sql = String::new();
         if let Some(o) = &self.order {
             sql.push_str(&format!(" ORDER BY {o}"));
         }
@@ -789,13 +1201,149 @@ impl<M: Model> Relation<M> {
 
     /// `Post.where(...).ids`
     pub fn ids(self) -> Result<Vec<i64>> {
+        self.pluck("id")
+    }
+
+    /// `Post.pluck(:title)`: one column, without loading records. Takes a
+    /// column name, optionally `table.column`, like `order`.
+    pub fn pluck<T: FromValue>(self, column: &str) -> Result<Vec<T>> {
+        let column = column_sql::<M>(column)?;
+        self.select_rows(&column)?.iter().map(|r| r.get_index(0)).collect()
+    }
+
+    /// `Post.pluck(:id, :title)`, for two columns.
+    pub fn pluck2<A: FromValue, B: FromValue>(self, a: &str, b: &str) -> Result<Vec<(A, B)>> {
+        let select = format!("{}, {}", column_sql::<M>(a)?, column_sql::<M>(b)?);
+        self.select_rows(&select)?.iter().map(|r| Ok((r.get_index(0)?, r.get_index(1)?))).collect()
+    }
+
+    /// `Post.pick(:title)`: the column from the first row matched.
+    pub fn pick<T: FromValue>(self, column: &str) -> Result<Option<T>> {
+        Ok(self.limit(1).pluck(column)?.into_iter().next())
+    }
+
+    fn select_rows(&self, select: &str) -> Result<Vec<Row>> {
         self.check()?;
-        let sql = self.select_sql(&format!("\"{}\".\"id\"", M::TABLE));
+        let sql = self.select_sql(select);
         let started = Instant::now();
-        let values: Vec<Value> = self.binds.iter().map(|(_, v)| v.clone()).collect();
-        let ids = with_connection(|c| c.query(&sql, &values)?.iter().map(|r| r.get_index(0)).collect::<Result<Vec<i64>>>())?;
-        log_sql(&format!("{} Ids", M::MODEL_NAME), &sql, &self.binds, started);
-        Ok(ids)
+        let rows = with_connection(|c| c.query(&sql, &bind_values(&self.binds)))?;
+        log_sql(&format!("{} Pluck", M::MODEL_NAME), &sql, &self.binds, started);
+        Ok(rows)
+    }
+
+    /// `Post.where(...).update_all(views: 0)`: one UPDATE, skipping
+    /// validations, callbacks and `updated_at`. Returns the number of rows
+    /// updated.
+    pub fn update_all(self, updates: &[(&str, &dyn ToValue)]) -> Result<usize> {
+        let mut sets = vec![];
+        let mut binds = vec![];
+        for (column, value) in updates {
+            if !M::COLUMNS.contains(column) {
+                return Err(unknown_attribute::<M>(column));
+            }
+            sets.push(format!("{} = ?", quote_ident(column)));
+            binds.push((column.to_string(), value.to_value()));
+        }
+        self.update_set(&sets.join(", "), binds)
+    }
+
+    fn update_set(self, sets: &str, mut binds: Vec<(String, Value)>) -> Result<usize> {
+        self.check()?;
+        let sql = format!("UPDATE \"{0}\" SET {sets} WHERE \"id\" IN ({1})", M::TABLE, self.select_sql(&format!("\"{}\".\"id\"", M::TABLE)));
+        binds.extend(self.binds);
+        let started = Instant::now();
+        let n = with_connection(|c| c.execute(&sql, &bind_values(&binds)))?;
+        log_sql(&format!("{} Update All", M::MODEL_NAME), &sql, &binds, started);
+        Ok(n)
+    }
+
+    /// `find_each`: calls `f` with each record, loading `batch_size` at a
+    /// time (see [`find_in_batches`](Self::find_in_batches)).
+    pub fn find_each(self, batch_size: i64, mut f: impl FnMut(M) -> Result<()>) -> Result<()> {
+        self.find_in_batches(batch_size, |batch| batch.into_iter().try_for_each(&mut f))
+    }
+
+    /// `find_in_batches`: loads `batch_size` records at a time in id order,
+    /// each batch starting after the last id of the one before, so rows
+    /// added or deleted meanwhile don't shift it. Order and limit are
+    /// ignored.
+    pub fn find_in_batches(self, batch_size: i64, f: impl FnMut(Vec<M>) -> Result<()>) -> Result<()> {
+        self.each_batch(batch_size, Self::load, M::id, f)
+    }
+
+    /// `in_batches`: like `find_in_batches`, but yields a relation over each
+    /// batch's ids, for `update_all` or `delete_all` in chunks.
+    pub fn in_batches(self, batch_size: i64, mut f: impl FnMut(Relation<M>) -> Result<()>) -> Result<()> {
+        self.each_batch(batch_size, Self::ids, |id| *id, |ids| f(Self::new().where_in("id", &ids)))
+    }
+
+    fn each_batch<T>(self, size: i64, load: impl Fn(Self) -> Result<Vec<T>>, id: impl Fn(&T) -> i64, mut f: impl FnMut(Vec<T>) -> Result<()>) -> Result<()> {
+        self.check()?;
+        let column = format!("{}.\"id\"", quote_ident(M::TABLE));
+        let mut after = None;
+        loop {
+            let mut rel = self.conditions().order_sql(&format!("{column} ASC")).limit(size);
+            if let Some(after) = after {
+                rel = rel.where_(&format!("{column} > ?"), &[&after]);
+            }
+            let batch = load(rel)?;
+            let Some(last) = batch.last() else { return Ok(()) };
+            after = Some(id(last));
+            let done = (batch.len() as i64) < size;
+            f(batch)?;
+            if done {
+                return Ok(());
+            }
+        }
+    }
+
+    /// A copy with this relation's conditions and joins only.
+    fn conditions(&self) -> Self {
+        Self { wheres: self.wheres.clone(), binds: self.binds.clone(), joins: self.joins.clone(), distinct: self.distinct, ..Self::new() }
+    }
+
+    /// `Post.sum(:views)`: 0 when nothing matches.
+    pub fn sum<T: FromValue>(self, column: &str) -> Result<T> {
+        match self.calculate("Sum", "SUM", column)? {
+            Value::Null => aggregate_value(Value::Integer(0)),
+            total => aggregate_value(total),
+        }
+    }
+
+    /// `Post.average(:rating)`: `None` when nothing matches.
+    pub fn average(self, column: &str) -> Result<Option<f64>> {
+        aggregate_value(self.calculate("Average", "AVG", column)?)
+    }
+
+    /// `Post.minimum(:views)`
+    pub fn minimum<T: FromValue>(self, column: &str) -> Result<Option<T>> {
+        aggregate_value(self.calculate("Minimum", "MIN", column)?)
+    }
+
+    /// `Post.maximum(:views)`
+    pub fn maximum<T: FromValue>(self, column: &str) -> Result<Option<T>> {
+        aggregate_value(self.calculate("Maximum", "MAX", column)?)
+    }
+
+    /// With a limit or offset, aggregates a subquery so `limit(10).sum` adds up at most 10 rows.
+    fn calculate(self, name: &str, function: &str, column: &str) -> Result<Value> {
+        self.check()?;
+        let column = column_sql::<M>(column)?;
+        let sql = if self.limit.is_some() || self.offset.is_some() {
+            format!("SELECT {function}(v) FROM ({}) subquery_for_{}", self.select_sql(&format!("{column} AS v")), name.to_lowercase())
+        } else {
+            let distinct = if self.distinct { "DISTINCT " } else { "" };
+            format!("SELECT {function}({distinct}{column}){}", self.sql_from())
+        };
+        let started = Instant::now();
+        let value = with_connection(|c| c.query_row(&sql, &bind_values(&self.binds)))?;
+        log_sql(&format!("{} {name}", M::MODEL_NAME), &sql, &self.binds, started);
+        Ok(value)
+    }
+
+    /// `Post.group(:status)`, for `count` or `sum` per group.
+    pub fn group(self, column: &str) -> Grouped<M> {
+        Grouped { relation: self, column: column.to_string(), having: vec![], binds: vec![] }
     }
 
     /// `delete_all`: one DELETE, skipping callbacks and dependents. Returns
@@ -851,12 +1399,14 @@ impl<M: Model> Relation<M> {
         self.first()
     }
 
-    /// With a limit or offset, counts a subquery so `limit(10).count` is at most 10.
+    /// With a limit or offset, counts a subquery so `limit(10).count` is at
+    /// most 10. With `distinct`, counts distinct rows.
     pub fn count(mut self) -> Result<i64> {
         self.check()?;
-        let sql = if self.limit.is_some() || self.offset.is_some() {
+        let sql = if self.limit.is_some() || self.offset.is_some() || self.distinct {
             self.order = None;
-            format!("SELECT COUNT(*) FROM ({}) subquery_for_count", self.select_sql("1 AS one"))
+            let select = if self.distinct { format!("\"{}\".*", M::TABLE) } else { "1 AS one".into() };
+            format!("SELECT COUNT(*) FROM ({}) subquery_for_count", self.select_sql(&select))
         } else {
             format!("SELECT COUNT(*){}", self.sql_from())
         };
@@ -877,6 +1427,70 @@ impl<M: Model> Relation<M> {
         let found = with_connection(|c| Ok(!c.query(&sql, &values)?.is_empty()))?;
         log_sql(&format!("{} Exists?", M::MODEL_NAME), &sql, &rel.binds, started);
         Ok(found)
+    }
+}
+
+/// `Post.group(:status)`: aggregates per value of a column, keyed by it.
+pub struct Grouped<M> {
+    relation: Relation<M>,
+    column: String,
+    having: Vec<String>,
+    binds: Vec<(String, Value)>,
+}
+
+impl<M: Model> Grouped<M> {
+    /// `having("COUNT(*) > ?", 1)`
+    pub fn having(mut self, condition: &str, binds: &[&dyn ToValue]) -> Self {
+        self.having.push(format!("({condition})"));
+        self.binds.extend(binds.iter().map(|b| ("?".to_string(), b.to_value())));
+        self
+    }
+
+    /// `Post.group(:status).count` -> `{"draft" => 2, "published" => 5}`
+    pub fn count<K: FromValue + Ord>(self) -> Result<BTreeMap<K, i64>> {
+        self.calculate("Count", "COUNT(*)")
+    }
+
+    /// `Post.group(:status).sum(:views)`
+    pub fn sum<K: FromValue + Ord, T: FromValue>(self, column: &str) -> Result<BTreeMap<K, T>> {
+        let column = column_sql::<M>(column)?;
+        self.calculate("Sum", &format!("SUM({column})"))
+    }
+
+    fn calculate<K: FromValue + Ord, T: FromValue>(self, name: &str, aggregate: &str) -> Result<BTreeMap<K, T>> {
+        let rel = self.relation;
+        rel.check()?;
+        let group = column_sql::<M>(&self.column)?;
+        let having = if self.having.is_empty() { String::new() } else { format!(" HAVING {}", self.having.join(" AND ")) };
+        let sql = format!("SELECT {group}, {aggregate}{} GROUP BY {group}{having}{}", rel.sql_from(), rel.tail());
+        let binds: Vec<(String, Value)> = rel.binds.into_iter().chain(self.binds).collect();
+        let started = Instant::now();
+        let rows = with_connection(|c| c.query(&sql, &bind_values(&binds)))?;
+        log_sql(&format!("{} {name}", M::MODEL_NAME), &sql, &binds, started);
+        rows.iter().map(|r| Ok((r.get_index(0)?, aggregate_value(r.get_index(1)?)?))).collect()
+    }
+}
+
+/// Reads an aggregate. Postgres returns SUM and AVG of integers as NUMERIC,
+/// which arrives as a decimal, so a whole one also reads as an integer.
+fn aggregate_value<T: FromValue>(value: Value) -> Result<T> {
+    T::from_value(&value)
+        .or_else(|e| match value {
+            Value::Real(f) if f.fract() == 0.0 => T::from_value(&Value::Integer(f as i64)),
+            Value::Decimal(d) if d.fract().is_zero() => T::from_value(&Value::Integer(i64::try_from(d).map_err(|_| e)?)),
+            _ => Err(e),
+        })
+        .map_err(Error::Database)
+}
+
+/// A column name, optionally `table.column`, quoted. A bare name is
+/// qualified with the model's table.
+fn column_sql<M: Model>(column: &str) -> Result<String> {
+    let parts = column.trim().split('.').map(order_ident).collect::<Option<Vec<_>>>();
+    match parts.as_deref() {
+        Some([column]) => Ok(format!("{}.{column}", quote_ident(M::TABLE))),
+        Some([table, column]) => Ok(format!("{table}.{column}")),
+        _ => Err(Error::UnknownAttributeReference(format!("{column:?} is not a column name"))),
     }
 }
 
@@ -969,8 +1583,15 @@ impl RawAttributes {
 
     /// Serialized into templates only, so it never reaches a `.json` response.
     pub fn for_forms(&self) -> Option<&Self> {
-        (!self.0.is_empty() && minijinja::value::serializing_for_value()).then_some(self)
+        (!self.0.is_empty() && serializing_for_view()).then_some(self)
     }
+}
+
+/// True while a model is being turned into a template value, so it can add
+/// the hidden fields view helpers read (`dom_id` reads `__nails_model`).
+#[doc(hidden)]
+pub fn serializing_for_view() -> bool {
+    minijinja::value::serializing_for_value()
 }
 
 impl Serialize for RawAttributes {
@@ -986,11 +1607,12 @@ impl Serialize for RawAttributes {
 pub struct Dirty {
     pub(crate) original: Option<Vec<Value>>,
     saved_changes: Vec<&'static str>,
+    before_last_save: Option<Vec<Value>>,
 }
 
 impl Dirty {
     pub fn loaded(values: Vec<Value>) -> Self {
-        Self { original: Some(values), saved_changes: vec![] }
+        Self { original: Some(values), ..Self::default() }
     }
 }
 

@@ -8,8 +8,103 @@ use syn::{Data, DeriveInput, Fields, Ident, LitStr, Path, parse_macro_input};
 
 /// The field `#[nails::model]` adds to hold input that failed to type-cast.
 const RAW_FIELD: &str = "__nails_raw";
+const MODEL_FIELD: &str = "__nails_model";
 /// The field `#[nails::model]` adds to hold column values as last loaded or saved.
 const DIRTY_FIELD: &str = "__nails_dirty";
+
+/// Methods of `Model`, `Validations`, `Callbacks`, `ToParam` and `Serialize`,
+/// which an enum's generated methods must not shadow.
+const RESERVED: &[&str] = &[
+    "id",
+    "set_id",
+    "from_row",
+    "values",
+    "assign_attribute",
+    "set_timestamps",
+    "set_value",
+    "dirty",
+    "dirty_mut",
+    "validate_derived",
+    "destroy_dependents",
+    "sync_belongs_to",
+    "query",
+    "all",
+    "where_",
+    "where_eq",
+    "where_not",
+    "where_in",
+    "order",
+    "order_sql",
+    "limit",
+    "offset",
+    "find",
+    "find_by",
+    "first",
+    "last",
+    "take",
+    "count",
+    "exists",
+    "find_by_bang",
+    "find_or_initialize_by",
+    "find_or_create_by",
+    "none",
+    "pluck",
+    "pick",
+    "find_each",
+    "update_all",
+    "update_counters",
+    "reset_counters",
+    "insert_all",
+    "upsert_all",
+    "new",
+    "create",
+    "assign_attributes",
+    "is_new_record",
+    "is_persisted",
+    "errors",
+    "is_valid",
+    "changed_attributes",
+    "changed",
+    "will_save_change_to",
+    "saved_changes",
+    "saved_change_to",
+    "attribute_before_last_save",
+    "save",
+    "create_or_update",
+    "persist",
+    "update",
+    "update_attribute",
+    "update_columns",
+    "update_column",
+    "increment",
+    "decrement",
+    "toggle",
+    "touch",
+    "destroy",
+    "delete",
+    "reload",
+    "with_lock",
+    "validate",
+    "before_validation",
+    "before_save",
+    "before_create",
+    "before_update",
+    "after_create",
+    "after_update",
+    "after_save",
+    "before_destroy",
+    "after_destroy",
+    "after_commit",
+    "to_param",
+    "serialize",
+    "default",
+    "clone",
+];
+
+/// The generated method an enum value would collide with, if any.
+fn enum_collision(value: &str) -> Option<String> {
+    [value.to_string(), format!("is_{value}"), format!("set_{value}")].into_iter().find(|name| RESERVED.contains(&name.as_str()))
+}
 
 /// Implements `nails::Model`, `nails::ToParam` and `serde::Serialize` for a struct.
 ///
@@ -20,14 +115,21 @@ const DIRTY_FIELD: &str = "__nails_dirty";
 ///
 /// Associations:
 /// - `#[has_many(Comment)]` on the struct adds `post.comments()`; add
-///   `dependent = destroy` to destroy them with the parent, and
-///   `foreign_key = "author_id"` to override the `post_id` default.
+///   `foreign_key = "author_id"` to override the `post_id` default, and
+///   `order = "created_at DESC"` to order both `comments()` and preloads.
+/// - `dependent = destroy`, `delete_all`, `nullify`, `restrict_with_error` or
+///   `restrict_with_exception` says what destroying the parent does to them,
+///   as in Rails (`has_one` takes `delete` instead of `delete_all`).
 /// - `#[belongs_to(Post)]` on a `post_id: i64` field adds `comment.post()` and
-///   the "Post must exist" validation. Add `optional` to skip the validation.
+///   the "Post must exist" validation. Add `optional` to skip the validation,
+///   `counter_cache` to keep `posts.comments_count` up to date (or
+///   `counter_cache = "column"`), and `touch` to bump the post's `updated_at`
+///   whenever the comment is saved or destroyed.
 ///
 /// - `#[has_one(Profile)]` adds `user.profile()`, `build_profile` and
-///   `create_profile`; `dependent = destroy` works here too.
-/// - `#[has_many(Tag, through = Tagging)]` adds `post.tags()` via a JOIN.
+///   `create_profile`.
+/// - `#[has_many(Tag, through = Tagging)]` adds `post.tags()` via a JOIN;
+///   with `dependent = destroy` it deletes the join records, not the tags.
 ///
 /// Every has_many also gets `add_comment(&mut comment)` (`<<`) and
 /// `comment_ids()`. Through associations add `remove_tag(&tag)` and
@@ -46,6 +148,12 @@ const DIRTY_FIELD: &str = "__nails_dirty";
 /// eager loading with `.includes(...)`.
 ///
 /// Callbacks: add `#[nails(callbacks)]` and implement `nails::Callbacks`.
+///
+/// `#[nails(enum(status = ["draft", "published"]))]` is Rails' `enum`, stored
+/// as the string itself on a `status: String` field. It adds `is_draft()`,
+/// `set_draft()`, the `Post::draft()` scope, `Post::STATUSES` and an
+/// inclusion validation. A value whose methods would shadow a `Model`
+/// method (`new`, `all`, `count`...) is a compile error.
 ///
 /// `#[nails(skip)]` on a field keeps it out of the table, like Rails'
 /// `attr_accessor`: it can be assigned from params but isn't loaded, saved or
@@ -102,7 +210,8 @@ pub fn derive_model(input: TokenStream) -> TokenStream {
 struct HasMany {
     model: Path,
     foreign_key: Option<String>,
-    dependent_destroy: bool,
+    dependent: Option<String>,
+    order: Option<String>,
     through: Option<Path>,
     one: bool,
     /// `as = commentable`: the other side is a polymorphic belongs_to.
@@ -114,6 +223,8 @@ struct BelongsTo {
     model: Option<Path>,
     field: Ident,
     optional: bool,
+    counter_cache: Option<String>,
+    touch: bool,
 }
 
 fn last_ident(path: &Path) -> String {
@@ -128,6 +239,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let mut has_callbacks = false;
     let mut has_secure_password = false;
     let mut has_many = vec![];
+    let mut enums: Vec<(Ident, Vec<LitStr>)> = vec![];
     for attr in &input.attrs {
         if attr.path().is_ident("nails") {
             attr.parse_nested_meta(|meta| {
@@ -137,8 +249,24 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                     has_callbacks = true;
                 } else if meta.path.is_ident("has_secure_password") {
                     has_secure_password = true;
+                } else if meta.path.is_ident("enum") {
+                    meta.parse_nested_meta(|e| {
+                        let field = e.path.get_ident().cloned().ok_or_else(|| e.error("expected a field name"))?;
+                        let content;
+                        let input = e.value()?;
+                        syn::bracketed!(content in input);
+                        let values = content.parse_terminated(|v| v.parse::<LitStr>(), syn::Token![,])?;
+                        for v in &values {
+                            syn::parse_str::<Ident>(&v.value()).map_err(|_| syn::Error::new_spanned(v, "enum values must be snake_case identifiers"))?;
+                            if let Some(name) = enum_collision(&v.value()) {
+                                return Err(syn::Error::new_spanned(v, format!("enum value {:?} would define `{name}`, which Model already has", v.value())));
+                            }
+                        }
+                        enums.push((field, values.into_iter().collect()));
+                        Ok(())
+                    })?;
                 } else {
-                    return Err(meta.error("expected `table = \"...\"`, `callbacks` or `has_secure_password`"));
+                    return Err(meta.error("expected `table = \"...\"`, `callbacks`, `has_secure_password` or `enum(...)`"));
                 }
                 Ok(())
             })?;
@@ -147,11 +275,17 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             let mut assoc: Option<HasMany> = None;
             attr.parse_nested_meta(|meta| {
                 if meta.path.is_ident("dependent") {
-                    let v: Ident = meta.value()?.parse()?;
-                    if v != "destroy" {
-                        return Err(meta.error("only `dependent = destroy` is supported"));
+                    let v = meta.value()?.parse::<Ident>()?.to_string();
+                    let delete = if one { "delete" } else { "delete_all" };
+                    if ![delete, "destroy", "nullify", "restrict_with_error", "restrict_with_exception"].contains(&v.as_str()) {
+                        return Err(
+                            meta.error(format!("expected `dependent = destroy`, `{delete}`, `nullify`, `restrict_with_error` or `restrict_with_exception`"))
+                        );
                     }
-                    assoc.as_mut().ok_or_else(|| meta.error("name the model first"))?.dependent_destroy = true;
+                    assoc.as_mut().ok_or_else(|| meta.error("name the model first"))?.dependent = Some(v);
+                } else if meta.path.is_ident("order") {
+                    let v: LitStr = meta.value()?.parse()?;
+                    assoc.as_mut().ok_or_else(|| meta.error("name the model first"))?.order = Some(v.value());
                 } else if meta.path.is_ident("foreign_key") {
                     let v: LitStr = meta.value()?.parse()?;
                     assoc.as_mut().ok_or_else(|| meta.error("name the model first"))?.foreign_key = Some(v.value());
@@ -165,15 +299,18 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                     let v: Ident = meta.value()?.parse()?;
                     assoc.as_mut().ok_or_else(|| meta.error("name the model first"))?.as_name = Some(v.to_string());
                 } else if assoc.is_none() {
-                    assoc = Some(HasMany { model: meta.path.clone(), foreign_key: None, dependent_destroy: false, through: None, one, as_name: None });
+                    assoc = Some(HasMany { model: meta.path.clone(), foreign_key: None, dependent: None, order: None, through: None, one, as_name: None });
                 } else {
-                    return Err(meta.error("expected `dependent = destroy`, `foreign_key = \"...\"`, `through = Model` or `as = name`"));
+                    return Err(meta.error("expected `dependent = ...`, `foreign_key = \"...\"`, `order = \"...\"`, `through = Model` or `as = name`"));
                 }
                 Ok(())
             })?;
             let assoc = assoc.ok_or_else(|| syn::Error::new_spanned(attr, "expected #[has_many(Model)] or #[has_one(Model)]"))?;
             if assoc.as_name.is_some() && (assoc.through.is_some() || assoc.foreign_key.is_some()) {
                 return Err(syn::Error::new_spanned(attr, "`as` can't be combined with `through` or `foreign_key`"));
+            }
+            if assoc.through.is_some() && assoc.dependent.as_ref().is_some_and(|d| d != "destroy") {
+                return Err(syn::Error::new_spanned(attr, "`through` only supports `dependent = destroy`"));
             }
             has_many.push(assoc);
         }
@@ -202,16 +339,35 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         for attr in f.attrs.iter().filter(|a| a.path().is_ident("belongs_to")) {
             let mut assoc: Option<BelongsTo> = None;
             attr.parse_nested_meta(|meta| {
+                let new = |model| BelongsTo { model, field: f.ident.clone().unwrap(), optional: false, counter_cache: None, touch: false };
+                let polymorphic = assoc.as_ref().is_some_and(|a| a.model.is_none());
                 if meta.path.is_ident("optional")
                     && let Some(assoc) = assoc.as_mut()
                 {
                     assoc.optional = true;
+                } else if meta.path.is_ident("counter_cache")
+                    && !polymorphic
+                    && let Some(assoc) = assoc.as_mut()
+                {
+                    let column = if meta.input.peek(syn::Token![=]) {
+                        meta.value()?.parse::<LitStr>()?.value()
+                    } else {
+                        format!("{}_count", cruet::to_plural(&param_key))
+                    };
+                    assoc.counter_cache = Some(column);
+                } else if meta.path.is_ident("touch")
+                    && !polymorphic
+                    && let Some(assoc) = assoc.as_mut()
+                {
+                    assoc.touch = true;
                 } else if meta.path.is_ident("polymorphic") && assoc.is_none() {
-                    assoc = Some(BelongsTo { model: None, field: f.ident.clone().unwrap(), optional: false });
+                    assoc = Some(new(None));
                 } else if assoc.is_none() {
-                    assoc = Some(BelongsTo { model: Some(meta.path.clone()), field: f.ident.clone().unwrap(), optional: false });
-                } else {
+                    assoc = Some(new(Some(meta.path.clone())));
+                } else if polymorphic {
                     return Err(meta.error("expected `optional`"));
+                } else {
+                    return Err(meta.error("expected `optional`, `counter_cache` or `touch`"));
                 }
                 Ok(())
             })?;
@@ -257,6 +413,34 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         }
     }
 
+    for (field, _) in &enums {
+        if !column_names.contains(&field.to_string()) {
+            return Err(syn::Error::new_spanned(field, "an enum goes on a `String` column of this struct"));
+        }
+    }
+    let enum_methods = enums.iter().map(|(field, values)| {
+        let column = field.to_string();
+        let constant = format_ident!("{}", cruet::to_plural(&column).to_uppercase());
+        let methods = values.iter().map(|v| {
+            let is = format_ident!("is_{}", v.value());
+            let set = format_ident!("set_{}", v.value());
+            let scope = format_ident!("{}", v.value());
+            quote! {
+                pub fn #is(&self) -> bool { self.#field == #v }
+                pub fn #set(&mut self) { self.#field = #v.to_string(); }
+                pub fn #scope() -> ::nails::Relation<Self> { ::nails::Relation::<Self>::new().where_eq(#column, #v) }
+            }
+        });
+        quote! {
+            pub const #constant: &'static [&'static str] = &[#(#values),*];
+            #( #methods )*
+        }
+    });
+    let enum_checks = enums.iter().map(|(field, values)| {
+        let column = field.to_string();
+        quote! { errors.validates_inclusion_of(#column, &self.#field, &[#(#values),*]); }
+    });
+
     let has_created = all.iter().any(|f| f == "created_at");
     let has_updated = all.iter().any(|f| f == "updated_at");
     let touch_created = has_created.then(|| quote! { if creating { self.created_at = now; } });
@@ -282,6 +466,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         let remove = format_ident!("remove_{}", singular);
         let ids = format_ident!("{}_ids", singular);
         let set_ids = format_ident!("set_{}_ids", singular);
+        let order = a.order.as_ref().map(|o| quote! { .order(#o) });
         let set_type = a.as_name.as_ref().map(|as_name| {
             let type_column = format!("{as_name}_type");
             quote! { ::nails::Model::assign_attribute(record, #type_column, #model_name); }
@@ -315,7 +500,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                     table: <#through as ::nails::Model>::TABLE,
                     owner_key: #fk,
                     target_key: #target_key,
-                });
+                }) #order;
 
                 /// `post.tags << tag`: creates the join record, saving `record` first if it's new.
                 pub fn #add(&self, record: &mut #model) -> ::nails::Result<()> {
@@ -368,7 +553,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 pub fn #method(&self) -> ::nails::Relation<#model> {
                     let through = <#through as ::nails::Model>::TABLE;
                     let target = <#model as ::nails::Model>::TABLE;
-                    ::nails::Relation::<#model>::new()
+                    Self::#constant.ordered(::nails::Relation::<#model>::new())
                         .joins(&format!("INNER JOIN \"{through}\" ON \"{target}\".\"id\" = \"{through}\".\"{}\"", #target_key))
                         .where_(&format!("\"{through}\".\"{}\" = ?", #fk), &[&self.id])
                 }
@@ -378,10 +563,10 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             let build = format_ident!("build_{}", name);
             let create = format_ident!("create_{}", name);
             return quote! {
-                pub const #constant: ::nails::Association<#ident, #model> = ::nails::Association::new(#name, #kind);
+                pub const #constant: ::nails::Association<#ident, #model> = ::nails::Association::new(#name, #kind) #order;
 
                 pub fn #method(&self) -> ::nails::Result<Option<#model>> {
-                    ::nails::Relation::<#model>::new() #scope .first()
+                    Self::#constant.ordered(::nails::Relation::<#model>::new()) #scope .first()
                 }
 
                 pub fn #build(&self, attributes: &::nails::Params) -> #model {
@@ -394,10 +579,10 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             };
         }
         quote! {
-            pub const #constant: ::nails::Association<#ident, #model> = ::nails::Association::new(#name, #kind);
+            pub const #constant: ::nails::Association<#ident, #model> = ::nails::Association::new(#name, #kind) #order;
 
             pub fn #method(&self) -> ::nails::Relation<#model> {
-                ::nails::Relation::<#model>::new() #scope
+                Self::#constant.ordered(::nails::Relation::<#model>::new()) #scope
             }
 
             /// `post.comments << comment`: points `record` at this record and saves it.
@@ -416,21 +601,48 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             }
         }
     });
-    let dependents = has_many.iter().filter(|a| a.dependent_destroy && a.through.is_none()).map(|a| {
-        let method = format_ident!("{}", assoc_name(a));
-        if a.one {
-            quote! {
+    let dependents = has_many.iter().filter_map(|a| {
+        let name = assoc_name(a);
+        let method = format_ident!("{}", name);
+        let constant = format_ident!("{}", name.to_uppercase());
+        let one = a.one;
+        let dependent = a.dependent.as_deref()?;
+        if let Some(through) = &a.through {
+            let fk = a.foreign_key.clone().unwrap_or_else(|| format!("{param_key}_id"));
+            return Some(quote! { ::nails::Relation::<#through>::new().where_eq(#fk, self.id).delete_all()?; });
+        }
+        Some(match (dependent, one) {
+            ("destroy", true) => quote! {
                 if let Some(child) = self.#method()? {
                     ::nails::Model::destroy(&child)?;
                 }
-            }
-        } else {
-            quote! {
+            },
+            ("destroy", false) => quote! {
                 for child in self.#method().load()? {
                     ::nails::Model::destroy(&child)?;
                 }
+            },
+            ("delete", _) => quote! {
+                if let Some(child) = self.#method()? {
+                    ::nails::Model::delete(&child)?;
+                }
+            },
+            ("delete_all", _) => quote! { self.#method().delete_all()?; },
+            ("nullify", _) => quote! { Self::#constant.nullify(self.id)?; },
+            (restrict, _) => {
+                let raise = restrict == "restrict_with_exception";
+                let exists = if one {
+                    quote! { self.#method()?.is_some() }
+                } else {
+                    quote! { self.#method().exists()? }
+                };
+                quote! {
+                    if #exists {
+                        return Err(::nails::assoc::delete_restriction(#name, #one, #raise));
+                    }
+                }
             }
-        }
+        })
     });
 
     // belongs_to: comment.post() -> Result<Post>, plus Comment::POST
@@ -445,8 +657,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             let constant = format_ident!("{}", base.to_uppercase());
             let type_column = format!("{base}_type");
             return quote! {
-                pub const #constant: ::nails::Polymorphic<#ident> = ::nails::Polymorphic::new(#base, #name, #type_column);
-
+                pub const #constant: ::nails::Polymorphic<#ident> = ::nails::Polymorphic::new(#base, #name, #type_column, |r| (r.#type_field.as_str(), r.#field));
 
                 /// The record this points at, when it is a `T`; `None` when
                 /// it points at another type or at nothing.
@@ -466,12 +677,27 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         };
         let constant = format_ident!("{}", base.to_uppercase());
         quote! {
-            pub const #constant: ::nails::Association<#ident, #model> = ::nails::Association::new(#base, ::nails::AssociationKind::BelongsTo { foreign_key: #name });
+            pub const #constant: ::nails::Association<#ident, #model> = ::nails::Association::belongs_to(#base, #name, |r| r.#field);
 
             pub fn #method(&self) -> ::nails::Result<#model> {
                 <#model as ::nails::Model>::find(self.#field)
             }
         }
+    });
+    let belongs_to_syncs = belongs_to.iter().filter(|a| a.counter_cache.is_some() || a.touch).map(|a| {
+        let model = &a.model;
+        let name = a.field.to_string();
+        let counter_cache = match &a.counter_cache {
+            Some(column) => quote! { Some(#column) },
+            None => quote! { None },
+        };
+        let touch = a.touch;
+        quote! { ::nails::record::sync_belongs_to::<Self, #model>(self, #name, #counter_cache, #touch, write)?; }
+    });
+    let counter_caches = belongs_to.iter().filter_map(|a| {
+        let column = a.counter_cache.as_ref()?;
+        let name = a.field.to_string();
+        Some(quote! { (#name, #column) })
     });
     let belongs_to_checks = belongs_to.iter().filter(|a| !a.optional).map(|a| {
         let field = &a.field;
@@ -568,6 +794,8 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             const MODEL_NAME: &'static str = #model_name;
             const PARAM_KEY: &'static str = #param_key;
             const COLUMNS: &'static [&'static str] = &[#(#column_names),*];
+            const HAS_CALLBACKS: bool = #has_callbacks;
+            const COUNTER_CACHES: &'static [(&'static str, &'static str)] = &[#(#counter_caches),*];
 
             fn id(&self) -> i64 { self.id }
             fn set_id(&mut self, id: i64) { self.id = id; }
@@ -601,15 +829,27 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             }
 
             #[allow(unused_variables)]
-            fn touch(&mut self, now: ::nails::DateTime, creating: bool) {
+            fn set_timestamps(&mut self, now: ::nails::DateTime, creating: bool) {
                 #touch_created
                 #touch_updated
+            }
+
+            #[allow(unused_variables)]
+            fn set_value(&mut self, column: &str, value: &::nails::db::Value) -> ::nails::Result<()> {
+                match column {
+                    #( #column_names => {
+                        self.#columns = ::nails::db::FromValue::from_value(value).map_err(|e| ::nails::Error::Database(format!("{column}: {e}")))?;
+                    } )*
+                    _ => return Err(::nails::Error::UnknownAttributeReference(format!("unknown attribute '{column}' for {}", #model_name))),
+                }
+                Ok(())
             }
 
             #[allow(unused_variables)]
             fn validate_derived(&self, errors: &mut ::nails::Errors) {
                 self.__nails_raw.validate(errors);
                 #( #belongs_to_checks )*
+                #( #enum_checks )*
                 #secure_password_checks
             }
 
@@ -617,11 +857,18 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 #( #dependents )*
                 Ok(())
             }
+
+            #[allow(unused_variables)]
+            fn sync_belongs_to(&self, write: ::nails::record::Write) -> ::nails::Result<()> {
+                #( #belongs_to_syncs )*
+                Ok(())
+            }
         }
 
         impl #ident {
             #( #has_many_methods )*
             #( #belongs_to_methods )*
+            #( #enum_methods )*
             #secure_password_methods
         }
 
@@ -635,13 +882,34 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             fn serialize<S: ::nails::__private::serde::Serializer>(&self, serializer: S) -> ::std::result::Result<S::Ok, S::Error> {
                 use ::nails::__private::serde::ser::SerializeStruct;
                 let raw = self.__nails_raw.for_forms();
-                let mut state = serializer.serialize_struct(#model_name, #field_count + raw.is_some() as usize)?;
+                let view = ::nails::record::serializing_for_view();
+                let mut state = serializer.serialize_struct(#model_name, #field_count + raw.is_some() as usize + view as usize)?;
                 #( state.serialize_field(#serialized_names, &self.#serialized)?; )*
                 if let Some(raw) = raw {
                     state.serialize_field(#RAW_FIELD, raw)?;
+                }
+                if view {
+                    state.serialize_field(#MODEL_FIELD, #param_key)?;
                 }
                 state.end()
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::enum_collision;
+
+    #[test]
+    fn enum_values_cant_shadow_model_methods() {
+        for value in
+            ["new", "all", "first", "last", "count", "find", "where_", "order", "limit", "create", "save", "destroy", "update", "none", "valid", "persisted"]
+        {
+            assert!(enum_collision(value).is_some(), "{value}");
+        }
+        assert_eq!(enum_collision("id").as_deref(), Some("id"));
+        assert_eq!(enum_collision("new_record").as_deref(), Some("is_new_record"));
+        assert_eq!(enum_collision("draft"), None);
+    }
 }

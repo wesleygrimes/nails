@@ -71,7 +71,7 @@ fn key() -> Result<[u8; 32]> {
 }
 
 fn now() -> i64 {
-    chrono::Utc::now().timestamp()
+    crate::now().and_utc().timestamp()
 }
 
 fn encode(key: &[u8; 32], model: &str, purpose: &str, id: i64, expires_at: i64, binding: &str) -> String {

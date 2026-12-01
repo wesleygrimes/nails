@@ -198,6 +198,13 @@ fn postgres() {
     assert_eq!(Post::query().last().unwrap().unwrap().title, "Outer");
     assert_eq!((Post::count().unwrap(), Post::limit(1).count().unwrap(), Post::query().offset(1).count().unwrap()), (2, 1, 1));
 
+    // Aggregates: SUM and AVG of integers come back as NUMERIC.
+    let posts = || Post::query();
+    assert_eq!((posts().sum::<i64>("views").unwrap(), posts().average("views").unwrap(), posts().maximum::<i64>("views").unwrap()), (9, Some(4.5), Some(9)));
+    Post::where_eq("title", "Outer").update_all(&[("price", &Decimal::new(1, 2))]).unwrap();
+    assert_eq!(posts().sum::<Decimal>("price").unwrap().to_string(), "0.31");
+    assert_eq!(posts().group("published").count::<bool>().unwrap().into_iter().collect::<Vec<_>>(), [(false, 1), (true, 1)]);
+
     // with_lock holds a row lock: another connection can't take it.
     let mut outer = Post::find_by("title", "Outer").unwrap().unwrap();
     outer
@@ -235,6 +242,11 @@ fn postgres() {
     Tagging::query().delete_all().unwrap();
     Post::find(post.id).unwrap().destroy().unwrap();
     assert_eq!(Comment::count().unwrap(), before - 1);
+
+    // upsert_all: one INSERT ... ON CONFLICT DO UPDATE, filling timestamps.
+    let rows: [&[(&str, &dyn ToValue)]; 2] = [&[("title", &"Outer"), ("views", &3)], &[("title", &"Upserted"), ("views", &1)]];
+    assert_eq!(Post::upsert_all(&rows, &["title"]).unwrap(), 2);
+    assert_eq!(Post::order("title").where_("title IN ('Outer', 'Upserted')", &[]).pluck::<i64>("views").unwrap(), [3, 1]);
 
     // The rate limit upsert.
     let minute = std::time::Duration::from_secs(60);

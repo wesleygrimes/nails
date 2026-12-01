@@ -1,4 +1,5 @@
-//! has_one, has_many :through, belongs_to and eager loading with includes.
+//! has_one, has_many :through, belongs_to, dependent options, ordered
+//! associations and eager loading with includes.
 
 use nails::migration::{self, Migration, Schema};
 use nails::prelude::*;
@@ -7,7 +8,7 @@ use nails::testing::assert_queries_count;
 #[nails::model]
 #[derive(Debug, Clone, Default)]
 #[has_one(Profile, dependent = destroy)]
-#[has_many(Post)]
+#[has_many(Post, dependent = restrict_with_error)]
 pub struct User {
     pub id: i64,
     pub name: String,
@@ -16,6 +17,7 @@ impl Validations for User {}
 
 #[nails::model]
 #[derive(Debug, Clone, Default)]
+#[has_many(Attachment, dependent = nullify)]
 pub struct Profile {
     pub id: i64,
     #[belongs_to(User)]
@@ -26,8 +28,8 @@ impl Validations for Profile {}
 
 #[nails::model]
 #[derive(Debug, Clone, Default)]
-#[has_many(Comment)]
-#[has_many(Tag, through = Tagging)]
+#[has_many(Comment, order = "id DESC", dependent = restrict_with_exception)]
+#[has_many(Tag, through = Tagging, order = "id DESC", dependent = destroy)]
 pub struct Post {
     pub id: i64,
     #[belongs_to(User)]
@@ -48,6 +50,8 @@ impl Validations for Comment {}
 
 #[nails::model]
 #[derive(Debug, Clone, Default)]
+#[has_many(Tagging, dependent = delete_all)]
+#[has_many(Attachment, as = attachable, dependent = nullify)]
 pub struct Tag {
     pub id: i64,
     pub name: String,
@@ -56,6 +60,7 @@ impl Validations for Tag {}
 
 #[nails::model]
 #[derive(Debug, Clone, Default)]
+#[nails(callbacks)]
 pub struct Tagging {
     pub id: i64,
     #[belongs_to(Post)]
@@ -64,6 +69,21 @@ pub struct Tagging {
     pub tag_id: i64,
 }
 impl Validations for Tagging {}
+impl Callbacks for Tagging {
+    fn before_destroy(&self) -> Result<()> {
+        Err(Error::Other("delete_all ran callbacks".into()))
+    }
+}
+
+#[nails::model]
+#[derive(Debug, Clone, Default)]
+pub struct Attachment {
+    pub id: i64,
+    pub profile_id: Option<i64>,
+    pub attachable_id: Option<i64>,
+    pub attachable_type: Option<String>,
+}
+impl Validations for Attachment {}
 
 #[nails::model]
 #[derive(Debug, Clone, Default)]
@@ -74,6 +94,28 @@ pub struct Note {
     pub notable_type: String,
 }
 impl Validations for Note {}
+
+#[nails::model]
+#[derive(Debug, Clone, Default)]
+#[has_many(Topic)]
+pub struct Forum {
+    pub id: i64,
+    pub name: String,
+    pub topics_count: i64,
+    pub created_at: DateTime,
+    pub updated_at: DateTime,
+}
+impl Validations for Forum {}
+
+#[nails::model]
+#[derive(Debug, Clone, Default)]
+pub struct Topic {
+    pub id: i64,
+    #[belongs_to(Forum, counter_cache, touch)]
+    pub forum_id: i64,
+    pub title: String,
+}
+impl Validations for Topic {}
 
 fn schema(m: &mut Schema) {
     m.create_table("users", |t| {
@@ -100,6 +142,21 @@ fn schema(m: &mut Schema) {
     });
     m.create_table("notes", |t| {
         t.references_polymorphic("notable");
+    });
+    m.create_table("forums", |t| {
+        t.string("name");
+        t.integer("topics_count").not_null().default("0");
+        t.timestamps();
+        t.index(&["name"], true);
+    });
+    m.create_table("topics", |t| {
+        t.references("forum");
+        t.string("title");
+    });
+    m.create_table("attachments", |t| {
+        t.references("profile").null = true;
+        t.bigint("attachable_id");
+        t.string("attachable_type");
     });
 }
 
@@ -176,6 +233,11 @@ fn associations_and_includes() {
     assert_eq!(loaded.iter().map(|p| p.many(Post::TAGS).len()).collect::<Vec<_>>(), [1, 1, 2]);
     assert!(loaded.iter().all(|p| p.one(Post::USER).map(|u| u.name.as_str()) == Some("Ada")));
     assert_eq!(loaded[0].title, "One", "Loaded derefs to the record");
+    let comment_ids = posts[2].comment_ids().unwrap();
+    assert!(comment_ids[0] > comment_ids[1], "has_many order applies to post.comments()");
+    assert_eq!(loaded[2].many(Post::COMMENTS).iter().map(|c| c.id).collect::<Vec<_>>(), comment_ids, "and to includes");
+    assert_eq!(posts[2].tag_ids().unwrap(), [rails.id, rust.id], "an unqualified order isn't ambiguous across the join");
+    assert_queries_count(1, || Post::where_eq("title", "Four").includes(Post::USER).includes(Post::COMMENTS).load_included().unwrap());
 
     // templates see post.comments / post.user as plain fields
     let json = serde_json::to_value(&loaded[2]).unwrap();
@@ -209,6 +271,93 @@ fn associations_and_includes() {
     grace.create_profile(&p(&[("bio", "Admiral")])).unwrap();
     grace.destroy().unwrap();
     assert_eq!(Profile::count().unwrap(), 1);
+
+    // pluck, pick, none, or, where_not, distinct, find_by!
+    assert_eq!(Post::order("id").pluck::<String>("title").unwrap(), ["One", "Two", "Three"]);
+    assert_eq!(Post::order("id").pluck2::<i64, String>("id", "posts.title").unwrap()[0], (posts[0].id, "One".into()));
+    assert_eq!(Post::order("title DESC").pick::<String>("title").unwrap().as_deref(), Some("Two"));
+    for bad in ["title; DROP TABLE posts", "LENGTH(title)", "a.b.c", ""] {
+        assert!(matches!(Post::pluck::<String>(bad), Err(Error::UnknownAttributeReference(_))), "{bad}");
+    }
+    assert_eq!((Post::none().count().unwrap(), Post::where_not("title", "One").count().unwrap()), (0, 2));
+    assert_eq!(titles(Post::where_eq("title", "One").or(Post::where_eq("title", "Three")).order("id")), ["One", "Three"]);
+    let commented = || Post::query().joins("INNER JOIN comments ON comments.post_id = posts.id");
+    assert_eq!((commented().count().unwrap(), commented().distinct().count().unwrap(), commented().distinct().pluck::<i64>("id").unwrap().len()), (3, 2, 2));
+    assert!(matches!(Post::find_by_bang("title", "Nope"), Err(Error::RecordNotFound(_))));
+    assert_eq!(Comment::query().group("post_id").count::<i64>().unwrap().into_values().collect::<Vec<_>>(), [1, 2]);
+
+    // find_or_create_by through an association keeps its scope
+    assert_eq!(ada.posts().find_or_create_by(&[("title", &"One")]).unwrap().id, posts[0].id);
+    let four = ada.posts().find_or_create_by(&[("title", &"Four")]).unwrap();
+    assert!(four.is_persisted() && four.user_id == ada.id);
+    assert!(Post::find_or_initialize_by(&[("title", &"Five")]).unwrap().is_new_record());
+
+    // find_each / in_batches walk ids in batches, one query per batch
+    let mut seen = vec![];
+    assert_queries_count(3, || {
+        Post::find_each(2, |p| {
+            seen.push(p.title);
+            Ok(())
+        })
+        .unwrap()
+    });
+    assert_eq!(seen, ["One", "Two", "Three", "Four"]);
+    let mut sizes = vec![];
+    Post::where_not("title", "One")
+        .find_in_batches(2, |b| {
+            sizes.push(b.len());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(sizes, [2, 1]);
+    Post::query().in_batches(3, |batch| batch.update_all(&[("title", &"Renamed")]).map(|_| ())).unwrap();
+    assert_eq!(Post::where_eq("title", "Renamed").count().unwrap(), 4);
+
+    // restrict_with_error / restrict_with_exception refuse and roll back
+    assert_eq!(ada.destroy().unwrap_err().to_string(), "Validation failed: Cannot delete record because dependent posts exist");
+    assert!(ada.profile().unwrap().is_some(), "the profile destroy rolled back");
+    assert!(matches!(posts[2].destroy(), Err(Error::DeleteRestriction(m)) if m == "Cannot delete record because of dependent comments"));
+
+    // delete_all skips callbacks; nullify clears the id, and the type for `as`
+    let profile = ada.profile().unwrap().unwrap();
+    let mut attachment = profile.attachments().create(&p(&[])).unwrap();
+    rails.add_attachment(&mut attachment).unwrap();
+    rails.destroy().unwrap();
+    let attachment = Attachment::find(attachment.id).unwrap();
+    assert_eq!((Tagging::count().unwrap(), attachment.attachable_id, attachment.attachable_type, attachment.profile_id), (3, None, None, Some(profile.id)));
+    profile.destroy().unwrap();
+    assert_eq!(Attachment::find(attachment.id).unwrap().profile_id, None);
+
+    // through + destroy deletes the join records, not the targets
+    posts[0].destroy().unwrap();
+    assert_eq!((Tagging::count().unwrap(), Tag::count().unwrap()), (2, 1));
+
+    // insert_all skips duplicates and fills timestamps; upsert_all updates on unique_by
+    assert_eq!(Forum::insert_all(&[&[("name", &"rust")], &[("name", &"rails")], &[("name", &"rust")]]).unwrap(), 2);
+    assert_eq!(Forum::upsert_all(&[&[("name", &"rust"), ("topics_count", &7)], &[("name", &"go"), ("topics_count", &0)]], &["name"]).unwrap(), 2);
+    assert_eq!(Forum::order("name").pluck2::<String, i64>("name", "topics_count").unwrap(), [("go".into(), 0), ("rails".into(), 0), ("rust".into(), 7)]);
+    assert!(Forum::find_by("name", "go").unwrap().unwrap().created_at > DateTime::default());
+    assert!(Forum::insert_all(&[&[("name; --", &"x")]]).is_err() && Forum::upsert_all(&[&[("name", &"x")]], &["nope"]).is_err());
+    assert!(Forum::insert_all(&[&[("name", &"a")], &[("topics_count", &1)]]).is_err());
+
+    // counter_cache and touch: create, move to another forum, destroy, reset
+    let forum = |name: &str| Forum::find_by("name", name).unwrap().unwrap();
+    let (rust, rails) = (forum("rust"), forum("rails"));
+    Forum::update_all(&[("updated_at", &DateTime::default())]).unwrap();
+    let mut topic = Topic::create(&p(&[("forum_id", &rust.id.to_string()), ("title", "Hi")])).unwrap();
+    assert_eq!(forum("rust").topics_count, 8);
+    assert!(forum("rust").updated_at > DateTime::default() && forum("rails").updated_at == DateTime::default());
+    topic.update(&p(&[("forum_id", &rails.id.to_string())])).unwrap();
+    assert_eq!((forum("rust").topics_count, forum("rails").topics_count), (7, 1));
+    assert!(forum("rails").updated_at > DateTime::default());
+    let mut unloaded = Topic::default();
+    (unloaded.id, unloaded.forum_id) = (topic.id, rails.id);
+    unloaded.save().unwrap();
+    assert_eq!(forum("rails").topics_count, 1, "no known original forum, so no counter change");
+    topic.destroy().unwrap();
+    assert_eq!(forum("rails").topics_count, 0);
+    Forum::reset_counters(rust.id, Forum::TOPICS).unwrap();
+    assert_eq!(forum("rust").topics_count, 0);
 
     let _ = std::fs::remove_file(&db);
 }

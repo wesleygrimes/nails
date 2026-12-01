@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use nails::rate_limit::hit;
+use nails::testing::travel;
 
 #[test]
 fn rate_limit_store() {
@@ -18,9 +19,7 @@ fn rate_limit_store() {
     assert_eq!(hit("sessions#create:1.2.3.4", minute).unwrap(), 5);
 
     // an expired window starts over
-    let short = Duration::from_millis(20);
-    assert_eq!(hit("short", short).unwrap(), 1);
-    assert_eq!(hit("short", short).unwrap(), 2);
-    std::thread::sleep(Duration::from_millis(30));
-    assert_eq!(hit("short", short).unwrap(), 1);
+    assert_eq!(hit("short", minute).unwrap(), 1);
+    assert_eq!(hit("short", minute).unwrap(), 2);
+    travel(minute, || assert_eq!(hit("short", minute).unwrap(), 1));
 }
