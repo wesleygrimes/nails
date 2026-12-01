@@ -2,6 +2,7 @@
 //! which recognizes requests and generates named `*_path` helpers.
 
 use std::any::type_name;
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
@@ -36,6 +37,12 @@ const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
 enum Segment {
     Literal(String),
     Param(String),
+    Glob(String),
+}
+
+/// Escapes each segment of a path, keeping its slashes.
+fn escape_path(path: &str) -> String {
+    path.split('/').map(|p| utf8_percent_encode(p, SEGMENT).to_string()).collect::<Vec<_>>().join("/")
 }
 
 #[derive(Clone)]
@@ -49,28 +56,43 @@ pub struct Route {
     pub controller: String,
     pub action: String,
     segments: Vec<Segment>,
+    name_prefix: String,
     pub(crate) handler: Handler,
 }
 
 impl Route {
     /// `as: :name`
     pub fn as_(&mut self, name: &str) -> &mut Self {
-        self.name = Some(name.to_string());
+        self.name = Some(format!("{}{name}", self.name_prefix));
         self
+    }
+
+    /// `posts#index`, or `redirect(301, /new)` for a redirect route.
+    pub fn endpoint(&self) -> String {
+        if self.controller.is_empty() { self.action.clone() } else { format!("{}#{}", self.controller, self.action) }
     }
 
     fn matches(&self, path: &str) -> Option<Vec<(String, String)>> {
         let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-        if parts.len() != self.segments.len() {
+        let has_glob = self.segments.iter().any(|s| matches!(s, Segment::Glob(_)));
+        if if has_glob { parts.len() < self.segments.len() } else { parts.len() != self.segments.len() } {
             return None;
         }
+        let extra = parts.len() - self.segments.len();
+        let decode = |part: &str| percent_decode_str(part).decode_utf8_lossy().into_owned();
         let mut params = vec![];
-        for (seg, part) in self.segments.iter().zip(parts) {
+        let mut i = 0;
+        for seg in &self.segments {
             match seg {
-                Segment::Literal(l) if l == part => {}
+                Segment::Literal(l) if l == parts[i] => {}
                 Segment::Literal(_) => return None,
-                Segment::Param(name) => params.push((name.clone(), percent_decode_str(part).decode_utf8_lossy().into_owned())),
+                Segment::Param(name) => params.push((name.clone(), decode(parts[i]))),
+                Segment::Glob(name) => {
+                    params.push((name.clone(), parts[i..=i + extra].iter().map(|p| decode(p)).collect::<Vec<_>>().join("/")));
+                    i += extra;
+                }
             }
+            i += 1;
         }
         Some(params)
     }
@@ -83,13 +105,20 @@ impl Route {
             .map(|s| match s {
                 Segment::Literal(l) => Ok(l.clone()),
                 Segment::Param(p) => args.next().map(|a| utf8_percent_encode(a, SEGMENT).to_string()).ok_or_else(|| format!("missing argument :{p}")),
+                Segment::Glob(p) => args.next().map(|a| escape_path(a)).ok_or_else(|| format!("missing argument *{p}")),
             })
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(format!("/{}", path.join("/")))
     }
 
     pub fn param_names(&self) -> Vec<&str> {
-        self.segments.iter().filter_map(|s| if let Segment::Param(p) = s { Some(p.as_str()) } else { None }).collect()
+        self.segments
+            .iter()
+            .filter_map(|s| match s {
+                Segment::Param(p) | Segment::Glob(p) => Some(p.as_str()),
+                Segment::Literal(_) => None,
+            })
+            .collect()
     }
 }
 
@@ -97,9 +126,10 @@ fn parse_pattern(pattern: &str) -> Vec<Segment> {
     pattern
         .split('/')
         .filter(|s| !s.is_empty())
-        .map(|s| match s.strip_prefix(':') {
-            Some(p) => Segment::Param(p.to_string()),
-            None => Segment::Literal(s.to_string()),
+        .map(|s| match (s.strip_prefix(':'), s.strip_prefix('*')) {
+            (Some(p), _) => Segment::Param(p.to_string()),
+            (_, Some(p)) => Segment::Glob(p.to_string()),
+            _ => Segment::Literal(s.to_string()),
         })
         .collect()
 }
@@ -126,10 +156,35 @@ fn controller_dir(class: &str) -> String {
     cruet::to_snake_case(base.strip_suffix("Controller").unwrap_or(base))
 }
 
+/// What `namespace`, `scope` and `resources ... do` blocks add to the routes drawn inside them.
+#[derive(Default, Clone)]
+struct Scope {
+    /// `/admin/posts/:post_id`
+    path: String,
+    /// `admin_post_`
+    name: String,
+    /// `admin`, for `Admin::PostsController` in `app/views/admin/posts`
+    module: String,
+    /// The enclosing `resources` block, for `member` and `collection`.
+    resource: Option<ResourceScope>,
+    /// Inside `member`/`collection`: `post` in `publish_post`.
+    member: Option<String>,
+}
+
+#[derive(Clone)]
+struct ResourceScope {
+    outer_name: String,
+    member_path: String,
+    member_name: String,
+    collection_path: String,
+    collection_name: String,
+}
+
 #[derive(Default, Clone)]
 pub struct Routes {
     pub(crate) routes: Vec<Route>,
     filter: Option<Filter>,
+    scope: Scope,
 }
 
 impl Routes {
@@ -137,23 +192,57 @@ impl Routes {
         Self::default()
     }
 
+    fn full_pattern(&self, pattern: &str) -> String {
+        let parts: Vec<&str> = [self.scope.path.as_str(), pattern].iter().map(|p| p.trim_matches('/')).filter(|p| !p.is_empty()).collect();
+        format!("/{}", parts.join("/"))
+    }
+
+    /// `new_` + `admin_post_` + `comment`
+    fn name(&self, action: &str, base: &str) -> String {
+        let action = if action.is_empty() { String::new() } else { format!("{action}_") };
+        format!("{action}{}{base}", self.scope.name)
+    }
+
     fn add(&mut self, verb: &'static str, pattern: &str, class: String, action: String, name: Option<String>, handler: Handler) -> &mut Route {
         let handler: Handler = match self.filter.clone() {
             Some(filter) => Arc::new(move |c: &mut Ctx| filter(c, &*handler)),
             None => handler,
         };
-        let pattern = if pattern.starts_with('/') { pattern.to_string() } else { format!("/{pattern}") };
+        let pattern = self.full_pattern(pattern);
+        let module = &self.scope.module;
+        let (controller_class, controller) = if class.is_empty() {
+            (class, String::new())
+        } else if module.is_empty() {
+            (class.clone(), controller_dir(&class))
+        } else {
+            let namespace: Vec<String> = module.split('/').map(cruet::to_pascal_case).collect();
+            (format!("{}::{class}", namespace.join("::")), format!("{module}/{}", controller_dir(&class)))
+        };
         self.routes.push(Route {
             verb,
             segments: parse_pattern(&pattern),
             pattern,
             name,
-            controller: controller_dir(&class),
-            controller_class: class,
+            controller,
+            controller_class,
             action,
+            name_prefix: self.scope.name.clone(),
             handler,
         });
         self.routes.last_mut().unwrap()
+    }
+
+    /// `get "about"` is named `about`; paths with params get no default name.
+    /// In `member`/`collection` every verb is named, like `publish_post`.
+    fn default_name(&self, verb: &str, pattern: &str) -> Option<String> {
+        (!pattern.contains([':', '*']) && (verb == "GET" || self.scope.member.is_some()))
+            .then(|| pattern.trim_matches('/').replace(['/', '-', '.'], "_"))
+            .filter(|n| !n.is_empty())
+            .map(|n| match &self.scope.member {
+                Some(member) => self.name(&n, member),
+                None => self.name("", &n),
+            })
+            .filter(|n| !self.routes.iter().any(|r| r.name.as_deref() == Some(n)))
     }
 
     fn add_fn<F>(&mut self, verb: &'static str, pattern: &str, handler: F) -> &mut Route
@@ -161,10 +250,7 @@ impl Routes {
         F: Fn(&mut Ctx) -> Result<Response> + Send + Sync + 'static,
     {
         let (class, action) = names_for::<F>();
-        // `get "about"` is named `about`; paths with params get no default name.
-        let name = (!pattern.contains(':') && verb == "GET")
-            .then(|| pattern.trim_matches('/').replace(['/', '-', '.'], "_"))
-            .filter(|n| !n.is_empty() && !self.routes.iter().any(|r| r.name.as_deref() == Some(n)));
+        let name = self.default_name(verb, pattern);
         self.add(verb, pattern, class, action, name, Arc::new(handler))
     }
 
@@ -204,13 +290,26 @@ impl Routes {
         self.add_fn("DELETE", pattern, handler)
     }
 
+    /// `get "/old", to: redirect("/new")`: a 301 to `to`, where `%{name}`
+    /// is replaced by that path param, as in `redirect("/articles/%{id}")`.
+    pub fn get_redirect(&mut self, pattern: &str, to: &str) -> &mut Route {
+        let name = self.default_name("GET", pattern);
+        let target = to.to_string();
+        let handler = move |c: &mut Ctx| {
+            let location = c.params().iter().fold(target.clone(), |l, (k, v)| l.replace(&format!("%{{{k}}}"), &escape_path(v)));
+            Ok(c.redirect(&location, 301))
+        };
+        self.add("GET", pattern, String::new(), format!("redirect(301, {to})"), name, Arc::new(handler))
+    }
+
     /// `root "posts#index"` is `r.root(PostsController::index)`.
     pub fn root<F>(&mut self, handler: F) -> &mut Route
     where
         F: Fn(&mut Ctx) -> Result<Response> + Send + Sync + 'static,
     {
         let (class, action) = names_for::<F>();
-        self.add("GET", "/", class, action, Some("root".into()), Arc::new(handler))
+        let name = self.name("", "root");
+        self.add("GET", "/", class, action, Some(name), Arc::new(handler))
     }
 
     /// Routes drawn inside run `C`'s `before_action`/`after_action`:
@@ -221,85 +320,121 @@ impl Routes {
         self.filter = previous;
     }
 
-    /// `resources :posts`: the seven RESTful routes.
-    pub fn resources<C: Controller>(&mut self, name: &str) {
-        self.resources_only::<C>(name, &["index", "create", "new", "edit", "show", "update", "destroy"]);
+    fn scoped(&mut self, scope: Scope, draw: impl FnOnce(&mut Routes)) {
+        let previous = std::mem::replace(&mut self.scope, scope);
+        draw(self);
+        self.scope = previous;
+    }
+
+    /// `namespace :admin do ... end`: `/admin` paths, `admin_` helpers and
+    /// `Admin::PostsController` with views in `app/views/admin/posts`.
+    pub fn namespace(&mut self, name: &str, draw: impl FnOnce(&mut Routes)) {
+        let module = if self.scope.module.is_empty() { name.to_string() } else { format!("{}/{name}", self.scope.module) };
+        let scope = Scope { path: self.full_pattern(name), name: format!("{}{name}_", self.scope.name), module, resource: None, member: None };
+        self.scoped(scope, draw);
+    }
+
+    /// `scope "/v1" do ... end`: a path prefix only.
+    pub fn scope(&mut self, path: &str, draw: impl FnOnce(&mut Routes)) {
+        let scope = Scope { path: self.full_pattern(path), ..self.scope.clone() };
+        self.scoped(scope, draw);
+    }
+
+    /// `member do post :publish end` in a resources block: `/posts/:id/publish`, `publish_post`.
+    pub fn member(&mut self, draw: impl FnOnce(&mut Routes)) {
+        let resource = self.scope.resource.clone().expect("`member` is only allowed inside a resources block");
+        let scope = Scope { path: resource.member_path, name: resource.outer_name, member: Some(resource.member_name), resource: None, ..self.scope.clone() };
+        self.scoped(scope, draw);
+    }
+
+    /// `collection do get :search end` in a resources block: `/posts/search`, `search_posts`.
+    pub fn collection(&mut self, draw: impl FnOnce(&mut Routes)) {
+        let resource = self.scope.resource.clone().expect("`collection` is only allowed inside a resources block");
+        let scope =
+            Scope { path: resource.collection_path, name: resource.outer_name, member: Some(resource.collection_name), resource: None, ..self.scope.clone() };
+        self.scoped(scope, draw);
+    }
+
+    /// `resources :posts`: the seven RESTful routes, drawn when the returned
+    /// [`Resources`] is dropped, so options and a block chain on.
+    pub fn resources<C: Controller>(&mut self, name: &str) -> Resources<'_, C> {
+        Resources::new(self, name, false, &["index", "create", "new", "edit", "show", "update", "destroy"])
     }
 
     /// `resources :posts, only: [:index, :show]`
-    pub fn resources_only<C: Controller>(&mut self, name: &str, only: &[&str]) {
-        self.controller::<C>(|r| r.add_resources::<C>(name, only));
+    pub fn resources_only<C: Controller>(&mut self, name: &str, only: &[&str]) -> Resources<'_, C> {
+        self.resources::<C>(name).only(only)
     }
 
-    fn add_resources<C: Controller>(&mut self, name: &str, only: &[&str]) {
+    fn add_resources<C: Controller>(&mut self, name: &str, actions: &[String], param: &str) {
         let class = type_name::<C>().rsplit("::").next().unwrap_or("").to_string();
         let singular = cruet::to_singular(name);
         let base = format!("/{name}");
-        let member = format!("/{name}/:id");
+        let member = format!("/{name}/:{param}");
+        let (index_name, show_name) = (self.name("", name), self.name("", &singular));
         let table: [(&str, &'static str, String, Option<String>, Handler); 8] = [
-            ("index", "GET", base.clone(), Some(name.to_string()), Arc::new(|c: &mut Ctx| C::index(c))),
+            ("index", "GET", base.clone(), Some(index_name.clone()), Arc::new(|c: &mut Ctx| C::index(c))),
             ("create", "POST", base.clone(), None, Arc::new(|c: &mut Ctx| C::create(c))),
-            ("new", "GET", format!("{base}/new"), Some(format!("new_{singular}")), Arc::new(|c: &mut Ctx| C::new(c))),
-            ("edit", "GET", format!("{member}/edit"), Some(format!("edit_{singular}")), Arc::new(|c: &mut Ctx| C::edit(c))),
-            ("show", "GET", member.clone(), Some(singular.clone()), Arc::new(|c: &mut Ctx| C::show(c))),
+            ("new", "GET", format!("{base}/new"), Some(self.name("new", &singular)), Arc::new(|c: &mut Ctx| C::new(c))),
+            ("edit", "GET", format!("{member}/edit"), Some(self.name("edit", &singular)), Arc::new(|c: &mut Ctx| C::edit(c))),
+            ("show", "GET", member.clone(), Some(show_name.clone()), Arc::new(|c: &mut Ctx| C::show(c))),
             ("update", "PATCH", member.clone(), None, Arc::new(|c: &mut Ctx| C::update(c))),
             ("update", "PUT", member.clone(), None, Arc::new(|c: &mut Ctx| C::update(c))),
             ("destroy", "DELETE", member.clone(), None, Arc::new(|c: &mut Ctx| C::destroy(c))),
         ];
         for (action, verb, pattern, route_name, handler) in table {
-            if only.contains(&action) {
+            if actions.iter().any(|a| a == action) {
                 // A name is only attached to the first route that uses it, like Rails.
                 let route_name = route_name.filter(|n| !self.routes.iter().any(|r| r.name.as_deref() == Some(n)));
                 self.add(verb, &pattern, class.clone(), action.to_string(), route_name, handler);
             }
         }
         // `posts_path` must exist even when only `create` was requested.
-        if !self.routes.iter().any(|r| r.name.as_deref() == Some(name))
-            && let Some(r) = self.routes.iter_mut().find(|r| r.pattern == base)
+        self.name_first(&base, index_name);
+        self.name_first(&member, show_name);
+    }
+
+    /// Names the first route at `pattern` unless a route already has `name`.
+    fn name_first(&mut self, pattern: &str, name: String) {
+        let pattern = self.full_pattern(pattern);
+        if !self.routes.iter().any(|r| r.name.as_deref() == Some(name.as_str()))
+            && let Some(r) = self.routes.iter_mut().find(|r| r.pattern == pattern)
         {
-            r.name = Some(name.to_string());
-        }
-        if !self.routes.iter().any(|r| r.name.as_deref() == Some(singular.as_str()))
-            && let Some(r) = self.routes.iter_mut().find(|r| r.pattern == member)
-        {
-            r.name = Some(singular);
+            r.name = Some(name);
         }
     }
 
     /// `resource :session`: a singular resource with no index and no id in
     /// its paths (`/session`, `/session/new`, `/session/edit`).
-    pub fn resource<C: Controller>(&mut self, name: &str) {
-        self.resource_only::<C>(name, &["create", "new", "edit", "show", "update", "destroy"]);
+    pub fn resource<C: Controller>(&mut self, name: &str) -> Resources<'_, C> {
+        Resources::new(self, name, true, &["create", "new", "edit", "show", "update", "destroy"])
     }
 
     /// `resource :session, only: [:new, :create, :destroy]`
-    pub fn resource_only<C: Controller>(&mut self, name: &str, only: &[&str]) {
-        self.controller::<C>(|r| r.add_resource::<C>(name, only));
+    pub fn resource_only<C: Controller>(&mut self, name: &str, only: &[&str]) -> Resources<'_, C> {
+        self.resource::<C>(name).only(only)
     }
 
-    fn add_resource<C: Controller>(&mut self, name: &str, only: &[&str]) {
+    fn add_resource<C: Controller>(&mut self, name: &str, actions: &[String]) {
         let class = type_name::<C>().rsplit("::").next().unwrap_or("").to_string();
         let base = format!("/{name}");
+        let show_name = self.name("", name);
         let table: [(&str, &'static str, String, Option<String>, Handler); 7] = [
             ("create", "POST", base.clone(), None, Arc::new(|c: &mut Ctx| C::create(c))),
-            ("new", "GET", format!("{base}/new"), Some(format!("new_{name}")), Arc::new(|c: &mut Ctx| C::new(c))),
-            ("edit", "GET", format!("{base}/edit"), Some(format!("edit_{name}")), Arc::new(|c: &mut Ctx| C::edit(c))),
-            ("show", "GET", base.clone(), Some(name.to_string()), Arc::new(|c: &mut Ctx| C::show(c))),
+            ("new", "GET", format!("{base}/new"), Some(self.name("new", name)), Arc::new(|c: &mut Ctx| C::new(c))),
+            ("edit", "GET", format!("{base}/edit"), Some(self.name("edit", name)), Arc::new(|c: &mut Ctx| C::edit(c))),
+            ("show", "GET", base.clone(), Some(show_name.clone()), Arc::new(|c: &mut Ctx| C::show(c))),
             ("update", "PATCH", base.clone(), None, Arc::new(|c: &mut Ctx| C::update(c))),
             ("update", "PUT", base.clone(), None, Arc::new(|c: &mut Ctx| C::update(c))),
             ("destroy", "DELETE", base.clone(), None, Arc::new(|c: &mut Ctx| C::destroy(c))),
         ];
         for (action, verb, pattern, route_name, handler) in table {
-            if only.contains(&action) {
+            if actions.iter().any(|a| a == action) {
                 self.add(verb, &pattern, class.clone(), action.to_string(), route_name, handler);
             }
         }
         // `session_path` must exist even without `show`.
-        if !self.routes.iter().any(|r| r.name.as_deref() == Some(name))
-            && let Some(r) = self.routes.iter_mut().find(|r| r.pattern == base)
-        {
-            r.name = Some(name.to_string());
-        }
+        self.name_first(&base, show_name);
     }
 
     pub fn all(&self) -> &[Route] {
@@ -325,18 +460,8 @@ impl Routes {
 
     /// The `bin/rails routes` table.
     pub fn table(&self) -> String {
-        let rows: Vec<[String; 4]> = self
-            .routes
-            .iter()
-            .map(|r| {
-                [
-                    r.name.clone().unwrap_or_default(),
-                    r.verb.to_string(),
-                    format!("{}(.:format)", r.pattern),
-                    format!("{}#{}", controller_dir(&r.controller_class), r.action),
-                ]
-            })
-            .collect();
+        let rows: Vec<[String; 4]> =
+            self.routes.iter().map(|r| [r.name.clone().unwrap_or_default(), r.verb.to_string(), format!("{}(.:format)", r.pattern), r.endpoint()]).collect();
         let header = ["Prefix".to_string(), "Verb".into(), "URI Pattern".into(), "Controller#Action".into()];
         let width = |i: usize| rows.iter().chain(std::iter::once(&header)).map(|r| r[i].len()).max().unwrap_or(0);
         let (w0, w1, w2) = (width(0), width(1), width(2));
@@ -348,12 +473,99 @@ impl Routes {
     }
 }
 
+type Block<'a> = Box<dyn FnOnce(&mut Routes) + 'a>;
+
+/// `resources :posts, ... do ... end`, drawn when dropped:
+///
+/// ```ignore
+/// r.resources::<PostsController>("posts").except(&["destroy"]).draw(|r| {
+///     r.member(|r| { r.post("publish", PostsController::publish); });
+///     r.collection(|r| { r.get("search", PostsController::search); });
+///     r.resources::<CommentsController>("comments");
+/// });
+/// ```
+pub struct Resources<'a, C: Controller> {
+    routes: &'a mut Routes,
+    name: String,
+    singular: bool,
+    actions: Vec<String>,
+    param: String,
+    block: Option<Block<'a>>,
+    controller: PhantomData<C>,
+}
+
+impl<'a, C: Controller> Resources<'a, C> {
+    fn new(routes: &'a mut Routes, name: &str, singular: bool, actions: &[&str]) -> Self {
+        let actions = actions.iter().map(|a| a.to_string()).collect();
+        Self { routes, name: name.to_string(), singular, actions, param: "id".into(), block: None, controller: PhantomData }
+    }
+
+    /// `only: [:index, :show]`
+    pub fn only(mut self, only: &[&str]) -> Self {
+        self.actions.retain(|a| only.contains(&a.as_str()));
+        self
+    }
+
+    /// `except: [:destroy]`
+    pub fn except(mut self, except: &[&str]) -> Self {
+        self.actions.retain(|a| !except.contains(&a.as_str()));
+        self
+    }
+
+    /// `param: :token`: `/passwords/:token/edit`, and `:password_token` for nested routes.
+    pub fn param(mut self, param: &str) -> Self {
+        self.param = param.to_string();
+        self
+    }
+
+    /// The `do ... end` block: nested resources and `member`/`collection` routes,
+    /// drawn before the resource's own so `/posts/search` wins over `/posts/:id`.
+    pub fn draw(mut self, block: impl FnOnce(&mut Routes) + 'a) -> Self {
+        self.block = Some(Box::new(block));
+        self
+    }
+}
+
+impl<C: Controller> Drop for Resources<'_, C> {
+    fn drop(&mut self) {
+        let (name, singular, actions, param, block) =
+            (self.name.clone(), self.singular, std::mem::take(&mut self.actions), self.param.clone(), self.block.take());
+        self.routes.controller::<C>(|r| {
+            if let Some(block) = block {
+                let one = if singular { name.clone() } else { cruet::to_singular(&name) };
+                let collection_path = r.full_pattern(&name);
+                let member_path = if singular { collection_path.clone() } else { format!("{collection_path}/:{param}") };
+                let path = if singular { collection_path.clone() } else { format!("{collection_path}/:{one}_{param}") };
+                let resource =
+                    ResourceScope { outer_name: r.scope.name.clone(), member_path, member_name: one.clone(), collection_path, collection_name: name.clone() };
+                let scope = Scope { path, name: r.name("", &format!("{one}_")), resource: Some(resource), member: None, ..r.scope.clone() };
+                r.scoped(scope, block);
+            }
+            if singular {
+                r.add_resource::<C>(&name, &actions);
+            } else {
+                r.add_resources::<C>(&name, &actions, &param);
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     struct PostsController;
     impl Controller for PostsController {}
+    impl PostsController {
+        fn publish(_: &mut Ctx) -> Result<Response> {
+            Ok(Response::text(200, ""))
+        }
+        fn search(_: &mut Ctx) -> Result<Response> {
+            Ok(Response::text(200, ""))
+        }
+    }
+    struct CommentsController;
+    impl Controller for CommentsController {}
 
     #[test]
     fn resources_routes() {
@@ -421,5 +633,78 @@ mod tests {
         assert_eq!(route.name.as_deref(), Some("about"));
         r.get("/home", pages::home);
         assert_eq!((r.all()[1].controller_class.as_str(), r.all()[1].controller.as_str()), ("PagesController", "pages"));
+    }
+
+    #[test]
+    fn nested_resources_with_member_and_collection_routes() {
+        let mut r = Routes::new();
+        r.resources::<PostsController>("posts").draw(|r| {
+            r.member(|r| {
+                r.post("publish", PostsController::publish);
+            });
+            r.collection(|r| {
+                r.get("search", PostsController::search);
+            });
+            r.resources::<CommentsController>("comments");
+        });
+        assert_eq!(r.recognize("GET", "/posts/search").unwrap().0.action, "search");
+        assert_eq!(r.recognize("POST", "/posts/1/publish").unwrap().0.controller_class, "PostsController");
+        let (route, params) = r.recognize("GET", "/posts/1/comments/2/edit").unwrap();
+        assert_eq!((route.controller.as_str(), route.action.as_str()), ("comments", "edit"));
+        assert_eq!(params, vec![("post_id".to_string(), "1".to_string()), ("id".to_string(), "2".to_string())]);
+        let path = |name: &str, args: &[&str]| r.path(name, &args.iter().map(|a| a.to_string()).collect::<Vec<_>>()).unwrap();
+        assert_eq!(path("post_comments", &["1"]), "/posts/1/comments");
+        assert_eq!(path("new_post_comment", &["1"]), "/posts/1/comments/new");
+        assert_eq!(path("edit_post_comment", &["1", "2"]), "/posts/1/comments/2/edit");
+        assert_eq!(path("post_comment", &["1", "2"]), "/posts/1/comments/2");
+        assert_eq!(path("publish_post", &["1"]), "/posts/1/publish");
+        assert_eq!(path("search_posts", &[]), "/posts/search");
+    }
+
+    #[test]
+    fn namespaces_and_scopes() {
+        let mut r = Routes::new();
+        r.namespace("admin", |r| {
+            r.resources_only::<PostsController>("posts", &["index"]).draw(|r| {
+                r.resources_only::<CommentsController>("comments", &["index", "show"]);
+            });
+        });
+        r.scope("/v1", |r| {
+            r.resources_only::<PostsController>("posts", &["index"]);
+        });
+        let (route, _) = r.recognize("GET", "/admin/posts/1/comments/2").unwrap();
+        assert_eq!((route.controller_class.as_str(), route.controller.as_str()), ("Admin::CommentsController", "admin/comments"));
+        assert_eq!(r.path("admin_post_comment", &["1".into(), "2".into()]).as_deref(), Ok("/admin/posts/1/comments/2"));
+        assert_eq!(r.path("posts", &[]).as_deref(), Ok("/v1/posts"));
+        assert_eq!(
+            r.table(),
+            "             Prefix Verb URI Pattern                                  Controller#Action
+admin_post_comments GET  /admin/posts/:post_id/comments(.:format)     admin/comments#index
+ admin_post_comment GET  /admin/posts/:post_id/comments/:id(.:format) admin/comments#show
+        admin_posts GET  /admin/posts(.:format)                       admin/posts#index
+              posts GET  /v1/posts(.:format)                          posts#index
+"
+        );
+    }
+
+    #[test]
+    fn param_and_except() {
+        let mut r = Routes::new();
+        r.resources::<PostsController>("passwords").param("token").except(&["index", "show", "destroy"]);
+        let (route, params) = r.recognize("GET", "/passwords/abc/edit").unwrap();
+        assert_eq!(route.action, "edit");
+        assert_eq!(params, vec![("token".to_string(), "abc".to_string())]);
+        assert!(r.recognize("DELETE", "/passwords/abc").is_none());
+        assert_eq!(r.path("edit_password", &["abc".into()]).as_deref(), Ok("/passwords/abc/edit"));
+        assert_eq!(r.path("password", &["abc".into()]).as_deref(), Ok("/passwords/abc"));
+    }
+
+    #[test]
+    fn glob_segments_take_the_rest_of_the_path() {
+        let mut r = Routes::new();
+        r.get("/files/*path/raw", PostsController::search).as_("raw_file");
+        assert_eq!(r.recognize("GET", "/files/a/b%20c/raw").unwrap().1, vec![("path".to_string(), "a/b c".to_string())]);
+        assert!(r.recognize("GET", "/files/raw").is_none());
+        assert_eq!(r.path("raw_file", &["a/b c".into()]).as_deref(), Ok("/files/a/b%20c/raw"));
     }
 }

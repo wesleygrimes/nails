@@ -172,6 +172,15 @@ pub fn register(j: &mut Jobs) {
 
     pub const MAILERS_MOD: &str = "// Mailers are added here by `nails generate mailer`.\n";
 
+    pub const PREVIEWS_MOD: &str = r##"// Mailer previews, browsable at /nails/mailers in development. Added here
+// by `nails generate mailer`.
+use nails::MailerPreviews;
+
+#[allow(unused_variables)]
+pub fn register(p: &mut MailerPreviews) {
+}
+"##;
+
     pub const MAILER_LAYOUT_HTML: &str = r##"<!DOCTYPE html>
 <html>
   <head>
@@ -498,7 +507,7 @@ fn __SINGULAR___params(c: &Ctx) -> Result<Params> {
 {{ link_to("New __HUMAN_LOWER__", new___SINGULAR___path()) }}
 "##;
 
-    pub const PARTIAL: &str = r##"<div id="__SINGULAR___{{ __SINGULAR__.id }}">
+    pub const PARTIAL: &str = r##"<div id="{{ dom_id(__SINGULAR__) }}">
 __ATTRIBUTES__</div>
 "##;
 
@@ -661,6 +670,12 @@ pub struct __CLASS__Mailer;
 
 impl __CLASS__Mailer {
 __ACTIONS__}
+"##;
+
+    pub const MAILER_PREVIEW: &str = r##"__IMPORTS__
+// Preview all emails at http://localhost:3000/nails/mailers/__FILE__
+pub fn register(p: &mut MailerPreviews) {
+__ADDS__}
 "##;
 
     pub const FIXTURE: &str = r##"# Read about fixtures at https://api.rubyonrails.org/classes/ActiveRecord/FixtureSet.html
@@ -1121,6 +1136,7 @@ fn should_sign_in_with_valid_credentials() {
     let user = fixture::<User>("one");
     assert_difference(|| Session::count().unwrap(), 1, || sign_in(&mut t, &user, "password"));
     t.assert_redirected_to("/");
+    assert!(t.signed_cookie("session_id").is_some());
 }
 
 #[test]
@@ -1147,12 +1163,12 @@ fn should_rate_limit_sign_in() {
 #[test]
 fn should_sign_out() {
     let mut t = app();
-    let user = fixture::<User>("one");
-    sign_in(&mut t, &user, "password");
+    sign_in_as(&mut t, &fixture::<User>("one"));
     assert_difference(|| Session::count().unwrap(), -1, || {
         t.delete(&t.path("session"));
     });
     t.assert_redirected_to(&t.path("new_session"));
+    assert_eq!(t.signed_cookie("session_id"), None);
 }
 
 #[test]
@@ -1198,7 +1214,7 @@ impl Controller for PasswordsController {
 
     // GET /passwords/:token/edit
     fn edit(c: &mut Ctx) -> Result<Response> {
-        let token = c.params().get("id").unwrap_or_default().to_string();
+        let token = c.params().get("token").unwrap_or_default().to_string();
         if User::find_by_password_reset_token(&token)?.is_none() {
             return invalid_token(c);
         }
@@ -1207,7 +1223,7 @@ impl Controller for PasswordsController {
 
     // PATCH/PUT /passwords/:token
     fn update(c: &mut Ctx) -> Result<Response> {
-        let token = c.params().get("id").unwrap_or_default().to_string();
+        let token = c.params().get("token").unwrap_or_default().to_string();
         let Some(mut user) = User::find_by_password_reset_token(&token)? else {
             return invalid_token(c);
         };
@@ -1298,6 +1314,27 @@ impl PasswordsMailer {
 {{ edit_password_url(token) }}
 "##;
 
+    pub const SESSION_TEST_HELPER: &str = r##"// Signs users in and out of integration tests without the sign-in form,
+// like Rails' test/test_helpers/session_test_helper.rb.
+#![allow(dead_code)]
+
+use crate::test_helper::*;
+
+/// Signs `user` in with a new `Session` and its signed `session_id` cookie.
+pub fn sign_in_as(t: &mut IntegrationTest, user: &User) {
+    let session = user.sessions().create(&Params::new()).unwrap();
+    t.set_signed_cookie("session_id", &session.id.to_string());
+}
+
+/// Deletes the signed-in `Session` and its cookie.
+pub fn sign_out(t: &mut IntegrationTest) {
+    if let Some(id) = t.signed_cookie("session_id").and_then(|id| id.parse::<i64>().ok()) {
+        Session::find(id).unwrap().destroy().unwrap();
+    }
+    t.delete_cookie("session_id");
+}
+"##;
+
     pub const PASSWORDS_CONTROLLER_TEST: &str = r##"use crate::test_helper::*;
 
 fn reset_password(t: &mut IntegrationTest, token: &str, password: &str, confirmation: &str) {
@@ -1330,7 +1367,7 @@ fn should_email_reset_instructions() {
 #[test]
 fn should_respond_the_same_for_an_unknown_email_address() {
     let mut t = app();
-    assert_enqueued_jobs(0, || {
+    assert_no_enqueued_jobs(|| {
         t.post(&t.path("passwords"), &[("email_address", "missing@example.com".to_string())]);
     });
     t.assert_redirected_to(&t.path("new_session"));
@@ -1342,6 +1379,16 @@ fn should_get_edit_with_a_valid_token() {
     let token = fixture::<User>("one").password_reset_token();
     t.get(&t.path_for("edit_password", &token));
     t.assert_response("success");
+}
+
+#[test]
+fn should_reject_an_expired_token() {
+    let mut t = app();
+    let token = fixture::<User>("one").password_reset_token();
+    travel(std::time::Duration::from_secs(16 * 60), || {
+        t.get(&t.path_for("edit_password", &token));
+    });
+    t.assert_redirected_to(&t.path("new_password"));
 }
 
 #[test]

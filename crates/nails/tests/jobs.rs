@@ -6,6 +6,7 @@ use std::time::Duration;
 use nails::db::ToValue;
 use nails::mailer::{MailDeliveryJob, Message};
 use nails::prelude::*;
+use nails::testing::travel;
 use nails::{Jobs, record::with_connection};
 use serde::{Deserialize, Serialize};
 
@@ -77,8 +78,7 @@ fn job_queue() {
     let flaky = FlakyJob.perform_later().unwrap();
     assert_eq!(nails::jobs::work_off().unwrap(), 1);
     assert_eq!(job_state(flaky), (1, false, false), "rescheduled, not failed");
-    with_connection(|c| c.execute("UPDATE nails_jobs SET scheduled_at = '2000-01-01 00:00:00' WHERE id = ?", &[flaky.to_value()])).unwrap();
-    assert_eq!(nails::jobs::work_off().unwrap(), 1);
+    travel(Duration::from_secs(3), || assert_eq!(nails::jobs::work_off().unwrap(), 1));
     assert_eq!(job_state(flaky), (2, false, true));
 
     // a claim left behind by a worker that died is taken again after the timeout
@@ -102,6 +102,7 @@ fn job_queue() {
         html: None,
         text: Some("reset link".into()),
         date: String::new(),
+        attachments: vec![],
     };
     let mail = MailDeliveryJob { message }.perform_later().unwrap();
     assert_eq!(nails::jobs::work_off().unwrap(), 1);

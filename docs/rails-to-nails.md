@@ -15,11 +15,27 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | `Post.where(title: "x").order(created_at: :desc)`, `order(Arel.sql("..."))` | `Post::where_eq("title", "x").order("created_at DESC").load()` (column names only, else `UnknownAttributeReference`), `.order_sql("...")` |
 | `Post.where(id: [1, 2])`, `joins(...)` | `.where_in("id", &[1, 2])`, `.joins("INNER JOIN ...")` |
 | `Post.where(...).ids`, `delete_all`, `destroy_all` | same names on `Relation` |
+| `Post.where.not(title: "x")`, `.or(...)`, `Post.none`, `distinct` | `Post::where_not("title", "x")`, `.or(Post::where_eq(...))`, `Post::none()`, `.distinct()` |
+| `Post.find_by!(title: "x")` | `Post::find_by_bang("title", "x")?` (`RecordNotFound`, 404) |
+| `Post.find_or_create_by(title: "x")`, `find_or_initialize_by` | `Post::find_or_create_by(&[("title", &"x")])?` (also on relations, keeping their scope) |
+| `Post.pluck(:title)`, `pluck(:id, :title)`, `pick(:title)` | `Post::pluck::<String>("title")?`, `.pluck2::<i64, String>("id", "title")`, `.pick::<String>("title")` (column names only, like `order`) |
+| `Post.sum(:views)`, `average`, `minimum`, `maximum` | `Post::query().sum::<i64>("views")?`, `.average("views")` (`Option<f64>`), `.minimum::<i64>(..)`, `.maximum::<i64>(..)` |
+| `Post.group(:status).having("COUNT(*) > ?", 1).count` | `Post::query().group("status").having("COUNT(*) > ?", &[&1]).count::<String>()?` (a `BTreeMap`; also `.sum`) |
+| `Post.find_each(batch_size: 500) { }`, `find_in_batches`, `in_batches` | `Post::find_each(500, \|post\| { ... Ok(()) })?`, `.find_in_batches(500, \|posts\| ..)`, `.in_batches(500, \|batch\| batch.update_all(..))` (by id; order is ignored) |
+| `Post.where(...).update_all(views: 0)` | `.update_all(&[("views", &0)])?` (no validations, callbacks or `updated_at`) |
+| `post.update_column(s)`, `update_attribute` | `post.update_column("views", 0)?`, `update_columns(&[..])` (no validations, callbacks or `updated_at`), `update_attribute("title", "x")` (no validations) |
+| `post.increment!(:views)`, `decrement!`, `toggle!`, `touch` | `post.increment("views", 1)?` (atomic `views = views + 1`), `decrement`, `toggle("published")`, `touch()` |
+| `Post.update_counters(id, comments_count: 1)` | `Post::update_counters(id, &[("comments_count", 1)])?` |
+| `Post.insert_all([{ title: "a" }, ...])` | `Post::insert_all(&[&[("title", &"a")], ...])?` (one INSERT; skips validations, callbacks and rows hitting a unique index; fills `created_at`/`updated_at`; returns the count) |
+| `Post.upsert_all([...], unique_by: :slug)` | `Post::upsert_all(&[..], &["slug"])?` (`ON CONFLICT (slug) DO UPDATE`; Postgres, SQLite 3.24+) |
+| `scope :published, -> { where(published: true) }` | a plain associated fn: `impl Post { pub fn published() -> Relation<Post> { Post::where_eq("published", true) } }`, chained like any relation |
+| `enum :status, { draft: "draft", published: "published" }` | `#[nails(enum(status = ["draft", "published"]))]` on a `status: String` field → `is_draft()`, `set_published()` (then save), `Post::draft()`, `Post::STATUSES`, inclusion validation. Stored as the string, not an integer |
+| `after_commit :notify` | `impl Callbacks { fn after_commit(&self) }`, after a save or destroy once the outermost transaction commits (skipped on rollback); `nails::record::after_commit(\|\| ...)` for any block |
 | `has_secure_password` | `#[nails(has_secure_password)]` with `password_digest` and `#[nails(skip)]` `password`/`password_confirmation` fields → `user.authenticate(pw)`, `User::authenticate_by("email_address", email, pw)?` |
 | `user.password_reset_token`, `User.find_by_password_reset_token(token)` | `user.password_reset_token()`, `User::find_by_password_reset_token(&token)?` (15 minutes, void once the password changes) |
 | `generates_token_for :purpose, expires_in: ... { value }` | `impl GeneratesTokenFor for User { fn token_definition(&self, purpose) -> Option<(Duration, String)> }` → `user.generate_token_for("purpose")`, `User::find_by_token_for("purpose", &token)?` |
 | `before_save :set_slug` | `#[nails(callbacks)]` + `impl Callbacks { fn before_save }` |
-| `post.changed?`, `changed`, `will_save_change_to_title?`, `saved_change_to_title?` | `post.changed()`, `changed_attributes()`, `will_save_change_to("title")`, `saved_change_to("title")` (saves write only changed columns, and skip the UPDATE when nothing changed) |
+| `post.changed?`, `changed`, `will_save_change_to_title?`, `saved_change_to_title?` | `post.changed()`, `changed_attributes()`, `will_save_change_to("title")`, `saved_change_to("title")`, `attribute_before_last_save("title")` (saves write only changed columns, and skip the UPDATE when nothing changed) |
 | `lock_version` column → `ActiveRecord::StaleObjectError` | same column → `Error::StaleObject` (409) from `save` and `destroy` |
 | `Post.lock`, `post.with_lock { }` | `Post::query().lock()` (`FOR UPDATE` on Postgres), `post.with_lock(\|p\| ...)` |
 | `ActiveRecord::Base.transaction { }` | `nails::transaction(\|\| { ... })` (nests via savepoints) |
@@ -30,9 +46,15 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | Rails | Nails |
 |---|---|
 | `has_many :comments, dependent: :destroy` | `#[has_many(Comment, dependent = destroy)]` on the struct |
+| `dependent: :delete_all` / `:nullify` | `dependent = delete_all` (`delete` on `has_one`) / `dependent = nullify` (also clears the type for `as =`) |
+| `dependent: :restrict_with_error` | `dependent = restrict_with_error`: `destroy()` returns `Error::RecordInvalid` with "Cannot delete record because dependent comments exist" on base |
+| `dependent: :restrict_with_exception` | `dependent = restrict_with_exception`: `destroy()` returns `Error::DeleteRestriction` (500) |
+| `has_many :comments, -> { order(created_at: :desc) }` | `#[has_many(Comment, order = "created_at DESC")]`: applies to `post.comments()` and `includes`; column names only, like `order`, and bare names are qualified with the target table |
 | `belongs_to :post` | `#[belongs_to(Post)] pub post_id: i64` |
+| `belongs_to :post, counter_cache: true` | `#[belongs_to(Post, counter_cache)]` keeps `posts.comments_count` current on create, destroy and moves (`counter_cache = "column"` to rename); `Post::reset_counters(id, Post::COMMENTS)?` recounts |
+| `belongs_to :post, touch: true` | `#[belongs_to(Post, touch)]` sets the post's `updated_at` after the comment is saved or destroyed, skipping callbacks |
 | `has_one :profile, dependent: :destroy` | `#[has_one(Profile, dependent = destroy)]` → `profile()`, `create_profile` |
-| `has_many :tags, through: :taggings` | `#[has_many(Tag, through = Tagging)]` → `post.tags()` |
+| `has_many :tags, through: :taggings` | `#[has_many(Tag, through = Tagging)]` → `post.tags()`; `dependent = destroy` deletes the taggings |
 | `post.comments.create(params)` | `post.comments().create(&params)?` |
 | `post.comments << comment`, `post.comment_ids` | `post.add_comment(&mut comment)?`, `post.comment_ids()?` |
 | `post.tags << tag`, `post.tags.delete(tag)` | `post.add_tag(&mut tag)?`, `post.remove_tag(&tag)?` (join records only) |
@@ -41,7 +63,7 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | `post.comments` (preloaded) | `post.many(Post::COMMENTS)`; `{{ post.comments }}` in templates |
 | `belongs_to :commentable, polymorphic: true` | `#[belongs_to(polymorphic)] commentable_id` + `commentable_type: String` → `comment.commentable::<Post>()?` (`None` for another type), `set_commentable(&post)` |
 | `Comment.includes(:commentable)` | `Comment::query().includes(Comment::COMMENTABLE.of::<Post>().of::<Article>()).load_included()?` (one query per type) → `comment.polymorphic::<Post>(Comment::COMMENTABLE)`; `{{ comment.commentable }}` in templates |
-| `has_many :comments, as: :commentable` | `#[has_many(Comment, as = commentable)]` (also `has_one`, `dependent = destroy`, `includes`) |
+| `has_many :comments, as: :commentable` | `#[has_many(Comment, as = commentable)]` (also `has_one`, `dependent`, `order`, `includes`) |
 | `g model Comment commentable:references{polymorphic}` | same; `t.references_polymorphic("commentable")` in the migration |
 | fixtures: `commentable: one (Post)` | same |
 
@@ -51,6 +73,14 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 |---|---|
 | `resources :posts` | `r.resources::<PostsController>("posts")` |
 | `resource :session, only: [:new, :create, :destroy]` | `r.resource_only::<SessionsController>("session", &["new", "create", "destroy"])` |
+| `resources :posts, except: [:destroy]` | `r.resources::<PostsController>("posts").except(&["destroy"])` |
+| `resources :passwords, param: :token` | `r.resources::<PasswordsController>("passwords").param("token")` → `params["token"]` |
+| `resources :posts do resources :comments end` | `r.resources::<PostsController>("posts").draw(\|r\| { r.resources::<CommentsController>("comments"); })` → `/posts/:post_id/comments`, `post_comments_path(post)` |
+| `member { post :publish }`, `collection { get :search }` | inside `.draw`: `r.member(\|r\| { r.post("publish", PostsController::publish); })`, `r.collection(\|r\| { r.get("search", PostsController::search); })` |
+| `namespace :admin do ... end` | `r.namespace("admin", \|r\| { ... })` → `/admin/...`, `admin_` helpers, `Admin::PostsController`, `app/views/admin/posts` |
+| `scope "/v1" do ... end` | `r.scope("/v1", \|r\| { ... })` |
+| `get "/old", to: redirect("/new/%{id}")` | `r.get_redirect("/old", "/new/%{id}")` (301) |
+| `get "/files/*path"` | same pattern; `params["path"]` keeps the slashes |
 | `root "posts#index"` | `r.root(PostsController::index)` |
 | `params.expect(post: [:title, tag_ids: []])`, `post_params[:tag_ids]` | `c.params().expect("post", &["title", "tag_ids[]"])`, `post_params.get_all("tag_ids")` |
 | `before_action :authenticate, only: [:edit]` | `fn before_action(c)` + `c.action_in(&["edit"])` |
@@ -60,6 +90,9 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | `render :new, status: :unprocessable_entity` | `c.render_status("new", 422, context! { post, errors })` |
 | `respond_to { \|format\| format.json { } }` | `c.respond_to(\|c\| html..., \|c\| json...)` |
 | `render json: @post.errors, status: 422` | `c.render_json(422, &errors.as_json())` |
+| `send_data csv, filename: "posts.csv"`, `send_file path, disposition: :inline` | `c.send_data(csv, Some("posts.csv"), None, Disposition::Attachment)`, `c.send_file(path, None, Disposition::Inline)` (type guessed from the extension; the file is read into memory, not streamed) |
+| `fresh_when etag: @post, last_modified: @post.updated_at`, `stale?` | `if let Some(r) = c.fresh_when(Some(&key), Some(post.updated_at)) { return Ok(r); }` (304 for GET/HEAD; weak ETag), `c.is_stale(...)` |
+| `rescue_from ActiveRecord::RecordNotFound, with: :not_found` | `fn rescue_from(c, error)` on the controller: match the error and return a response, or `Err(error)` for the default page |
 | `cookies.signed[:user_id]`, `cookies.encrypted[:token]` | `c.cookies.signed("user_id")`, `c.cookies.encrypted("token")` |
 | `config.filter_parameters += [:pin]` | `NAILS_FILTER_PARAMETERS=pin` (comma-separated, added to Rails' default list) |
 | `config.force_ssl = true` (production default) | On in production; `NAILS_FORCE_SSL=0` turns it off, `NAILS_FORCE_SSL=1` turns it on elsewhere |
@@ -67,6 +100,8 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | `index.json.jbuilder` | `index.json.jinja` (values auto JSON-encoded) |
 | `<%= yield %>` / `content_for :title` | `{{ yield }}` / `{{ content_for("title", "...") }}` |
 | `link_to`, `button_to`, `form_with` | same names, Jinja call syntax |
+| `f.select :status, choices, include_blank: true`, `f.collection_select`, `f.radio_button`, `f.file_field` (`multipart: true`) | `select("status", choices, include_blank=true)`, `collection_select`, `radio_button`, `file_field` (`form_with(..., multipart=true)`), plus `time_field`, `search_field`, `color_field` |
+| `dom_id(post)`, `dom_id(post, :edit)` | `dom_id(post)`, `dom_id(post, "edit")` |
 | `rails new --api` | `nails new --api` (no sessions, CSRF or views) |
 | `rails new -d postgresql` | `nails new -d postgresql` |
 
@@ -80,6 +115,8 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | `UserMailer.with(user:).welcome.deliver_later` | `UserMailer::welcome(&user).deliver_later()?` |
 | `config.action_mailer.default_url_options = { host:, protocol: }` | `APP_HOST` and `APP_PROTOCOL` env vars (protocol defaults to `https` when force_ssl is on) |
 | letter_opener / `ActionMailer::Base.deliveries` | `/nails/mails` in development / `nails::mailer::deliveries()` in test |
+| `attachments["invoice.pdf"] = bytes`, `attachments.inline["logo.png"]` | `.attach("invoice.pdf", bytes)`, `.attach_inline("logo.png", bytes)` shown with `<img src="cid:logo.png">` |
+| `test/mailers/previews/user_mailer_preview.rb` at `/rails/mailers` | `app/mailers/previews/user_mailer_preview.rs` (`p.add("user_mailer/welcome", \|\| Ok(...))`) at `/nails/mailers` in development |
 
 ## Testing
 
@@ -91,7 +128,13 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | `assert_select "h1", "Posts"`, `count: 2` | `t.assert_select_text("h1", "Posts")`, `t.assert_select_count("li", 2)` |
 | `assert_difference("Post.count") { }` | `assert_difference(\|\| Post::count().unwrap(), 1, \|\| { ... })` |
 | `assert_queries_count(2) { }` | `assert_queries_count(2, \|\| { ... })` |
-| `assert_enqueued_jobs`, `assert_emails` | same names, plus `perform_enqueued_jobs()` |
+| `assert_enqueued_jobs`, `assert_no_enqueued_jobs`, `assert_performed_jobs`, `assert_emails`, `assert_no_emails` | same names, plus `perform_enqueued_jobs()` |
+| `assert_enqueued_with(job: CleanupJob, args: [1]) { }` | `assert_enqueued_with(\|job: &CleanupJob\| job.post_id == 1, \|\| { ... })` |
+| `assert_changes -> { post.title }, from: "a", to: "b" { }`, `assert_no_changes` | `assert_changes(\|\| post.reload().unwrap().title, "a", "b", \|\| { ... })`, `assert_no_changes(\|\| ..., \|\| { ... })` |
+| `travel_to(time) { }`, `travel 1.day { }`, `freeze_time { }` | `travel_to(time, \|\| ...)`, `travel(Duration::from_secs(86_400), \|\| ...)`, `freeze_time(\|\| ...)` (moves `nails::now()` on the test's thread) |
+| `sign_in_as(user)` (from `g authentication`) | `sign_in_as(&mut t, &user)`, `sign_out(&mut t)` in test/test_helpers/session_test_helper.rs |
+| fixtures: `<%= 2.days.ago %>`, `<%= Time.current %>`, `<%= Date.current %>` | `{{ 2.days.ago }}`, `{{ 3.hours.from_now }}`, `{{ now }}`, `{{ today }}` (seconds to weeks; no other Ruby) |
+| `fixture_file_upload`, multipart posts | not yet (needs multipart params, #7) |
 | `bin/rails test:system` | `nails test:system` (headless Chrome; fixtures reloaded per test, one test at a time) |
 | `bin/rails g system_test posts` | `nails g system_test posts` (the first adds test/system and the `system-tests` feature) |
 | `visit posts_url; click_on "New post"` | `t.visit(&t.path("posts")); t.click_on("New post")` |

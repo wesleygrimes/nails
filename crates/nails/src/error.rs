@@ -19,12 +19,16 @@ pub enum Error {
     InvalidAuthenticityToken,
     /// `AbstractController::ActionNotFound` -> 404
     ActionNotFound(String),
-    /// `ActiveRecord::UnknownAttributeReference` -> 500: `order` given
-    /// something other than column names.
+    /// `ActiveRecord::UnknownAttributeReference` -> 500: `order`, `pluck`
+    /// and the like given something other than column names, or a write to
+    /// an unknown attribute.
     UnknownAttributeReference(String),
     /// `ActiveRecord::IrreversibleOrderError` -> 500: `last` on an order it
     /// can't flip, such as `order_sql("LENGTH(title)")`.
     IrreversibleOrder(String),
+    /// `ActiveRecord::DeleteRestrictionError` -> 500: destroying a record
+    /// whose `dependent = restrict_with_exception` association isn't empty.
+    DeleteRestriction(String),
     /// `ActionController::Redirecting::UnsafeRedirectError` -> 500
     UnsafeRedirect(String),
     /// `ActiveRecord::RecordNotUnique` -> 500: a unique index rejected the write.
@@ -61,6 +65,7 @@ impl Error {
             Error::ActionNotFound(_) => "AbstractController::ActionNotFound",
             Error::UnknownAttributeReference(_) => "ActiveRecord::UnknownAttributeReference",
             Error::IrreversibleOrder(_) => "ActiveRecord::IrreversibleOrderError",
+            Error::DeleteRestriction(_) => "ActiveRecord::DeleteRestrictionError",
             Error::UnsafeRedirect(_) => "ActionController::Redirecting::UnsafeRedirectError",
             Error::RecordNotUnique(_) => "ActiveRecord::RecordNotUnique",
             Error::InvalidForeignKey(_) => "ActiveRecord::InvalidForeignKey",
@@ -80,6 +85,7 @@ impl fmt::Display for Error {
             | Error::ActionNotFound(m)
             | Error::UnknownAttributeReference(m)
             | Error::IrreversibleOrder(m)
+            | Error::DeleteRestriction(m)
             | Error::Other(m) => f.write_str(m),
             Error::RecordInvalid(e) => write!(f, "Validation failed: {}", e.full_messages().join(", ")),
             Error::InvalidAuthenticityToken => f.write_str("Can't verify CSRF token authenticity."),
