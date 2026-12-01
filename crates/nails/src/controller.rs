@@ -351,6 +351,11 @@ impl Ctx {
         Ok(self.redirect(location, status))
     }
 
+    /// `url_from(location)`: the location if `redirect_to` would accept it.
+    pub fn url_from<'a>(&self, location: &'a str) -> Option<&'a str> {
+        Some(location).filter(|location| same_origin_location(location, self.request.host()))
+    }
+
     /// `redirect_to url, allow_other_host: true`
     pub fn redirect_to_external(&mut self, url: impl AsRef<str>) -> Result<Response> {
         let url = url.as_ref();
@@ -368,7 +373,7 @@ impl Ctx {
 
     /// `redirect_back fallback_location: root_path`, ignoring a referer from another host.
     pub fn redirect_back(&mut self, fallback: &str) -> Result<Response> {
-        let to = self.request.header("referer").filter(|referer| same_origin_location(referer, self.request.host())).unwrap_or(fallback).to_string();
+        let to = self.request.header("referer").and_then(|referer| self.url_from(referer)).unwrap_or(fallback).to_string();
         self.redirect_to(to)
     }
 

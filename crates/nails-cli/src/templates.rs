@@ -969,7 +969,7 @@ fn request_authentication(c: &mut Ctx) -> Result<Response> {
 /// Where to send someone who just signed in: the page that sent them to
 /// sign in, or the root.
 pub fn after_authentication_url(c: &mut Ctx) -> String {
-    c.session.remove("return_to_after_authenticating").unwrap_or_else(|| "/".into())
+    c.session.remove("return_to_after_authenticating").filter(|to| c.url_from(to).is_some()).unwrap_or_else(|| "/".into())
 }
 
 /// Signs `user` in with a new `Session` record and a signed, permanent,
