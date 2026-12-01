@@ -79,12 +79,13 @@ pub struct Application {
     migrations: Vec<Migration>,
     seeds: Option<fn() -> crate::Result<()>>,
     jobs: Option<fn(&mut Jobs)>,
+    mailer_previews: Option<fn(&mut crate::mailer::MailerPreviews)>,
     api_only: bool,
 }
 
 impl Application {
     pub fn new(name: &str) -> Self {
-        Self { name: name.to_string(), routes: Routes::new(), migrations: vec![], seeds: None, jobs: None, api_only: false }
+        Self { name: name.to_string(), routes: Routes::new(), migrations: vec![], seeds: None, jobs: None, mailer_previews: None, api_only: false }
     }
 
     /// `Rails.application.routes.draw do ... end`
@@ -114,6 +115,25 @@ impl Application {
     pub fn jobs(mut self, register: fn(&mut Jobs)) -> Self {
         self.jobs = Some(register);
         self
+    }
+
+    /// `test/mailers/previews`: browsable at `/nails/mailers` in development.
+    pub fn mailer_previews(mut self, register: fn(&mut crate::mailer::MailerPreviews)) -> Self {
+        self.mailer_previews = Some(register);
+        self
+    }
+
+    fn install_registries(&self) {
+        let mut jobs = Jobs::default();
+        if let Some(register) = self.jobs {
+            register(&mut jobs);
+        }
+        crate::jobs::install(jobs);
+        let mut previews = crate::mailer::MailerPreviews::default();
+        if let Some(register) = self.mailer_previews {
+            register(&mut previews);
+        }
+        crate::mailer::install_previews(previews);
     }
 
     /// Boots the app for the test suite: an in-memory database per thread
@@ -166,11 +186,7 @@ impl Application {
     }
 
     fn test_state(self, root: PathBuf) -> Arc<AppState> {
-        let mut jobs = Jobs::default();
-        if let Some(register) = self.jobs {
-            register(&mut jobs);
-        }
-        crate::jobs::install(jobs);
+        self.install_registries();
         let state = Arc::new(AppState {
             name: self.name.clone(),
             cookie_encryption_key: cookie_keys(b"test-secret").0,
@@ -197,12 +213,7 @@ impl Application {
             std::process::exit(1);
         });
         crate::record::establish(db.clone());
-
-        let mut jobs = Jobs::default();
-        if let Some(register) = self.jobs {
-            register(&mut jobs);
-        }
-        crate::jobs::install(jobs);
+        self.install_registries();
 
         let secret = if serving { secret_key_base(&root, &env) } else { vec![] };
         let (cookie_encryption_key, cookie_signing_key) = cookie_keys(&secret);
@@ -630,7 +641,7 @@ fn process(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
     }
 
     if app.env == "development"
-        && let Some(resp) = crate::mailer::inbox(&app.root, &path)
+        && let Some(resp) = crate::mailer::inbox(&app.root, &path).or_else(|| crate::mailer::previews_page(&path))
     {
         crate::log(format!("Completed {} {} in {}ms", resp.status, status_text(resp.status), started.elapsed().as_millis()));
         return resp;

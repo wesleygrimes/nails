@@ -104,6 +104,8 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | `UserMailer.with(user:).welcome.deliver_later` | `UserMailer::welcome(&user).deliver_later()?` |
 | `config.action_mailer.default_url_options = { host:, protocol: }` | `APP_HOST` and `APP_PROTOCOL` env vars (protocol defaults to `https` when force_ssl is on) |
 | letter_opener / `ActionMailer::Base.deliveries` | `/nails/mails` in development / `nails::mailer::deliveries()` in test |
+| `attachments["invoice.pdf"] = bytes`, `attachments.inline["logo.png"]` | `.attach("invoice.pdf", bytes)`, `.attach_inline("logo.png", bytes)` shown with `<img src="cid:logo.png">` |
+| `test/mailers/previews/user_mailer_preview.rb` at `/rails/mailers` | `app/mailers/previews/user_mailer_preview.rs` (`p.add("user_mailer/welcome", \|\| Ok(...))`) at `/nails/mailers` in development |
 
 ## Testing
 

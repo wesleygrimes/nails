@@ -102,6 +102,7 @@ fn job_queue() {
         html: None,
         text: Some("reset link".into()),
         date: String::new(),
+        attachments: vec![],
     };
     let mail = MailDeliveryJob { message }.perform_later().unwrap();
     assert_eq!(nails::jobs::work_off().unwrap(), 1);

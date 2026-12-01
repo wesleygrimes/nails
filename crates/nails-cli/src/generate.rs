@@ -522,7 +522,31 @@ fn job(root: &Path, name: &str) -> Result<(), String> {
 fn ensure_mailers(root: &Path) -> Result<(), String> {
     ensure_app_module(root, "mailers", crate::templates::app::MAILERS_MOD)?;
     create_file(root, "app/views/layouts/mailer.html.jinja", crate::templates::app::MAILER_LAYOUT_HTML)?;
-    create_file(root, "app/views/layouts/mailer.text.jinja", crate::templates::app::MAILER_LAYOUT_TEXT)
+    create_file(root, "app/views/layouts/mailer.text.jinja", crate::templates::app::MAILER_LAYOUT_TEXT)?;
+    create_file(root, "app/mailers/previews/mod.rs", crate::templates::app::PREVIEWS_MOD)?;
+    append_line(root, "app/mailers/mod.rs", "pub mod previews;")?;
+    let main_path = application_file(root);
+    let main = std::fs::read_to_string(&main_path).map_err(|e| e.to_string())?;
+    if !main.contains(".mailer_previews(") {
+        let updated = main.replacen(".routes(routes::draw)", ".routes(routes::draw)\n        .mailer_previews(app::mailers::previews::register)", 1);
+        std::fs::write(&main_path, updated).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// `test/mailers/previews/<mailer>_preview.rb`, compiled into the app so the
+/// dev server can render it.
+fn mailer_preview(root: &Path, file: &str, imports: &str, adds: &str) -> Result<(), String> {
+    let contents = t::MAILER_PREVIEW.replace("__FILE__", file).replace("__IMPORTS__", imports).replace("__ADDS__", adds);
+    create_file(root, &format!("app/mailers/previews/{file}_preview.rs"), &contents)?;
+    let mod_path = root.join("app/mailers/previews/mod.rs");
+    let previews_mod = std::fs::read_to_string(&mod_path).map_err(|e| e.to_string())?;
+    let register = format!("    {file}_preview::register(p);\n");
+    if !previews_mod.contains(register.trim()) {
+        let anchor = "pub fn register(p: &mut MailerPreviews) {\n";
+        std::fs::write(&mod_path, previews_mod.replacen(anchor, &format!("{anchor}{register}"), 1)).map_err(|e| e.to_string())?;
+    }
+    append_line(root, "app/mailers/previews/mod.rs", &format!("pub mod {file}_preview;"))
 }
 
 fn mailer(root: &Path, name: &str, actions: &[String]) -> Result<(), String> {
@@ -542,6 +566,15 @@ fn mailer(root: &Path, name: &str, actions: &[String]) -> Result<(), String> {
     create_file(root, &format!("app/mailers/{file}.rs"), &t::MAILER.replace("__CLASS__", &class).replace("__ACTIONS__", &format!("{}\n", fns.trim_end())))?;
     append_line(root, "app/mailers/mod.rs", &format!("pub mod {file};"))?;
     append_line(root, "app/mailers/mod.rs", &format!("pub use {file}::{class}Mailer;"))?;
+    let adds: String = actions
+        .iter()
+        .map(|action| {
+            format!("    // Preview this email at http://localhost:3000/nails/mailers/{file}/{action}\n    p.add(\"{file}/{action}\", || Ok({class}Mailer::{action}()));\n")
+        })
+        .collect();
+    if !actions.is_empty() {
+        mailer_preview(root, &file, &format!("use nails::MailerPreviews;\n\nuse crate::app::mailers::{class}Mailer;\n"), &adds)?;
+    }
     for action in actions {
         create_file(
             root,
@@ -632,6 +665,12 @@ fn authentication(root: &Path) -> Result<(), String> {
     append_line(root, "app/mailers/mod.rs", "pub use passwords_mailer::PasswordsMailer;")?;
     create_file(root, "app/views/passwords_mailer/reset.html.jinja", a::RESET_HTML)?;
     create_file(root, "app/views/passwords_mailer/reset.text.jinja", a::RESET_TEXT)?;
+    mailer_preview(
+        root,
+        "passwords_mailer",
+        "use nails::MailerPreviews;\nuse nails::prelude::*;\n\nuse crate::app::mailers::PasswordsMailer;\nuse crate::app::models::User;\n",
+        "    // Preview this email at http://localhost:3000/nails/mailers/passwords_mailer/reset\n    p.add(\"passwords_mailer/reset\", || {\n        let user = User::first()?.ok_or_else(|| Error::Other(\"Create a user to preview this email\".into()))?;\n        Ok(PasswordsMailer::reset(&user))\n    });\n",
+    )?;
     create_file(root, "app/controllers/passwords_controller.rs", a::PASSWORDS_CONTROLLER)?;
     append_line(root, "app/controllers/mod.rs", "pub mod passwords_controller;")?;
     append_line(root, "app/controllers/mod.rs", "pub use passwords_controller::PasswordsController;")?;
