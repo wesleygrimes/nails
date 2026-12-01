@@ -39,7 +39,7 @@ pub use migration::Migration;
 pub use minijinja::context;
 pub use nails_macros::Model;
 pub use params::Params;
-pub use record::{Callbacks, Errors, Model, Relation, ToParam, Validations, transaction};
+pub use record::{Callbacks, Comparison, Errors, Model, Numericality, Relation, ToParam, Validations, transaction};
 pub use routing::Routes;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -93,8 +93,8 @@ pub mod health {
 /// Everything a controller or model file needs: `use nails::prelude::*;`
 pub mod prelude {
     pub use crate::{
-        Association, Callbacks, Controller, Ctx, Date, DateTime, Error, Errors, Job, Loaded, Mail, Model, Params, Relation, Response, Result, Routes, ToParam,
-        Validations, context, transaction,
+        Association, Callbacks, Comparison, Controller, Ctx, Date, DateTime, Error, Errors, Job, Loaded, Mail, Model, Numericality, Params, Relation, Response,
+        Result, Routes, ToParam, Validations, context, transaction,
     };
 }
 

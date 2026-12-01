@@ -8,6 +8,9 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 |---|---|
 | `class Post < ApplicationRecord` | `#[derive(Model)] struct Post` |
 | `validates :title, presence: true` | `errors.validates_presence_of("title", &self.title)` |
+| `validates :age, numericality: { only_integer: true, greater_than: 0 }` | `errors.validates_numericality_of("age", &self.age, Numericality { only_integer: true, greater_than: Some(0.0), ..Default::default() })` |
+| `validates :ends_at, comparison: { greater_than: :starts_at }` | `errors.validates_comparison_of("ends_at", &self.ends_at, Comparison { greater_than: Some(self.starts_at), ..Default::default() })` |
+| `inclusion:`, `exclusion:`, `confirmation:`, `acceptance:` | `validates_inclusion_of("status", &self.status, &["draft", "published"])`, `validates_exclusion_of`, `validates_confirmation_of("password", &self.password, self.password_confirmation.as_deref())`, `validates_acceptance_of("terms", self.terms)` |
 | `Post.find(params.expect(:id))` | `Post::find(c.params().id()?)` |
 | `Post.where(title: "x").order(...)` | `Post::where_eq("title", "x").order("...").load()` |
 | `Post.where(id: [1, 2])`, `joins(...)` | `.where_in("id", &[1, 2])`, `.joins("INNER JOIN ...")` |

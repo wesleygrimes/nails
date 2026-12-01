@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::fmt::Display;
 use std::marker::PhantomData;
 use std::path::Path;
 use std::rc::Rc;
@@ -734,6 +735,174 @@ impl Errors {
         if rel.exists().unwrap_or(false) {
             self.add(attribute, "has already been taken");
         }
+    }
+
+    /// `validates :age, numericality: { only_integer: true, greater_than: 0 }`
+    pub fn validates_numericality_of(&mut self, attribute: &str, value: &impl Numeric, options: Numericality) {
+        let Some(number) = value.to_number() else {
+            self.add(attribute, "is not a number");
+            return;
+        };
+        if options.only_integer && !value.is_integer() {
+            self.add(attribute, "must be an integer");
+            return;
+        }
+        let bounds = Comparison {
+            greater_than: options.greater_than,
+            greater_than_or_equal_to: options.greater_than_or_equal_to,
+            less_than: options.less_than,
+            less_than_or_equal_to: options.less_than_or_equal_to,
+            equal_to: options.equal_to,
+            other_than: options.other_than,
+        };
+        self.validates_comparison_of(attribute, &number, bounds);
+    }
+
+    /// `validates :ends_at, comparison: { greater_than: starts_at }`
+    pub fn validates_comparison_of<T: PartialOrd + Display>(&mut self, attribute: &str, value: &T, options: Comparison<T>) {
+        if let Some(count) = options.greater_than.filter(|count| value <= count) {
+            self.add(attribute, format!("must be greater than {count}"));
+        }
+        if let Some(count) = options.greater_than_or_equal_to.filter(|count| value < count) {
+            self.add(attribute, format!("must be greater than or equal to {count}"));
+        }
+        if let Some(count) = options.less_than.filter(|count| value >= count) {
+            self.add(attribute, format!("must be less than {count}"));
+        }
+        if let Some(count) = options.less_than_or_equal_to.filter(|count| value > count) {
+            self.add(attribute, format!("must be less than or equal to {count}"));
+        }
+        if let Some(count) = options.equal_to.filter(|count| value != count) {
+            self.add(attribute, format!("must be equal to {count}"));
+        }
+        if let Some(count) = options.other_than.filter(|count| value == count) {
+            self.add(attribute, format!("must be other than {count}"));
+        }
+    }
+
+    /// `validates :status, inclusion: { in: %w[draft published] }`
+    pub fn validates_inclusion_of<T: PartialEq<U> + ?Sized, U>(&mut self, attribute: &str, value: &T, list: &[U]) {
+        if !list.iter().any(|item| value == item) {
+            self.add(attribute, "is not included in the list");
+        }
+    }
+
+    /// `validates :subdomain, exclusion: { in: %w[www admin] }`
+    pub fn validates_exclusion_of<T: PartialEq<U> + ?Sized, U>(&mut self, attribute: &str, value: &T, list: &[U]) {
+        if list.iter().any(|item| value == item) {
+            self.add(attribute, "is reserved");
+        }
+    }
+
+    /// `validates :password, confirmation: true`. Like Rails, the error goes
+    /// on `password_confirmation`, and a `None` confirmation is skipped.
+    pub fn validates_confirmation_of(&mut self, attribute: &str, value: &str, confirmation: Option<&str>) {
+        if confirmation.is_some_and(|c| c != value) {
+            self.add(&format!("{attribute}_confirmation"), format!("doesn't match {}", humanize(attribute)));
+        }
+    }
+
+    /// `validates :terms_of_service, acceptance: true`, as a predicate.
+    pub fn validates_acceptance_of(&mut self, attribute: &str, accepted: bool) {
+        if !accepted {
+            self.add(attribute, "must be accepted");
+        }
+    }
+}
+
+/// Options for `validates_numericality_of`.
+#[derive(Clone, Debug, Default)]
+pub struct Numericality {
+    pub only_integer: bool,
+    pub greater_than: Option<f64>,
+    pub greater_than_or_equal_to: Option<f64>,
+    pub less_than: Option<f64>,
+    pub less_than_or_equal_to: Option<f64>,
+    pub equal_to: Option<f64>,
+    pub other_than: Option<f64>,
+}
+
+/// Options for `validates_comparison_of`.
+#[derive(Clone, Debug)]
+pub struct Comparison<T> {
+    pub greater_than: Option<T>,
+    pub greater_than_or_equal_to: Option<T>,
+    pub less_than: Option<T>,
+    pub less_than_or_equal_to: Option<T>,
+    pub equal_to: Option<T>,
+    pub other_than: Option<T>,
+}
+
+impl<T> Default for Comparison<T> {
+    fn default() -> Self {
+        Self { greater_than: None, greater_than_or_equal_to: None, less_than: None, less_than_or_equal_to: None, equal_to: None, other_than: None }
+    }
+}
+
+/// A value `validates_numericality_of` can check: a number, or text that
+/// parses as one.
+pub trait Numeric {
+    fn to_number(&self) -> Option<f64>;
+    fn is_integer(&self) -> bool;
+}
+
+impl Numeric for str {
+    fn to_number(&self) -> Option<f64> {
+        self.trim().parse::<f64>().ok().filter(|n| n.is_finite())
+    }
+
+    fn is_integer(&self) -> bool {
+        self.trim().parse::<i64>().is_ok()
+    }
+}
+
+impl Numeric for String {
+    fn to_number(&self) -> Option<f64> {
+        self.as_str().to_number()
+    }
+
+    fn is_integer(&self) -> bool {
+        self.as_str().is_integer()
+    }
+}
+
+impl Numeric for f64 {
+    fn to_number(&self) -> Option<f64> {
+        Some(*self).filter(|n| n.is_finite())
+    }
+
+    fn is_integer(&self) -> bool {
+        self.fract() == 0.0
+    }
+}
+
+impl Numeric for i64 {
+    fn to_number(&self) -> Option<f64> {
+        Some(*self as f64)
+    }
+
+    fn is_integer(&self) -> bool {
+        true
+    }
+}
+
+impl Numeric for i32 {
+    fn to_number(&self) -> Option<f64> {
+        Some(f64::from(*self))
+    }
+
+    fn is_integer(&self) -> bool {
+        true
+    }
+}
+
+impl<T: Numeric> Numeric for Option<T> {
+    fn to_number(&self) -> Option<f64> {
+        self.as_ref().and_then(Numeric::to_number)
+    }
+
+    fn is_integer(&self) -> bool {
+        self.as_ref().is_some_and(Numeric::is_integer)
     }
 }
 
