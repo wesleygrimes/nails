@@ -319,8 +319,7 @@ impl Ctx {
     /// `render template: "pages/home"`, with an explicit status.
     pub fn render_template(&mut self, template: &str, status: u16, locals: Value) -> Result<Response> {
         let started = Instant::now();
-        let (body, log) = crate::view::render_page(self, template, locals)?;
-        self.log_lines.extend(log);
+        let body = crate::view::render_page(self, template, locals)?;
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         if self.wants_json() {
             self.log_lines.push(format!("  Rendered {template}.json.jinja (Duration: {ms:.1}ms)"));

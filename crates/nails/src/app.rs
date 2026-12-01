@@ -850,7 +850,7 @@ fn flatten_json(prefix: &str, value: &serde_json::Value, params: &mut Params) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -875,7 +875,7 @@ mod tests {
         }
     }
 
-    fn app(env: &str, routes: Routes) -> AppState {
+    pub(crate) fn app(env: &str, routes: Routes) -> AppState {
         let (cookie_encryption_key, cookie_signing_key) = cookie_keys(b"secret");
         AppState {
             name: "blog".into(),

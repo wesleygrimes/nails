@@ -331,9 +331,8 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
     env
 }
 
-/// Renders a template inside the application layout. Returns the HTML and
-/// the "Rendered ..." log lines for partials.
-pub(crate) fn render_page(ctx: &mut Ctx, template: &str, locals: Value) -> Result<(String, Vec<String>)> {
+/// Renders a template inside the application layout.
+pub(crate) fn render_page(ctx: &mut Ctx, template: &str, locals: Value) -> Result<String> {
     let token = if ctx.app.api_only { String::new() } else { ctx.csrf_token() };
     let host = ctx.request.base_url();
     let env = environment(&ctx.app);
@@ -361,9 +360,9 @@ pub(crate) fn render_page(ctx: &mut Ctx, template: &str, locals: Value) -> Resul
     let layout = format!("layouts/application.{EXTENSION}");
     if format == "html" && ctx.app.root.join("app/views").join(&layout).exists() {
         vars.insert("yield".into(), safe(body));
-        Ok((env.get_template(&layout)?.render(&vars)?, vec![]))
+        Ok(env.get_template(&layout)?.render(&vars)?)
     } else {
-        Ok((body, vec![]))
+        Ok(body)
     }
 }
 
@@ -396,7 +395,53 @@ pub(crate) fn render_mail(template: &str, format: &str, locals: &Value) -> Resul
 
 #[cfg(test)]
 mod tests {
-    use super::datetime_local_value;
+    use super::*;
+    use crate::controller::Controller;
+    use crate::routing::Routes;
+
+    struct PostsController;
+    impl Controller for PostsController {}
+
+    #[test]
+    fn helpers_escape_hostile_input() {
+        let mut routes = Routes::new();
+        routes.resources::<PostsController>("posts");
+        let env = build_environment(Arc::new(crate::app::tests::app("test", routes)));
+        let x = r#"<script>"'&"#;
+        let post = minijinja::context! { id => 1, title => x, body => x, __nails_raw => minijinja::context! { views => x } };
+        let render = |name: &str, source: &str| {
+            let ctx = minijinja::context! { __nails_view_request => ViewRequest::value(String::new(), x.into()), x, post };
+            env.render_named_str(name, source, ctx).unwrap()
+        };
+        let e = "&lt;script&gt;&quot;&#39;&amp;";
+        let token = format!("<input type=\"hidden\" name=\"authenticity_token\" value=\"{e}\" autocomplete=\"off\">");
+        for (source, expected) in [
+            ("{{ x }}", "&lt;script&gt;&quot;&#x27;&amp;".to_string()),
+            ("{{ link_to(x, x) }}", format!("<a href=\"{e}\">{e}</a>")),
+            ("{{ link_to(x, post_path(x)) }}", format!("<a href=\"/posts/%3Cscript%3E%22&#39;&amp;\">{e}</a>")),
+            (
+                "{{ button_to(x, x, confirm=x) }}",
+                format!(
+                    "<form class=\"button_to\" method=\"post\" action=\"{e}\" data-turbo-confirm=\"{e}\"><button type=\"submit\">{e}</button>{token}</form>"
+                ),
+            ),
+            ("{{ content_for('t', x) }}{{ content_for('t') }}", e.to_string()),
+            (
+                "{{ form_with(model=post, scope='post', url='/posts') }}{{ text_field('title') }}{{ text_area('body') }}{{ hidden_field('views') }}{{ label('title', x) }}{{ submit(x) }}{{ end_form() }}",
+                format!(
+                    "<form action=\"/posts\" accept-charset=\"UTF-8\" method=\"post\">{token}<input type=\"text\" value=\"{e}\" name=\"post[title]\" id=\"post_title\">\
+                     <textarea name=\"post[body]\" id=\"post_body\">\n{e}</textarea><input type=\"hidden\" value=\"{e}\" name=\"post[views]\" id=\"post_views\">\
+                     <label for=\"post_title\">{e}</label><input type=\"submit\" name=\"commit\" value=\"{e}\" data-disable-with=\"{e}\"></form>"
+                ),
+            ),
+            ("{{ simple_format(x ~ '\\n' ~ x) }}", format!("<p>{e}<br>\n{e}</p>")),
+            ("{{ x | truncate(5) }}", "&lt;s...".to_string()),
+        ] {
+            assert_eq!(render("t.html.jinja", source), expected, "{source}");
+        }
+        assert_eq!(render("t.json.jinja", "{{ x }}"), r#""<script>\"'&""#);
+        assert_eq!(render("t.text.jinja", "{{ x }}"), x);
+    }
 
     #[test]
     fn datetime_local_value_keeps_seconds_only_when_set() {
