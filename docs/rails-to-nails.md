@@ -53,6 +53,7 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | `before_action :authenticate, only: [:edit]` | `fn before_action(c)` + `c.action_in(&["edit"])` |
 | `rate_limit to: 10, within: 3.minutes, only: :create` | In `before_action`: `if c.action_in(&["create"]) { if let Some(r) = c.rate_limit(10, Duration::from_secs(180))? { return Ok(Some(r)); } }` (429; `c.rate_limit_by(key, ...)` for `by:`), counted in the `nails_rate_limits` table |
 | `redirect_to @post, notice: "..."` | `c.flash("notice", "..."); c.redirect_to(c.path_for("post", &post))` |
+| `redirect_to url, allow_other_host: true` | `c.redirect_to_external(url)`; `redirect_to` to another host is an `UnsafeRedirectError` (500) |
 | `render :new, status: :unprocessable_entity` | `c.render_status("new", 422, context! { post, errors })` |
 | `respond_to { \|format\| format.json { } }` | `c.respond_to(\|c\| html..., \|c\| json...)` |
 | `render json: @post.errors, status: 422` | `c.render_json(422, &errors.as_json())` |

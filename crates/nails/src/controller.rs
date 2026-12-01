@@ -154,10 +154,38 @@ impl Request {
         self.method == "GET" || self.method == "HEAD"
     }
 
+    /// `request.host`: `X-Forwarded-Host` or `Host`, without the port.
+    pub fn host(&self) -> Option<&str> {
+        self.header("x-forwarded-host").or(self.header("host")).map(without_port)
+    }
+
     /// `request.ssl?`: the server speaks plain HTTP, so this trusts the proxy's `X-Forwarded-Proto`.
     pub fn is_ssl(&self) -> bool {
         self.header("x-forwarded-proto").and_then(|p| p.split(',').next()).is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
     }
+}
+
+pub(crate) fn without_port(host: &str) -> &str {
+    host.rsplit_once(':').filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit())).map_or(host, |(name, _)| name)
+}
+
+/// `raise_on_open_redirects`: a path on this site, or an http(s) URL whose
+/// host is the request's. Control characters are refused because browsers
+/// drop tabs and newlines from URLs, and a CR/LF would split the header.
+fn same_origin_location(location: &str, host: Option<&str>) -> bool {
+    if location.chars().any(char::is_control) {
+        return false;
+    }
+    if let Some(path) = location.strip_prefix('/') {
+        return !path.starts_with(['/', '\\']);
+    }
+    let lower = location.to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("https://").or(lower.strip_prefix("http://")) else {
+        return false;
+    };
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
+    let target = without_port(authority.rsplit('@').next().unwrap_or_default());
+    host.is_some_and(|host| host.eq_ignore_ascii_case(target))
 }
 
 /// Everything an action needs: what `self` gives you inside a Rails controller.
@@ -314,15 +342,33 @@ impl Ctx {
     }
 
     /// `redirect_to posts_path, status: :see_other`
+    /// Another host is an `UnsafeRedirect` error; use `redirect_to_external` for those.
     pub fn redirect_to_status(&mut self, location: impl AsRef<str>, status: u16) -> Result<Response> {
         let location = location.as_ref();
-        self.log_lines.push(format!("Redirected to http://{}{location}", self.request.header("host").unwrap_or("localhost")));
-        Ok(Response::redirect(location, status))
+        if !same_origin_location(location, self.request.host()) {
+            return Err(Error::UnsafeRedirect(location.into()));
+        }
+        Ok(self.redirect(location, status))
     }
 
-    /// `redirect_back fallback_location: root_path`
+    /// `redirect_to url, allow_other_host: true`
+    pub fn redirect_to_external(&mut self, url: impl AsRef<str>) -> Result<Response> {
+        let url = url.as_ref();
+        if url.chars().any(char::is_control) {
+            return Err(Error::UnsafeRedirect(url.into()));
+        }
+        Ok(self.redirect(url, 302))
+    }
+
+    fn redirect(&mut self, location: &str, status: u16) -> Response {
+        let origin = if location.starts_with('/') { format!("http://{}", self.request.header("host").unwrap_or("localhost")) } else { String::new() };
+        self.log_lines.push(format!("Redirected to {origin}{location}"));
+        Response::redirect(location, status)
+    }
+
+    /// `redirect_back fallback_location: root_path`, ignoring a referer from another host.
     pub fn redirect_back(&mut self, fallback: &str) -> Result<Response> {
-        let to = self.request.header("referer").unwrap_or(fallback).to_string();
+        let to = self.request.header("referer").filter(|referer| same_origin_location(referer, self.request.host())).unwrap_or(fallback).to_string();
         self.redirect_to(to)
     }
 
@@ -343,5 +389,22 @@ mod tests {
         assert_eq!(remote_ip(ip("127.0.0.1"), "1.1.1.1, 203.0.113.7"), "203.0.113.7", "only the rightmost untrusted hop counts");
         assert_eq!(remote_ip(ip("203.0.113.7"), "1.1.1.1"), "203.0.113.7", "a direct client can't spoof X-Forwarded-For");
         assert_eq!(remote_ip(ip("::ffff:10.0.0.2"), "fd00::1, 198.51.100.4"), "198.51.100.4");
+    }
+
+    #[test]
+    fn redirects_stay_on_the_request_host() {
+        let safe = |location: &str| same_origin_location(location, Some("example.com"));
+        assert!(safe("/posts?page=2"));
+        assert!(safe("https://example.com:3000/posts"));
+        assert!(safe("http://EXAMPLE.com"));
+        assert!(!safe("https://evil.com/posts"));
+        assert!(!safe("https://example.com@evil.com"));
+        assert!(!safe("https://example.com.evil.com"));
+        assert!(!safe("//evil.com"));
+        assert!(!safe("/\\evil.com"));
+        assert!(!safe("javascript:alert(1)"));
+        assert!(!safe("/posts\r\nSet-Cookie: x=1"));
+        assert!(!safe("/\t/evil.com"));
+        assert!(!same_origin_location("https://example.com", None));
     }
 }

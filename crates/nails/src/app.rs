@@ -543,8 +543,7 @@ fn is_health_check(app: &AppState, request: &Request) -> bool {
 
 /// `ActionDispatch::SSL`: 301 for GET and HEAD, 308 otherwise so the method and body survive.
 fn redirect_to_https(app: &AppState, request: &Request) -> Response {
-    let host = request.header("x-forwarded-host").or(request.header("host")).unwrap_or(&app.default_host);
-    let host = host.rsplit_once(':').filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit())).map_or(host, |(name, _)| name);
+    let host = request.host().unwrap_or_else(|| crate::controller::without_port(&app.default_host));
     let query = if request.query_string.is_empty() { String::new() } else { format!("?{}", request.query_string) };
     let status = if request.is_get() { 301 } else { 308 };
     Response::redirect(&format!("https://{host}{}{query}", request.path), status)
@@ -901,6 +900,7 @@ mod tests {
         routes.get("/posts/:id", PostsController::echo);
         routes.patch("/posts/:id", PostsController::echo);
         routes.get("/errors/:id", PostsController::fail);
+        routes.get("/back", |c: &mut Ctx| c.redirect_back("/posts"));
         routes
     }
 
@@ -971,6 +971,17 @@ mod tests {
         let shown = call(&app, "GET", "/posts", &[("cookie", &session_cookie(&created))], "");
         assert_eq!(body(&shown), "Created");
         assert_eq!(body(&call(&app, "GET", "/posts", &[("cookie", &session_cookie(&shown))], "")), "");
+    }
+
+    #[test]
+    fn redirect_back_ignores_a_referer_from_another_host() {
+        let app = pipeline("test");
+        let location = |referer: &str| {
+            let response = call(&app, "GET", "/back", &[("host", "example.com"), ("referer", referer)], "");
+            response.headers.into_iter().find(|(k, _)| k == "location").map(|(_, v)| v)
+        };
+        assert_eq!(location("https://evil.com/phish").as_deref(), Some("/posts"));
+        assert_eq!(location("https://example.com/posts/1").as_deref(), Some("https://example.com/posts/1"));
     }
 
     #[test]
