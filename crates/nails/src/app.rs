@@ -239,17 +239,19 @@ impl Application {
             "db:migrate:status" => migration::status(&self.migrations),
             "db:schema:dump" => migration::dump_schema(&root.join("db/schema.sql")),
             "db:seed" => self.seeds.map(|s| s()).unwrap_or(Ok(())),
-            "db:create" => crate::db::create_database(&db).map(|created| {
-                let verb = if created { "Created" } else { "Database already exists:" };
+            "db:create" => with_test_database(&env, db, crate::db::Config::load(&root, "test").ok()).iter().try_for_each(|db| {
+                let verb = if crate::db::create_database(db)? { "Created" } else { "Database already exists:" };
                 println!("{verb} database '{}'", db.name());
+                Ok(())
             }),
             "db:prepare" | "db:setup" => crate::db::create_database(&db)
                 .and_then(|_| migration::migrate(&self.migrations))
                 .and_then(|_| migration::dump_schema(&root.join("db/schema.sql")))
                 .and_then(|_| self.seeds.map(|s| s()).unwrap_or(Ok(()))),
-            "db:drop" => crate::db::drop_database(&db).map(|dropped| {
-                let verb = if dropped { "Dropped" } else { "Database does not exist:" };
+            "db:drop" => with_test_database(&env, db, crate::db::Config::load(&root, "test").ok()).iter().try_for_each(|db| {
+                let verb = if crate::db::drop_database(db)? { "Dropped" } else { "Database does not exist:" };
                 println!("{verb} database '{}'", db.name());
+                Ok(())
             }),
             "routes" => {
                 print!("{}", state.routes.table());
@@ -308,6 +310,14 @@ fn serve(state: Arc<AppState>, bind: &str, port: &str) {
         };
         axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(shutdown).await.expect("server");
     });
+}
+
+/// The databases `db:create` and `db:drop` act on: in development, the test
+/// database too, as in Rails. `DATABASE_URL` makes both configs the same, so
+/// it then acts on the current one alone.
+fn with_test_database(env: &str, db: crate::db::Config, test: Option<crate::db::Config>) -> Vec<crate::db::Config> {
+    let test = test.filter(|t| env == "development" && *t != db && *t != crate::db::Config::Sqlite(":memory:".into()));
+    std::iter::once(db).chain(test).collect()
 }
 
 /// Drops and recreates the test database, then loads the schema, like
@@ -791,6 +801,18 @@ fn flatten_json(prefix: &str, value: &serde_json::Value, params: &mut Params) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn db_create_includes_the_test_database_in_development() {
+        use crate::db::Config;
+        let dev = Config::Postgres("dbname='blog_development'".into());
+        let test = Config::Postgres("dbname='blog_test'".into());
+        assert_eq!(with_test_database("development", dev.clone(), Some(test.clone())), vec![dev.clone(), test.clone()]);
+        assert_eq!(with_test_database("production", dev.clone(), Some(test)), vec![dev.clone()]);
+        assert_eq!(with_test_database("development", dev.clone(), Some(dev.clone())), vec![dev.clone()]);
+        assert_eq!(with_test_database("development", dev.clone(), Some(Config::Sqlite(":memory:".into()))), vec![dev.clone()]);
+        assert_eq!(with_test_database("development", dev.clone(), None), vec![dev]);
+    }
 
     fn request(method: &str, headers: &[(&str, &str)]) -> Request {
         Request {
