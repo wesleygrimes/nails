@@ -307,12 +307,12 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks {
 
     /// `Post.find(id)`, raising RecordNotFound (404) when missing.
     fn find(id: i64) -> Result<Self> {
-        Self::query().where_eq("id", id).limit(1).first()?.ok_or_else(|| Error::RecordNotFound(format!("Couldn't find {} with 'id'={id}", Self::MODEL_NAME)))
+        Self::query().where_eq("id", id).take()?.ok_or_else(|| Error::RecordNotFound(format!("Couldn't find {} with 'id'={id}", Self::MODEL_NAME)))
     }
 
     /// `Post.find_by(title: "Hello")`
     fn find_by(column: &str, value: impl ToValue) -> Result<Option<Self>> {
-        Self::query().where_eq(column, value).limit(1).first()
+        Self::query().where_eq(column, value).take()
     }
 
     fn first() -> Result<Option<Self>> {
@@ -634,6 +634,9 @@ impl<M: Model> Relation<M> {
             sql.push_str(&format!(" LIMIT {l}"));
         }
         if let Some(o) = self.offset {
+            if self.limit.is_none() && matches!(database_config(), Some(Config::Sqlite(_))) {
+                sql.push_str(" LIMIT -1");
+            }
             sql.push_str(&format!(" OFFSET {o}"));
         }
         sql
@@ -703,8 +706,12 @@ impl<M: Model> Relation<M> {
     }
 
     pub fn first(self) -> Result<Option<M>> {
-        let rel = self.ordered();
-        let rel = if rel.limit.is_none() { rel.limit(1) } else { rel };
+        self.ordered().take()
+    }
+
+    /// A record in whatever order the database returns, with no implicit order.
+    pub fn take(self) -> Result<Option<M>> {
+        let rel = if self.limit.is_none() { self.limit(1) } else { self };
         Ok(rel.load()?.into_iter().next())
     }
 

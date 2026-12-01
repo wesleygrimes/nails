@@ -189,7 +189,7 @@ fn postgres() {
     post.update(&params(&[("views", "9")])).unwrap();
     assert_eq!(Post::query().first().unwrap().unwrap().id, post.id);
     assert_eq!(Post::query().last().unwrap().unwrap().title, "Outer");
-    assert_eq!((Post::count().unwrap(), Post::limit(1).count().unwrap()), (2, 1));
+    assert_eq!((Post::count().unwrap(), Post::limit(1).count().unwrap(), Post::query().offset(1).count().unwrap()), (2, 1, 1));
 
     // Foreign keys are enforced, but deferrable for fixtures.
     let orphan = with_connection(|c| {

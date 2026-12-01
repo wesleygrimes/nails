@@ -164,6 +164,7 @@ fn associations_and_includes() {
     assert_eq!((title(Post::query().first()), title(Post::query().last())), ("One".into(), "Three".into()));
     assert_eq!((title(Post::order("title").last()), title(Post::order("title DESC, id").last())), ("Two".into(), "One".into()));
     assert_eq!(title(Post::limit(2).last()), "Two");
+    assert_eq!((titles(Post::order("id").offset(1)), Post::query().offset(1).count().unwrap()), (vec!["Two".to_string(), "Three".into()], 2));
     assert!(matches!(Post::order_sql("LENGTH(title)").last(), Err(Error::IrreversibleOrder(_))));
     assert!(Post::where_eq("title", "Two").exists().unwrap() && !Post::where_eq("title", "Four").exists().unwrap());
 
