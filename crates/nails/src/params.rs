@@ -12,7 +12,24 @@ use crate::error::{Error, Result};
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(transparent)]
 pub struct Params {
-    map: BTreeMap<String, String>,
+    map: BTreeMap<String, Value>,
+}
+
+/// Keys ending in `[]` (`tag_ids[]`) collect every value; others keep the last.
+#[derive(Clone, Debug, Serialize)]
+#[serde(untagged)]
+enum Value {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl Value {
+    fn values(&self) -> &[String] {
+        match self {
+            Value::One(v) => std::slice::from_ref(v),
+            Value::Many(v) => v,
+        }
+    }
 }
 
 impl Params {
@@ -29,20 +46,39 @@ impl Params {
         p
     }
 
+    /// Sets `key`, or appends to it when the key ends in `[]`.
     pub fn insert(&mut self, key: impl Into<String>, value: impl Into<String>) {
-        self.map.insert(key.into(), value.into());
+        let (key, value) = (key.into(), value.into());
+        if !key.ends_with("[]") {
+            self.map.insert(key, Value::One(value));
+            return;
+        }
+        match self.map.entry(key).or_insert_with(|| Value::Many(vec![])) {
+            Value::Many(values) => values.push(value),
+            one => *one = Value::Many(vec![value]),
+        }
     }
 
+    /// The value of `key`; for an array, its last element.
     pub fn get(&self, key: &str) -> Option<&str> {
-        self.map.get(key).map(String::as_str)
+        self.map.get(key).and_then(|v| v.values().last()).map(String::as_str)
+    }
+
+    /// Every value of an array param: `get_all("tag_ids")` reads `tag_ids[]`,
+    /// falling back to a scalar `tag_ids`.
+    pub fn get_all(&self, key: &str) -> Vec<&str> {
+        let name = key.strip_suffix("[]").unwrap_or(key);
+        let value = self.map.get(&format!("{name}[]")).or_else(|| self.map.get(name));
+        value.map(|v| v.values().iter().map(String::as_str).collect()).unwrap_or_default()
     }
 
     pub fn contains_key(&self, key: &str) -> bool {
         self.map.contains_key(key)
     }
 
+    /// Every `(key, value)` pair; an array key repeats once per element.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.map.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+        self.map.iter().flat_map(|(k, v)| v.values().iter().map(move |v| (k.as_str(), v.as_str())))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -63,7 +99,7 @@ impl Params {
             if let Some(rest) = k.strip_prefix(&prefix) {
                 // post[title] -> title, post[tags][] -> tags[]
                 let (head, tail) = rest.split_once(']').unwrap_or((rest, ""));
-                nested.insert(format!("{head}{tail}"), v.clone());
+                nested.map.insert(format!("{head}{tail}"), v.clone());
             }
         }
         if nested.is_empty() {
@@ -72,9 +108,11 @@ impl Params {
         Ok(nested)
     }
 
-    /// `.permit(:title, :body)`: drop everything not explicitly allowed.
+    /// `.permit(:title, tag_ids: [])` is `.permit(&["title", "tag_ids[]"])`:
+    /// drop everything not explicitly allowed.
     pub fn permit(&self, keys: &[&str]) -> Params {
-        let unpermitted: Vec<String> = self.map.keys().filter(|k| !keys.contains(&k.as_str())).map(|k| format!(":{k}")).collect();
+        let unpermitted: Vec<String> =
+            self.map.keys().filter(|k| !keys.contains(&k.as_str())).map(|k| format!(":{}", k.strip_suffix("[]").unwrap_or(k))).collect();
         if !unpermitted.is_empty() {
             let noun = if unpermitted.len() == 1 { "parameter" } else { "parameters" };
             crate::log(format!("Unpermitted {noun}: {}", unpermitted.join(", ")));
@@ -83,8 +121,8 @@ impl Params {
         Params { map }
     }
 
-    /// Rails 8 `params.expect(post: [:title, :body])` is
-    /// `params.expect("post", &["title", "body"])`: require + permit in one step.
+    /// Rails 8 `params.expect(post: [:title, tag_ids: []])` is
+    /// `params.expect("post", &["title", "tag_ids[]"])`: require + permit in one step.
     pub fn expect(&self, key: &str, fields: &[&str]) -> Result<Params> {
         Ok(self.require(key)?.permit(fields))
     }
@@ -92,30 +130,34 @@ impl Params {
     /// The query-string/form parser behind `request.params`.
     pub fn parse_urlencoded(&mut self, input: &[u8]) {
         for (k, v) in form_urlencoded::parse(input) {
-            self.map.insert(k.into_owned(), v.into_owned());
+            self.insert(k, v);
         }
     }
 
     /// Rails-style inspect output for the request log, with secrets filtered
-    /// and `post[title]` keys nested: `{"post" => {"title" => "Hi"}}`.
+    /// and `post[title]` keys nested: `{"post" => {"title" => "Hi", "tag_ids" => ["1"]}}`.
     pub fn inspect(&self) -> String {
-        fn shown(k: &str, v: &str) -> String {
-            if is_filtered(k) { "\"[FILTERED]\"".into() } else { format!("{v:?}") }
+        fn shown(k: &str, v: &Value) -> String {
+            let one = |v: &String| if is_filtered(k) { "\"[FILTERED]\"".into() } else { format!("{v:?}") };
+            match v {
+                Value::One(v) => one(v),
+                Value::Many(vs) => format!("[{}]", vs.iter().map(one).collect::<Vec<_>>().join(", ")),
+            }
         }
-        let mut top: Vec<(String, String)> = vec![];
+        let mut top: Vec<String> = vec![];
         let mut nested: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (k, v) in self.map.iter().filter(|(k, _)| k.as_str() != "authenticity_token" && k.as_str() != "_method") {
+            let k = k.strip_suffix("[]").unwrap_or(k);
             match k.split_once('[') {
                 Some((outer, inner)) => {
                     let inner = inner.trim_end_matches(']');
                     nested.entry(outer.to_string()).or_default().push(format!("{inner:?} => {}", shown(inner, v)));
                 }
-                None => top.push((k.clone(), format!("{k:?} => {}", shown(k, v)))),
+                None => top.push(format!("{k:?} => {}", shown(k, v))),
             }
         }
-        let mut parts: Vec<String> = top.into_iter().map(|(_, s)| s).collect();
-        parts.extend(nested.into_iter().map(|(k, inner)| format!("{k:?} => {{{}}}", inner.join(", "))));
-        format!("{{{}}}", parts.join(", "))
+        top.extend(nested.into_iter().map(|(k, inner)| format!("{k:?} => {{{}}}", inner.join(", "))));
+        format!("{{{}}}", top.join(", "))
     }
 }
 
@@ -221,6 +263,20 @@ mod tests {
         assert_eq!(post.get("admin"), None);
         assert_eq!(p.id().unwrap(), 4);
         assert!(matches!(p.require("user"), Err(Error::ParameterMissing(_))));
+    }
+
+    #[test]
+    fn array_params() {
+        let mut p = Params::new();
+        p.parse_urlencoded(b"post%5Btitle%5D=Hi&post%5Btag_ids%5D%5B%5D=1&post%5Btag_ids%5D%5B%5D=2&post%5Btag_ids%5D=9");
+        let post = p.expect("post", &["title", "tag_ids[]"]).unwrap();
+        assert_eq!((post.get_all("tag_ids"), post.get("tag_ids[]"), post.get("tag_ids")), (vec!["1", "2"], Some("2"), None));
+        assert_eq!(post.get_all("title"), ["Hi"]);
+        assert_eq!(p.require("post").unwrap().permit(&["title", "tag_ids"]).get_all("tag_ids"), ["9"]);
+        assert_eq!(
+            Params::from_pairs(&[("tag_ids[]", "1"), ("tag_ids[]", "2"), ("user[otp][]", "3"), ("user[name]", "Ann")]).inspect(),
+            r#"{"tag_ids" => ["1", "2"], "user" => {"name" => "Ann", "otp" => ["[FILTERED]"]}}"#
+        );
     }
 
     #[test]

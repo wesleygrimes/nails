@@ -349,7 +349,7 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks {
     }
 
     fn assign_attributes(&mut self, attributes: &Params) {
-        for (name, value) in attributes.iter() {
+        for (name, value) in attributes.iter().filter(|(name, _)| !name.ends_with("[]")) {
             self.assign_attribute(name, value);
         }
     }

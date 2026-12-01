@@ -823,7 +823,8 @@ fn welcome_page() -> String {
     )
 }
 
-/// Flattens a JSON body into Rails-style keys: {"post": {"title": "x"}} -> post[title].
+/// Flattens a JSON body into Rails-style keys: {"post": {"title": "x"}} -> post[title],
+/// {"tags": ["a"]} -> tags[] like a form, [{"name": "a"}] -> items[0][name].
 fn flatten_json(prefix: &str, value: &serde_json::Value, params: &mut Params) {
     use serde_json::Value as J;
     match value {
@@ -835,7 +836,8 @@ fn flatten_json(prefix: &str, value: &serde_json::Value, params: &mut Params) {
         }
         J::Array(items) => {
             for (i, v) in items.iter().enumerate() {
-                flatten_json(&format!("{prefix}[{i}]"), v, params);
+                let key = if v.is_object() || v.is_array() { format!("{prefix}[{i}]") } else { format!("{prefix}[]") };
+                flatten_json(&key, v, params);
             }
         }
         J::String(s) => params.insert(prefix, s.clone()),
@@ -903,7 +905,7 @@ mod tests {
         }
 
         fn echo(c: &mut Ctx) -> crate::Result<Response> {
-            Response::json(200, &c.params().iter().collect::<std::collections::BTreeMap<_, _>>())
+            Response::json(200, c.params())
         }
 
         fn fail(c: &mut Ctx) -> crate::Result<Response> {
@@ -974,9 +976,20 @@ mod tests {
         let app = pipeline("test");
         let headers = [("content-type", "application/json")];
         let params = json(&call(&app, "PATCH", "/posts/1", &headers, r#"{"title":"Hi","tags":["a","b"]}"#));
-        assert_eq!((&params["title"], &params["post[title]"], &params["post[tags][1]"]), (&"Hi".into(), &"Hi".into(), &"b".into()));
+        assert_eq!((&params["title"], &params["post[title]"]), (&"Hi".into(), &"Hi".into()));
+        assert_eq!(params["post[tags][]"], serde_json::json!(["a", "b"]));
         let params = json(&call(&app, "PATCH", "/posts/1", &headers, r#"{"post":{"title":"Hi"}}"#));
         assert_eq!((&params["post[title]"], &params["post[post][title]"]), (&"Hi".into(), &serde_json::Value::Null));
+    }
+
+    #[test]
+    fn json_and_form_arrays_arrive_the_same_way() {
+        let app = pipeline("test");
+        let from_json = json(&call(&app, "PATCH", "/posts/1", &[("content-type", "application/json")], r#"{"post":{"tag_ids":["1","2"]}}"#));
+        let form =
+            call(&app, "PATCH", "/posts/1", &[("content-type", "application/x-www-form-urlencoded")], "post%5Btag_ids%5D%5B%5D=1&post%5Btag_ids%5D%5B%5D=2");
+        assert_eq!(from_json["post[tag_ids][]"], serde_json::json!(["1", "2"]));
+        assert_eq!(json(&form)["post[tag_ids][]"], from_json["post[tag_ids][]"]);
     }
 
     #[test]
