@@ -11,6 +11,94 @@ const RAW_FIELD: &str = "__nails_raw";
 /// The field `#[nails::model]` adds to hold column values as last loaded or saved.
 const DIRTY_FIELD: &str = "__nails_dirty";
 
+/// Methods of `Model`, `Validations`, `Callbacks`, `ToParam` and `Serialize`,
+/// which an enum's generated methods must not shadow.
+const RESERVED: &[&str] = &[
+    "id",
+    "set_id",
+    "from_row",
+    "values",
+    "assign_attribute",
+    "set_timestamps",
+    "set_value",
+    "dirty",
+    "dirty_mut",
+    "validate_derived",
+    "destroy_dependents",
+    "query",
+    "all",
+    "where_",
+    "where_eq",
+    "where_not",
+    "where_in",
+    "order",
+    "order_sql",
+    "limit",
+    "offset",
+    "find",
+    "find_by",
+    "first",
+    "last",
+    "take",
+    "count",
+    "exists",
+    "find_by_bang",
+    "find_or_initialize_by",
+    "find_or_create_by",
+    "none",
+    "pluck",
+    "pick",
+    "find_each",
+    "update_all",
+    "new",
+    "create",
+    "assign_attributes",
+    "is_new_record",
+    "is_persisted",
+    "errors",
+    "is_valid",
+    "changed_attributes",
+    "changed",
+    "will_save_change_to",
+    "saved_changes",
+    "saved_change_to",
+    "save",
+    "create_or_update",
+    "persist",
+    "update",
+    "update_attribute",
+    "update_columns",
+    "update_column",
+    "increment",
+    "decrement",
+    "toggle",
+    "touch",
+    "destroy",
+    "delete",
+    "reload",
+    "with_lock",
+    "validate",
+    "before_validation",
+    "before_save",
+    "before_create",
+    "before_update",
+    "after_create",
+    "after_update",
+    "after_save",
+    "before_destroy",
+    "after_destroy",
+    "after_commit",
+    "to_param",
+    "serialize",
+    "default",
+    "clone",
+];
+
+/// The generated method an enum value would collide with, if any.
+fn enum_collision(value: &str) -> Option<String> {
+    [value.to_string(), format!("is_{value}"), format!("set_{value}")].into_iter().find(|name| RESERVED.contains(&name.as_str()))
+}
+
 /// Implements `nails::Model`, `nails::ToParam` and `serde::Serialize` for a struct.
 ///
 /// The struct must have an `id: i64` field. The table name is the pluralized
@@ -46,6 +134,12 @@ const DIRTY_FIELD: &str = "__nails_dirty";
 /// eager loading with `.includes(...)`.
 ///
 /// Callbacks: add `#[nails(callbacks)]` and implement `nails::Callbacks`.
+///
+/// `#[nails(enum(status = ["draft", "published"]))]` is Rails' `enum`, stored
+/// as the string itself on a `status: String` field. It adds `is_draft()`,
+/// `set_draft()`, the `Post::draft()` scope, `Post::STATUSES` and an
+/// inclusion validation. A value whose methods would shadow a `Model`
+/// method (`new`, `all`, `count`...) is a compile error.
 ///
 /// `#[nails(skip)]` on a field keeps it out of the table, like Rails'
 /// `attr_accessor`: it can be assigned from params but isn't loaded, saved or
@@ -128,6 +222,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let mut has_callbacks = false;
     let mut has_secure_password = false;
     let mut has_many = vec![];
+    let mut enums: Vec<(Ident, Vec<LitStr>)> = vec![];
     for attr in &input.attrs {
         if attr.path().is_ident("nails") {
             attr.parse_nested_meta(|meta| {
@@ -137,8 +232,24 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                     has_callbacks = true;
                 } else if meta.path.is_ident("has_secure_password") {
                     has_secure_password = true;
+                } else if meta.path.is_ident("enum") {
+                    meta.parse_nested_meta(|e| {
+                        let field = e.path.get_ident().cloned().ok_or_else(|| e.error("expected a field name"))?;
+                        let content;
+                        let input = e.value()?;
+                        syn::bracketed!(content in input);
+                        let values = content.parse_terminated(|v| v.parse::<LitStr>(), syn::Token![,])?;
+                        for v in &values {
+                            syn::parse_str::<Ident>(&v.value()).map_err(|_| syn::Error::new_spanned(v, "enum values must be snake_case identifiers"))?;
+                            if let Some(name) = enum_collision(&v.value()) {
+                                return Err(syn::Error::new_spanned(v, format!("enum value {:?} would define `{name}`, which Model already has", v.value())));
+                            }
+                        }
+                        enums.push((field, values.into_iter().collect()));
+                        Ok(())
+                    })?;
                 } else {
-                    return Err(meta.error("expected `table = \"...\"`, `callbacks` or `has_secure_password`"));
+                    return Err(meta.error("expected `table = \"...\"`, `callbacks`, `has_secure_password` or `enum(...)`"));
                 }
                 Ok(())
             })?;
@@ -256,6 +367,34 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             ));
         }
     }
+
+    for (field, _) in &enums {
+        if !column_names.contains(&field.to_string()) {
+            return Err(syn::Error::new_spanned(field, "an enum goes on a `String` column of this struct"));
+        }
+    }
+    let enum_methods = enums.iter().map(|(field, values)| {
+        let column = field.to_string();
+        let constant = format_ident!("{}", cruet::to_plural(&column).to_uppercase());
+        let methods = values.iter().map(|v| {
+            let is = format_ident!("is_{}", v.value());
+            let set = format_ident!("set_{}", v.value());
+            let scope = format_ident!("{}", v.value());
+            quote! {
+                pub fn #is(&self) -> bool { self.#field == #v }
+                pub fn #set(&mut self) { self.#field = #v.to_string(); }
+                pub fn #scope() -> ::nails::Relation<Self> { ::nails::Relation::<Self>::new().where_eq(#column, #v) }
+            }
+        });
+        quote! {
+            pub const #constant: &'static [&'static str] = &[#(#values),*];
+            #( #methods )*
+        }
+    });
+    let enum_checks = enums.iter().map(|(field, values)| {
+        let column = field.to_string();
+        quote! { errors.validates_inclusion_of(#column, &self.#field, &[#(#values),*]); }
+    });
 
     let has_created = all.iter().any(|f| f == "created_at");
     let has_updated = all.iter().any(|f| f == "updated_at");
@@ -568,6 +707,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             const MODEL_NAME: &'static str = #model_name;
             const PARAM_KEY: &'static str = #param_key;
             const COLUMNS: &'static [&'static str] = &[#(#column_names),*];
+            const HAS_CALLBACKS: bool = #has_callbacks;
 
             fn id(&self) -> i64 { self.id }
             fn set_id(&mut self, id: i64) { self.id = id; }
@@ -601,15 +741,27 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             }
 
             #[allow(unused_variables)]
-            fn touch(&mut self, now: ::nails::DateTime, creating: bool) {
+            fn set_timestamps(&mut self, now: ::nails::DateTime, creating: bool) {
                 #touch_created
                 #touch_updated
+            }
+
+            #[allow(unused_variables)]
+            fn set_value(&mut self, column: &str, value: &::nails::db::Value) -> ::nails::Result<()> {
+                match column {
+                    #( #column_names => {
+                        self.#columns = ::nails::db::FromValue::from_value(value).map_err(|e| ::nails::Error::Database(format!("{column}: {e}")))?;
+                    } )*
+                    _ => return Err(::nails::Error::UnknownAttributeReference(format!("unknown attribute '{column}' for {}", #model_name))),
+                }
+                Ok(())
             }
 
             #[allow(unused_variables)]
             fn validate_derived(&self, errors: &mut ::nails::Errors) {
                 self.__nails_raw.validate(errors);
                 #( #belongs_to_checks )*
+                #( #enum_checks )*
                 #secure_password_checks
             }
 
@@ -622,6 +774,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         impl #ident {
             #( #has_many_methods )*
             #( #belongs_to_methods )*
+            #( #enum_methods )*
             #secure_password_methods
         }
 
@@ -644,4 +797,21 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::enum_collision;
+
+    #[test]
+    fn enum_values_cant_shadow_model_methods() {
+        for value in
+            ["new", "all", "first", "last", "count", "find", "where_", "order", "limit", "create", "save", "destroy", "update", "none", "valid", "persisted"]
+        {
+            assert!(enum_collision(value).is_some(), "{value}");
+        }
+        assert_eq!(enum_collision("id").as_deref(), Some("id"));
+        assert_eq!(enum_collision("new_record").as_deref(), Some("is_new_record"));
+        assert_eq!(enum_collision("draft"), None);
+    }
 }

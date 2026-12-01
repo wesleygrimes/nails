@@ -4,10 +4,13 @@
 use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use chrono::DateTime;
 use minijinja::Value;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Serialize;
 
 use crate::app::AppState;
@@ -30,6 +33,12 @@ pub trait Controller: 'static {
     }
     fn after_action(_c: &mut Ctx, response: Response) -> Result<Response> {
         Ok(response)
+    }
+    /// `rescue_from`: turn an error from a filter or action into a response,
+    /// such as a custom page for `Error::RecordNotFound`. Return the error to
+    /// fall back to the default error page.
+    fn rescue_from(_c: &mut Ctx, error: Error) -> Result<Response> {
+        Err(error)
     }
 
     fn index(c: &mut Ctx) -> Result<Response> {
@@ -59,6 +68,10 @@ pub trait Controller: 'static {
 
 /// Runs an action with its controller's filters.
 pub fn run_action<C: Controller>(c: &mut Ctx, action: &dyn Fn(&mut Ctx) -> Result<Response>) -> Result<Response> {
+    run_filters::<C>(c, action).or_else(|e| C::rescue_from(c, e))
+}
+
+fn run_filters<C: Controller>(c: &mut Ctx, action: &dyn Fn(&mut Ctx) -> Result<Response>) -> Result<Response> {
     if let Some(halted) = C::before_action(c)? {
         c.log_lines.push("Filter chain halted as before_action rendered or redirected".into());
         return Ok(halted);
@@ -110,6 +123,53 @@ impl Response {
         self.headers.push((name.to_ascii_lowercase(), value.to_string()));
         self
     }
+}
+
+fn head(status: u16) -> Response {
+    if matches!(status, 100..=199 | 204 | 304) { Response { status, headers: vec![], body: vec![] } } else { Response::text(status, "") }
+}
+
+/// `disposition:` for `send_data` and `send_file`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Disposition {
+    #[default]
+    Attachment,
+    Inline,
+}
+
+const TRADITIONAL_ESCAPED: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b' ')
+    .remove(b'!')
+    .remove(b'#')
+    .remove(b'$')
+    .remove(b'+')
+    .remove(b'.')
+    .remove(b'^')
+    .remove(b'_')
+    .remove(b'`')
+    .remove(b'|')
+    .remove(b'~')
+    .remove(b'-');
+const RFC_5987_ESCAPED: &AsciiSet = &TRADITIONAL_ESCAPED.add(b' ').remove(b'&');
+
+/// `ActionDispatch::Http::ContentDisposition.format`: an ASCII `filename=`
+/// for old clients and an RFC 6266 `filename*=` with the UTF-8 name.
+fn content_disposition(disposition: Disposition, filename: Option<&str>) -> String {
+    let kind = match disposition {
+        Disposition::Attachment => "attachment",
+        Disposition::Inline => "inline",
+    };
+    let Some(name) = filename else {
+        return kind.into();
+    };
+    let ascii: String = name.chars().map(|ch| if ch.is_ascii() { ch } else { '?' }).collect();
+    format!("{kind}; filename=\"{}\"; filename*=UTF-8''{}", utf8_percent_encode(&ascii, TRADITIONAL_ESCAPED), utf8_percent_encode(name, RFC_5987_ESCAPED))
+}
+
+/// `ActiveSupport::Digest.hexdigest`: SHA-256, cut to 32 hex characters.
+fn weak_etag(value: &str) -> String {
+    use sha2::Digest;
+    format!("W/\"{}\"", &hex::encode(sha2::Sha256::digest(value.as_bytes()))[..32])
 }
 
 /// The request as the controller sees it.
@@ -219,6 +279,8 @@ pub struct Ctx {
     pub(crate) app: Arc<AppState>,
     pub(crate) log_lines: Vec<String>,
     pub(crate) current: HashMap<TypeId, Box<dyn Any>>,
+    /// Validators from `fresh_when`, added to a successful response.
+    pub(crate) validators: Vec<(String, String)>,
 }
 
 impl Ctx {
@@ -340,9 +402,51 @@ impl Ctx {
         Response::json(status, value)
     }
 
-    /// `head :no_content`
+    /// `head :no_content`: like Rails, no content type for 1xx, 204 and 304.
     pub fn head(&self, status: u16) -> Result<Response> {
-        Ok(Response::text(status, ""))
+        Ok(head(status))
+    }
+
+    /// `send_data data, filename:, type:, disposition:`. Without a content
+    /// type, it's guessed from the filename's extension.
+    pub fn send_data(&self, data: impl Into<Vec<u8>>, filename: Option<&str>, content_type: Option<&str>, disposition: Disposition) -> Result<Response> {
+        let guessed = filename.and_then(|f| mime_guess::from_path(f).first_raw()).unwrap_or("application/octet-stream");
+        Ok(Response::new(200, content_type.unwrap_or(guessed), data).header("content-disposition", &content_disposition(disposition, filename)))
+    }
+
+    /// `send_file path, type:, disposition:`, named after the file. The file
+    /// is read into memory rather than streamed.
+    pub fn send_file(&self, path: impl AsRef<Path>, content_type: Option<&str>, disposition: Disposition) -> Result<Response> {
+        let path = path.as_ref();
+        let data = std::fs::read(path).map_err(|e| Error::Other(format!("Cannot read file {}: {e}", path.display())))?;
+        self.send_data(data, path.file_name().and_then(|f| f.to_str()), content_type, disposition)
+    }
+
+    /// `fresh_when etag:, last_modified:`: a 304 Not Modified when a GET or
+    /// HEAD request's `If-None-Match` or `If-Modified-Since` shows the client's
+    /// copy is current. Otherwise `None`, and the response the action returns
+    /// carries the `ETag` and `Last-Modified`. The ETag is a weak digest of
+    /// `etag`, like Rails'.
+    pub fn fresh_when(&mut self, etag: Option<&str>, last_modified: Option<crate::DateTime>) -> Option<Response> {
+        let etag = etag.map(weak_etag);
+        let last_modified = last_modified.map(|t| t.format("%a, %d %b %Y %H:%M:%S GMT").to_string());
+        let if_none_match = self.request.header("if-none-match");
+        let if_modified_since = self.request.header("if-modified-since").and_then(|v| DateTime::parse_from_rfc2822(v).ok());
+        let mut fresh = self.request.is_get() && (if_none_match.is_some() || if_modified_since.is_some());
+        if let Some(validators) = if_none_match {
+            fresh &= etag.as_deref().is_some_and(|etag| validators.split(',').map(str::trim).any(|v| v == etag || v == "*"));
+        }
+        if let Some(since) = if_modified_since {
+            fresh &= last_modified.as_deref().and_then(|t| DateTime::parse_from_rfc2822(t).ok()).is_some_and(|t| t <= since);
+        }
+        self.validators = etag.map(|v| ("etag".to_string(), v)).into_iter().chain(last_modified.map(|v| ("last-modified".to_string(), v))).collect();
+        fresh.then(|| head(304))
+    }
+
+    /// `stale? etag:, last_modified:`: whether to render. When it's false,
+    /// respond with `c.head(304)`.
+    pub fn is_stale(&mut self, etag: Option<&str>, last_modified: Option<crate::DateTime>) -> bool {
+        self.fresh_when(etag, last_modified).is_none()
     }
 
     /// `redirect_to posts_path` (302 Found).

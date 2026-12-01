@@ -10,6 +10,7 @@ use nails::testing::assert_queries_count;
 
 thread_local! {
     static TITLE_CHANGES: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+    static COMMITTED: std::cell::RefCell<Vec<i64>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[nails::model]
@@ -84,6 +85,26 @@ pub struct Account {
 }
 
 impl Validations for Account {}
+
+#[nails::model]
+#[derive(Debug, Clone, Default)]
+#[nails(callbacks, enum(status = ["draft", "published"]))]
+pub struct Article {
+    pub id: i64,
+    pub status: String,
+    pub views: i64,
+    pub featured: bool,
+    pub updated_at: DateTime,
+}
+
+impl Validations for Article {}
+
+impl Callbacks for Article {
+    fn after_commit(&self) -> Result<()> {
+        COMMITTED.with_borrow_mut(|c| c.push(self.views));
+        Ok(())
+    }
+}
 
 fn create_posts(m: &mut Schema) {
     m.create_table("posts", |t| {
@@ -193,6 +214,70 @@ fn active_record() {
     first.with_lock(|a| a.update(&params(&[("balance", "25")]))).unwrap();
     assert_eq!(first.lock_version, 2);
     first.destroy().unwrap();
+
+    // enum: predicates, setters, scopes and an inclusion check, stored as text
+    with_connection(|c| c.execute("CREATE TABLE articles (id INTEGER PRIMARY KEY, status TEXT, views INTEGER, featured BOOLEAN, updated_at TEXT)", &[]))
+        .unwrap();
+    assert!(matches!(Article::create(&params(&[("status", "archived")])), Err(Error::RecordInvalid(_))));
+    let mut article = Article::create(&params(&[("status", "draft"), ("views", "1")])).unwrap();
+    assert!(article.is_draft() && !article.is_published() && Article::STATUSES == ["draft", "published"]);
+    article.set_published();
+    article.save().unwrap();
+    assert_eq!((Article::published().count().unwrap(), Article::draft().count().unwrap()), (1, 0));
+
+    // after_commit waits for the outermost commit and is dropped on rollback
+    COMMITTED.take();
+    let rolled_back: Result<()> = nails::transaction(|| {
+        article.update(&params(&[("views", "2")]))?;
+        Err(Error::Other("boom".into()))
+    });
+    assert!(rolled_back.is_err() && COMMITTED.take().is_empty());
+    nails::transaction(|| {
+        article.update(&params(&[("views", "3")]))?;
+        let _ = nails::transaction(|| -> Result<()> {
+            Article::create(&params(&[("status", "draft"), ("views", "99")]))?;
+            Err(Error::Other("inner".into()))
+        });
+        assert!(COMMITTED.with_borrow(Vec::is_empty));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(COMMITTED.take(), [3]);
+
+    // update_columns, increment and touch skip validations and callbacks
+    let stamp = article.updated_at;
+    article.update_column("status", "bogus").unwrap();
+    let mut other = Article::find(article.id).unwrap();
+    article.increment("views", 2).unwrap();
+    other.increment("views", 1).unwrap();
+    assert_eq!((article.views, article.changed(), COMMITTED.take().len()), (5, false, 0));
+    let reloaded = article.reload().unwrap();
+    assert_eq!((reloaded.status.as_str(), reloaded.views, reloaded.updated_at), ("bogus", 6, stamp));
+    assert!(article.update_column("nope", 1).is_err() && Article::update_all(&[("views = 0 --", &1)]).is_err());
+    article.update_column("status", "draft").unwrap();
+    article.toggle("featured").unwrap();
+    assert!(article.featured && article.updated_at > stamp && Article::find(article.id).unwrap().featured);
+    let stamp = article.updated_at;
+    article.touch().unwrap();
+    assert!(article.updated_at > stamp && !article.changed());
+
+    // update_all and aggregates
+    Article::create(&params(&[("status", "published"), ("views", "10")])).unwrap();
+    Article::create(&params(&[("status", "published"), ("views", "20")])).unwrap();
+    assert_eq!(Article::where_eq("status", "draft").update_all(&[("views", &4)]).unwrap(), 1);
+    let articles = || Article::query();
+    assert_eq!((articles().sum::<i64>("views").unwrap(), articles().average("views").unwrap()), (34, Some(34.0 / 3.0)));
+    assert_eq!((articles().minimum::<i64>("views").unwrap(), articles().maximum::<i64>("articles.views").unwrap()), (Some(4), Some(20)));
+    assert_eq!((articles().none().sum::<i64>("views").unwrap(), articles().none().maximum::<i64>("views").unwrap()), (0, None));
+    assert_eq!(articles().order("views DESC").limit(2).sum::<i64>("views").unwrap(), 30);
+    assert_eq!(articles().distinct().pluck::<String>("status").unwrap().len(), 2);
+    let by_status = articles().group("status").count::<String>().unwrap();
+    assert_eq!(by_status.into_iter().collect::<Vec<_>>(), [("draft".into(), 1), ("published".into(), 2)]);
+    assert_eq!(
+        articles().group("status").having("COUNT(*) > ?", &[&1]).sum::<String, i64>("views").unwrap().into_iter().collect::<Vec<_>>(),
+        [("published".into(), 30)]
+    );
+    assert!(articles().sum::<i64>("views + 1").is_err());
 
     // has_many build/create stamps the foreign key; belongs_to reads back
     let comment = post.comments().create(&params(&[("body", "First!")])).unwrap();
