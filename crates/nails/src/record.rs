@@ -968,8 +968,15 @@ impl RawAttributes {
 
     /// Serialized into templates only, so it never reaches a `.json` response.
     pub fn for_forms(&self) -> Option<&Self> {
-        (!self.0.is_empty() && minijinja::value::serializing_for_value()).then_some(self)
+        (!self.0.is_empty() && serializing_for_view()).then_some(self)
     }
+}
+
+/// True while a model is being turned into a template value, so it can add
+/// the hidden fields view helpers read (`dom_id` reads `__nails_model`).
+#[doc(hidden)]
+pub fn serializing_for_view() -> bool {
+    minijinja::value::serializing_for_value()
 }
 
 impl Serialize for RawAttributes {

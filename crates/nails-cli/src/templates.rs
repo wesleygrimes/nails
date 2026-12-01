@@ -498,7 +498,7 @@ fn __SINGULAR___params(c: &Ctx) -> Result<Params> {
 {{ link_to("New __HUMAN_LOWER__", new___SINGULAR___path()) }}
 "##;
 
-    pub const PARTIAL: &str = r##"<div id="__SINGULAR___{{ __SINGULAR__.id }}">
+    pub const PARTIAL: &str = r##"<div id="{{ dom_id(__SINGULAR__) }}">
 __ATTRIBUTES__</div>
 "##;
 

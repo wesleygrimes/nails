@@ -8,6 +8,7 @@ use syn::{Data, DeriveInput, Fields, Ident, LitStr, Path, parse_macro_input};
 
 /// The field `#[nails::model]` adds to hold input that failed to type-cast.
 const RAW_FIELD: &str = "__nails_raw";
+const MODEL_FIELD: &str = "__nails_model";
 /// The field `#[nails::model]` adds to hold column values as last loaded or saved.
 const DIRTY_FIELD: &str = "__nails_dirty";
 
@@ -635,10 +636,14 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             fn serialize<S: ::nails::__private::serde::Serializer>(&self, serializer: S) -> ::std::result::Result<S::Ok, S::Error> {
                 use ::nails::__private::serde::ser::SerializeStruct;
                 let raw = self.__nails_raw.for_forms();
-                let mut state = serializer.serialize_struct(#model_name, #field_count + raw.is_some() as usize)?;
+                let view = ::nails::record::serializing_for_view();
+                let mut state = serializer.serialize_struct(#model_name, #field_count + raw.is_some() as usize + view as usize)?;
                 #( state.serialize_field(#serialized_names, &self.#serialized)?; )*
                 if let Some(raw) = raw {
                     state.serialize_field(#RAW_FIELD, raw)?;
+                }
+                if view {
+                    state.serialize_field(#MODEL_FIELD, #param_key)?;
                 }
                 state.end()
             }

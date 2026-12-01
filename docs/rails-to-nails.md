@@ -67,6 +67,8 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | `index.json.jbuilder` | `index.json.jinja` (values auto JSON-encoded) |
 | `<%= yield %>` / `content_for :title` | `{{ yield }}` / `{{ content_for("title", "...") }}` |
 | `link_to`, `button_to`, `form_with` | same names, Jinja call syntax |
+| `f.select :status, choices, include_blank: true`, `f.collection_select`, `f.radio_button`, `f.file_field` (`multipart: true`) | `select("status", choices, include_blank=true)`, `collection_select`, `radio_button`, `file_field` (`form_with(..., multipart=true)`), plus `time_field`, `search_field`, `color_field` |
+| `dom_id(post)`, `dom_id(post, :edit)` | `dom_id(post)`, `dom_id(post, "edit")` |
 | `rails new --api` | `nails new --api` (no sessions, CSRF or views) |
 | `rails new -d postgresql` | `nails new -d postgresql` |
 
