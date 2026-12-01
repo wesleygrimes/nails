@@ -144,20 +144,44 @@ impl Params {
                 Value::Many(vs) => format!("[{}]", vs.iter().map(one).collect::<Vec<_>>().join(", ")),
             }
         }
-        let mut top: Vec<String> = vec![];
-        let mut nested: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        #[derive(Default)]
+        struct Hash {
+            leaves: Vec<String>,
+            nested: BTreeMap<String, Hash>,
+        }
+        fn render(hash: Hash) -> String {
+            let nested = hash.nested.into_iter().map(|(k, h)| format!("{k:?} => {}", render(h)));
+            format!("{{{}}}", hash.leaves.into_iter().chain(nested).collect::<Vec<_>>().join(", "))
+        }
+        let mut root = Hash::default();
         for (k, v) in self.map.iter().filter(|(k, _)| k.as_str() != "authenticity_token" && k.as_str() != "_method") {
             let k = k.strip_suffix("[]").unwrap_or(k);
-            match k.split_once('[') {
-                Some((outer, inner)) => {
-                    let inner = inner.trim_end_matches(']');
-                    nested.entry(outer.to_string()).or_default().push(format!("{inner:?} => {}", shown(inner, v)));
-                }
-                None => top.push(format!("{k:?} => {}", shown(k, v))),
-            }
+            let mut path: Vec<&str> = k.split('[').map(|s| s.trim_end_matches(']')).collect();
+            let leaf = path.pop().unwrap_or_default();
+            let hash = path.into_iter().fold(&mut root, |h, seg| h.nested.entry(seg.to_string()).or_default());
+            hash.leaves.push(format!("{leaf:?} => {}", shown(leaf, v)));
         }
-        top.extend(nested.into_iter().map(|(k, inner)| format!("{k:?} => {{{}}}", inner.join(", "))));
-        format!("{{{}}}", top.join(", "))
+        render(root)
+    }
+
+    /// Rails' ParamsWrapper: copies the JSON body's top-level `keys` under
+    /// `wrapper`, so `{"title": ..}` also arrives as `post[title]`.
+    pub(crate) fn wrap(&mut self, wrapper: &str, keys: &[String]) {
+        let wrapped: Vec<(String, Value)> = self
+            .map
+            .iter()
+            .filter(|(k, _)| keys.iter().any(|j| *k == j || k.starts_with(&format!("{j}["))))
+            .map(|(k, v)| {
+                let (head, tail) = k.split_once('[').map(|(h, t)| (h, format!("[{t}"))).unwrap_or((k, String::new()));
+                (format!("{wrapper}[{head}]{tail}"), v.clone())
+            })
+            .collect();
+        self.map.extend(wrapped);
+    }
+
+    /// An array param with no values, from an empty JSON array.
+    pub(crate) fn insert_empty_array(&mut self, key: String) {
+        self.map.entry(key).or_insert_with(|| Value::Many(vec![]));
     }
 }
 
@@ -277,6 +301,14 @@ mod tests {
             Params::from_pairs(&[("tag_ids[]", "1"), ("tag_ids[]", "2"), ("user[otp][]", "3"), ("user[name]", "Ann")]).inspect(),
             r#"{"tag_ids" => ["1", "2"], "user" => {"name" => "Ann", "otp" => ["[FILTERED]"]}}"#
         );
+        assert_eq!(
+            Params::from_pairs(&[("items[0][name]", "a"), ("items[1][name]", "b")]).inspect(),
+            r#"{"items" => {"0" => {"name" => "a"}, "1" => {"name" => "b"}}}"#
+        );
+        let mut empty = Params::new();
+        empty.insert_empty_array("post[tag_ids][]".into());
+        let post = empty.expect("post", &["tag_ids[]"]).unwrap();
+        assert!(post.contains_key("tag_ids[]") && post.get_all("tag_ids").is_empty());
     }
 
     #[test]

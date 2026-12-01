@@ -649,20 +649,9 @@ fn process(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
     if format != "html" {
         params.insert("format", format.clone());
     }
-    // ParamsWrapper: a JSON body {"title": ...} also arrives as post[title].
     let wrapper = cruet::to_singular(&route.controller);
     if !json_keys.is_empty() && !json_keys.contains(&wrapper) {
-        let nested: Vec<(String, String)> = params
-            .iter()
-            .filter(|(k, _)| json_keys.iter().any(|j| k == j || k.starts_with(&format!("{j}["))))
-            .map(|(k, v)| {
-                let (head, tail) = k.split_once('[').map(|(h, t)| (h, format!("[{t}"))).unwrap_or((k, String::new()));
-                (format!("{wrapper}[{head}]{tail}"), v.to_string())
-            })
-            .collect();
-        for (k, v) in nested {
-            params.insert(k, v);
-        }
+        params.wrap(&wrapper, &json_keys);
     }
 
     let mut session =
@@ -834,6 +823,7 @@ fn flatten_json(prefix: &str, value: &serde_json::Value, params: &mut Params) {
                 flatten_json(&key, v, params);
             }
         }
+        J::Array(items) if items.is_empty() => params.insert_empty_array(format!("{prefix}[]")),
         J::Array(items) => {
             for (i, v) in items.iter().enumerate() {
                 let key = if v.is_object() || v.is_array() { format!("{prefix}[{i}]") } else { format!("{prefix}[]") };
@@ -978,6 +968,8 @@ mod tests {
         let params = json(&call(&app, "PATCH", "/posts/1", &headers, r#"{"title":"Hi","tags":["a","b"]}"#));
         assert_eq!((&params["title"], &params["post[title]"]), (&"Hi".into(), &"Hi".into()));
         assert_eq!(params["post[tags][]"], serde_json::json!(["a", "b"]));
+        let params = json(&call(&app, "PATCH", "/posts/1", &headers, r#"{"tags":[]}"#));
+        assert_eq!(params["post[tags][]"], serde_json::json!([]));
         let params = json(&call(&app, "PATCH", "/posts/1", &headers, r#"{"post":{"title":"Hi"}}"#));
         assert_eq!((&params["post[title]"], &params["post[post][title]"]), (&"Hi".into(), &serde_json::Value::Null));
     }
