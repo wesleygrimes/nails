@@ -185,6 +185,12 @@ fn postgres() {
     nested.unwrap();
     assert_eq!((Post::where_eq("title", "Outer").count().unwrap(), Post::where_eq("title", "Inner").count().unwrap()), (1, 0));
 
+    // first orders by id even after an update moves the row; count honors limit.
+    post.update(&params(&[("views", "9")])).unwrap();
+    assert_eq!(Post::query().first().unwrap().unwrap().id, post.id);
+    assert_eq!(Post::query().last().unwrap().unwrap().title, "Outer");
+    assert_eq!((Post::count().unwrap(), Post::limit(1).count().unwrap()), (2, 1));
+
     // Foreign keys are enforced, but deferrable for fixtures.
     let orphan = with_connection(|c| {
         c.execute(

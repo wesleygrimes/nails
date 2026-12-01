@@ -158,6 +158,15 @@ fn associations_and_includes() {
     }
     assert_eq!(Post::count().unwrap(), 3);
 
+    // count honors limit/offset; first and last order by id unless told otherwise
+    assert_eq!((Post::limit(2).count().unwrap(), Post::limit(5).offset(2).count().unwrap()), (2, 1));
+    let title = |post: Result<Option<Post>>| post.unwrap().unwrap().title;
+    assert_eq!((title(Post::query().first()), title(Post::query().last())), ("One".into(), "Three".into()));
+    assert_eq!((title(Post::order("title").last()), title(Post::order("title DESC, id").last())), ("Two".into(), "One".into()));
+    assert_eq!(title(Post::limit(2).last()), "Two");
+    assert!(matches!(Post::order_sql("LENGTH(title)").last(), Err(Error::IrreversibleOrder(_))));
+    assert!(Post::where_eq("title", "Two").exists().unwrap() && !Post::where_eq("title", "Four").exists().unwrap());
+
     // includes: 1 query for posts + 1 per association, however many posts
     let loaded =
         assert_queries_count(4, || Post::query().order("id").includes(Post::COMMENTS).includes(Post::TAGS).includes(Post::USER).load_included().unwrap());
