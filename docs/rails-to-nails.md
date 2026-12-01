@@ -57,6 +57,7 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | `respond_to { \|format\| format.json { } }` | `c.respond_to(\|c\| html..., \|c\| json...)` |
 | `render json: @post.errors, status: 422` | `c.render_json(422, &errors.as_json())` |
 | `cookies.signed[:user_id]`, `cookies.encrypted[:token]` | `c.cookies.signed("user_id")`, `c.cookies.encrypted("token")` |
+| `config.filter_parameters += [:pin]` | `NAILS_FILTER_PARAMETERS=pin` (comma-separated, added to Rails' default list) |
 | `config.force_ssl = true` (production default) | On in production; `NAILS_FORCE_SSL=0` turns it off, `NAILS_FORCE_SSL=1` turns it on elsewhere |
 | `app/views/posts/index.html.erb` | `app/views/posts/index.html.jinja` |
 | `index.json.jbuilder` | `index.json.jinja` (values auto JSON-encoded) |

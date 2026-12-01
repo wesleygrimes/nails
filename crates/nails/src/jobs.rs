@@ -101,6 +101,11 @@ fn arguments<J: Serialize>(job: &J) -> Result<String> {
 
 /// Job arguments for the log, shortened like Rails' log truncation.
 fn preview(args: &str) -> String {
+    let filtered = serde_json::from_str(args).map(|mut v| {
+        crate::params::filter_json(&mut v);
+        v.to_string()
+    });
+    let args = filtered.as_deref().unwrap_or(args);
     if args.chars().count() <= 200 { args.to_string() } else { format!("{}...", args.chars().take(200).collect::<String>()) }
 }
 

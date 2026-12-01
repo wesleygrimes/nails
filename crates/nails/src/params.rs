@@ -2,6 +2,7 @@
 //! with Rails-style nesting (`post[title]`), `require` and `permit`.
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 use chrono::{NaiveDate, NaiveDateTime};
 use serde::Serialize;
@@ -118,9 +119,39 @@ impl Params {
     }
 }
 
-/// Rails' `filter_parameters`: values never written to the log, in params or SQL.
+/// Rails' generated `filter_parameters`: partial, case-insensitive name matches.
+const FILTER_PARAMETERS: [&str; 12] = ["passw", "email", "secret", "token", "_key", "crypt", "salt", "certificate", "otp", "ssn", "cvv", "cvc"];
+
+/// Values never written to the log, in params, SQL or job arguments. Extend
+/// the list with `NAILS_FILTER_PARAMETERS=pin,dob`.
 pub(crate) fn is_filtered(name: &str) -> bool {
-    ["password", "secret", "token"].iter().any(|s| name.contains(s))
+    static EXTRA: OnceLock<Vec<String>> = OnceLock::new();
+    let extra = EXTRA.get_or_init(|| {
+        std::env::var("NAILS_FILTER_PARAMETERS").unwrap_or_default().split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect()
+    });
+    filtered_by(name, extra)
+}
+
+fn filtered_by(name: &str, extra: &[String]) -> bool {
+    let name = name.to_ascii_lowercase();
+    FILTER_PARAMETERS.iter().copied().chain(extra.iter().map(String::as_str)).any(|f| name.contains(f))
+}
+
+/// Replaces filtered values anywhere in a JSON document, for logging.
+pub(crate) fn filter_json(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if is_filtered(k) {
+                    *v = "[FILTERED]".into();
+                } else {
+                    filter_json(v);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(filter_json),
+        _ => {}
+    }
 }
 
 /// Type casting from a form string into a model attribute, the job
@@ -183,5 +214,17 @@ mod tests {
         assert_eq!(post.get("admin"), None);
         assert_eq!(p.id().unwrap(), 4);
         assert!(matches!(p.require("user"), Err(Error::ParameterMissing(_))));
+    }
+
+    #[test]
+    fn filter_parameters() {
+        for name in ["password_confirmation", "email_address", "api_key", "OTP_code", "card_CVV", "authenticity_token"] {
+            assert!(filtered_by(name, &[]), "{name}");
+        }
+        assert!(!filtered_by("title", &[]));
+        assert!(filtered_by("pin_number", &["pin".into()]));
+        let mut args = serde_json::json!({"user": {"email": "a@b.c", "name": "Ann"}});
+        filter_json(&mut args);
+        assert_eq!(args, serde_json::json!({"user": {"email": "[FILTERED]", "name": "Ann"}}));
     }
 }
