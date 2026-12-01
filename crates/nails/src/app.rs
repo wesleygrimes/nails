@@ -765,6 +765,155 @@ mod tests {
         }
     }
 
+    fn app(env: &str, routes: Routes) -> AppState {
+        let (cookie_encryption_key, cookie_signing_key) = cookie_keys(b"secret");
+        AppState {
+            name: "blog".into(),
+            root: PathBuf::new(),
+            env: env.into(),
+            routes,
+            api_only: false,
+            default_host: "localhost:3000".into(),
+            force_ssl: false,
+            cookie_encryption_key,
+            cookie_signing_key,
+        }
+    }
+
+    struct PostsController;
+
+    impl PostsController {
+        fn form(c: &mut Ctx) -> crate::Result<Response> {
+            Ok(Response::text(200, c.csrf_token()))
+        }
+
+        fn create(c: &mut Ctx) -> crate::Result<Response> {
+            c.flash("notice", "Created");
+            c.redirect_to("/posts")
+        }
+
+        fn index(c: &mut Ctx) -> crate::Result<Response> {
+            Ok(Response::text(200, c.flash_messages().get("notice").cloned().unwrap_or_default()))
+        }
+
+        fn echo(c: &mut Ctx) -> crate::Result<Response> {
+            Response::json(200, &c.params().iter().collect::<std::collections::BTreeMap<_, _>>())
+        }
+
+        fn fail(c: &mut Ctx) -> crate::Result<Response> {
+            if c.params().get("id") == Some("invalid") {
+                let mut errors = crate::Errors::default();
+                errors.add("title", "can't be blank");
+                return Err(Error::RecordInvalid(errors));
+            }
+            Err(Error::RecordNotFound("Couldn't find Post".into()))
+        }
+    }
+
+    fn routes() -> Routes {
+        let mut routes = Routes::new();
+        routes.get("/posts/new", PostsController::form);
+        routes.get("/posts", PostsController::index);
+        routes.post("/posts", PostsController::create);
+        routes.get("/posts/:id", PostsController::echo);
+        routes.patch("/posts/:id", PostsController::echo);
+        routes.get("/errors/:id", PostsController::fail);
+        routes
+    }
+
+    fn pipeline(env: &str) -> Arc<AppState> {
+        Arc::new(app(env, routes()))
+    }
+
+    fn call(app: &Arc<AppState>, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> Response {
+        let headers = headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        dispatch(app.clone(), Request { method: method.into(), path: path.into(), headers, ..Request::default() }, body.into())
+    }
+
+    fn session_cookie(response: &Response) -> String {
+        let (_, value) = response.headers.iter().find(|(k, _)| k == "set-cookie").expect("session cookie");
+        value.split(';').next().unwrap_or_default().to_string()
+    }
+
+    fn body(response: &Response) -> String {
+        String::from_utf8(response.body.clone()).unwrap()
+    }
+
+    fn json(response: &Response) -> serde_json::Value {
+        serde_json::from_slice(&response.body).unwrap()
+    }
+
+    #[test]
+    fn csrf_is_enforced_on_non_get_requests_outside_test_and_api_apps() {
+        let production = pipeline("production");
+        assert_eq!(call(&production, "POST", "/posts", &[], "").status, 422);
+        let form = call(&production, "GET", "/posts/new", &[], "");
+        let (cookie, token) = (session_cookie(&form), body(&form));
+        assert_eq!(call(&production, "POST", "/posts", &[("cookie", &cookie), ("x-csrf-token", &token)], "").status, 302);
+
+        assert_eq!(call(&pipeline("test"), "POST", "/posts", &[], "").status, 302);
+        let api = Arc::new(AppState { api_only: true, ..app("production", routes()) });
+        assert_eq!(call(&api, "POST", "/posts", &[], "").status, 302);
+    }
+
+    #[test]
+    fn method_override_turns_a_form_post_into_a_patch() {
+        let response = call(&pipeline("test"), "POST", "/posts/1", &[("content-type", "application/x-www-form-urlencoded")], "_method=patch");
+        assert_eq!(json(&response)["id"], "1");
+    }
+
+    #[test]
+    fn json_bodies_are_flattened_and_wrapped_under_the_controller_name() {
+        let app = pipeline("test");
+        let headers = [("content-type", "application/json")];
+        let params = json(&call(&app, "PATCH", "/posts/1", &headers, r#"{"title":"Hi","tags":["a","b"]}"#));
+        assert_eq!((&params["title"], &params["post[title]"], &params["post[tags][1]"]), (&"Hi".into(), &"Hi".into(), &"b".into()));
+        let params = json(&call(&app, "PATCH", "/posts/1", &headers, r#"{"post":{"title":"Hi"}}"#));
+        assert_eq!((&params["post[title]"], &params["post[post][title]"]), (&"Hi".into(), &serde_json::Value::Null));
+    }
+
+    #[test]
+    fn json_format_comes_from_the_path_extension_or_accept_header() {
+        let app = pipeline("test");
+        let by_extension = json(&call(&app, "GET", "/posts/1.json", &[], ""));
+        assert_eq!((&by_extension["id"], &by_extension["format"]), (&"1".into(), &"json".into()));
+        assert_eq!(json(&call(&app, "GET", "/posts/1", &[("accept", "application/json")], ""))["format"], "json");
+        assert_eq!(json(&call(&app, "GET", "/posts/1", &[], ""))["format"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn flash_survives_exactly_one_redirect() {
+        let app = pipeline("test");
+        let created = call(&app, "POST", "/posts", &[], "");
+        let shown = call(&app, "GET", "/posts", &[("cookie", &session_cookie(&created))], "");
+        assert_eq!(body(&shown), "Created");
+        assert_eq!(body(&call(&app, "GET", "/posts", &[("cookie", &session_cookie(&shown))], "")), "");
+    }
+
+    #[test]
+    fn errors_render_as_json_for_json_requests() {
+        let app = pipeline("test");
+        let invalid = call(&app, "GET", "/errors/invalid.json", &[], "");
+        assert_eq!((invalid.status, json(&invalid)), (422, serde_json::json!({ "title": ["can't be blank"] })));
+        let missing = call(&app, "GET", "/errors/1", &[("accept", "application/json")], "");
+        assert_eq!((missing.status, json(&missing)), (404, serde_json::json!({ "status": 404, "error": "Not Found" })));
+    }
+
+    #[test]
+    fn errors_show_the_exception_in_development_and_public_pages_in_production() {
+        let development = call(&pipeline("development"), "GET", "/errors/1", &[], "");
+        assert_eq!(development.status, 404);
+        assert!(body(&development).contains("ActiveRecord::RecordNotFound in PostsController#fail"));
+
+        let root = std::env::temp_dir().join(format!("nails-error-pages-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("public")).unwrap();
+        std::fs::write(root.join("public/404.html"), "<p>gone</p>").unwrap();
+        let production = Arc::new(AppState { root: root.clone(), ..app("production", routes()) });
+        assert_eq!(body(&call(&production, "GET", "/errors/1", &[], "")), "<p>gone</p>");
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(body(&call(&production, "GET", "/errors/1", &[], "")), "<h1>404 Not Found</h1>");
+    }
+
     #[test]
     fn force_ssl_redirects_http_and_secures_https_responses() {
         let mut routes = Routes::new();
@@ -774,18 +923,7 @@ mod tests {
             Ok(Response::text(200, "ok"))
         });
         routes.get("/up", crate::health::show);
-        let (cookie_encryption_key, cookie_signing_key) = cookie_keys(b"secret");
-        let app = Arc::new(AppState {
-            name: "blog".into(),
-            root: PathBuf::new(),
-            env: "production".into(),
-            routes,
-            api_only: false,
-            default_host: "localhost:3000".into(),
-            force_ssl: true,
-            cookie_encryption_key,
-            cookie_signing_key,
-        });
+        let app = Arc::new(AppState { force_ssl: true, ..app("production", routes) });
         let header = |r: &Response, name: &str| r.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
 
         let get = dispatch(app.clone(), request("GET", &[("host", "example.com:80")]), vec![]);
