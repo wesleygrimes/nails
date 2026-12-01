@@ -18,6 +18,7 @@ chrono = { version = "0.4.45", features = ["serde"] }
 cruet = "1.0.0"
 form_urlencoded = "1.2.3"
 futures-util = { version = "0.3.34", default-features = false, features = ["sink"], optional = true }
+hashlink = { version = "0.12", optional = true }
 hex = "0.4"
 hmac = "0.13"
 http-body-util = "0.1.5"
@@ -49,4 +50,4 @@ webpki-roots = { version = "1", optional = true }
 # their [dev-dependencies] so production builds leave it out.
 system-tests = ["dep:tokio-tungstenite", "dep:futures-util"]
 # The PostgreSQL adapter (`adapter: postgresql` in config/database.yml).
-postgres = ["dep:postgres", "dep:bytes", "dep:rustls", "dep:tokio-postgres-rustls", "dep:webpki-roots", "rust_decimal/db-postgres"]
+postgres = ["dep:postgres", "dep:bytes", "dep:hashlink", "dep:rustls", "dep:tokio-postgres-rustls", "dep:webpki-roots", "rust_decimal/db-postgres"]

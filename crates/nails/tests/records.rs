@@ -241,6 +241,13 @@ fn active_record() {
         other => panic!("expected RecordInvalid, got {other:?}"),
     }
 
+    // constraint violations come back typed, like RecordNotUnique / InvalidForeignKey
+    with_connection(|c| c.execute("CREATE UNIQUE INDEX index_events_on_seats ON events (seats)", &[])).unwrap();
+    let duplicate = with_connection(|c| c.execute("INSERT INTO events (seats) VALUES (20)", &[]));
+    assert!(matches!(duplicate, Err(Error::RecordNotUnique(_))), "{duplicate:?}");
+    let orphan = with_connection(|c| c.execute("INSERT INTO comments (post_id, created_at, updated_at) VALUES (999, '', '')", &[]));
+    assert!(matches!(orphan, Err(Error::InvalidForeignKey(_))), "{orphan:?}");
+
     // enum: predicates, setters, scopes and an inclusion check, stored as text
     with_connection(|c| c.execute("CREATE TABLE articles (id INTEGER PRIMARY KEY, status TEXT, views INTEGER, featured BOOLEAN, updated_at TEXT)", &[]))
         .unwrap();

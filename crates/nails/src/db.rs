@@ -354,7 +354,12 @@ enum Backend {
 }
 
 fn sqlite_error(e: rusqlite::Error) -> Error {
-    Error::Database(e.to_string())
+    use rusqlite::ffi;
+    match e.sqlite_error().map(|e| e.extended_code) {
+        Some(ffi::SQLITE_CONSTRAINT_UNIQUE | ffi::SQLITE_CONSTRAINT_PRIMARYKEY) => Error::RecordNotUnique(e.to_string()),
+        Some(ffi::SQLITE_CONSTRAINT_FOREIGNKEY) => Error::InvalidForeignKey(e.to_string()),
+        _ => Error::Database(e.to_string()),
+    }
 }
 
 fn to_sqlite(value: &Value) -> rusqlite::types::Value {
