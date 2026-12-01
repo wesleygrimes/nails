@@ -431,6 +431,9 @@ pub(crate) fn dispatch(app: Arc<AppState>, request: Request, body: Vec<u8>) -> R
         return process(app, request, body);
     }
     if !request.is_ssl() {
+        if is_health_check(&app, &request) {
+            return process(app, request, body);
+        }
         return redirect_to_https(&app, &request);
     }
     let mut response = process(app, request, body);
@@ -441,6 +444,11 @@ pub(crate) fn dispatch(app: Arc<AppState>, request: Request, body: Vec<u8>) -> R
         }
     }
     response
+}
+
+/// Load balancers probe `nails::health::show` over plain HTTP, so it must not redirect.
+fn is_health_check(app: &AppState, request: &Request) -> bool {
+    request.is_get() && app.routes.recognize("GET", &request.path).is_some_and(|(route, _)| route.controller_class == "Nails::HealthController")
 }
 
 /// `ActionDispatch::SSL`: 301 for GET and HEAD, 308 otherwise so the method and body survive.
@@ -744,6 +752,7 @@ mod tests {
             c.cookies.set("theme", "dark");
             Ok(Response::text(200, "ok"))
         });
+        routes.get("/up", crate::health::show);
         let (cookie_encryption_key, cookie_signing_key) = cookie_keys(b"secret");
         let app = Arc::new(AppState {
             name: "blog".into(),
@@ -762,6 +771,8 @@ mod tests {
         assert_eq!(get.status, 301);
         assert_eq!(header(&get, "location").as_deref(), Some("https://example.com/login?next=%2F"));
         assert_eq!(dispatch(app.clone(), request("POST", &[("host", "example.com")]), vec![]).status, 308);
+        let health = dispatch(app.clone(), Request { path: "/up".into(), ..request("GET", &[("host", "example.com")]) }, vec![]);
+        assert_eq!(health.status, 200);
 
         let https = dispatch(app, request("GET", &[("host", "example.com"), ("x-forwarded-proto", "https")]), vec![]);
         assert_eq!(https.status, 200);
