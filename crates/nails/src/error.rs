@@ -25,6 +25,9 @@ pub enum Error {
     /// `ActiveRecord::IrreversibleOrderError` -> 500: `last` on an order it
     /// can't flip, such as `order_sql("LENGTH(title)")`.
     IrreversibleOrder(String),
+    /// `ActiveRecord::DeleteRestrictionError` -> 500: destroying a record
+    /// whose `dependent = restrict_with_exception` association isn't empty.
+    DeleteRestriction(String),
     /// `ActionController::Redirecting::UnsafeRedirectError` -> 500
     UnsafeRedirect(String),
     /// A database error (`ActiveRecord::StatementInvalid`), as the driver reported it.
@@ -57,6 +60,7 @@ impl Error {
             Error::ActionNotFound(_) => "AbstractController::ActionNotFound",
             Error::UnknownAttributeReference(_) => "ActiveRecord::UnknownAttributeReference",
             Error::IrreversibleOrder(_) => "ActiveRecord::IrreversibleOrderError",
+            Error::DeleteRestriction(_) => "ActiveRecord::DeleteRestrictionError",
             Error::UnsafeRedirect(_) => "ActionController::Redirecting::UnsafeRedirectError",
             Error::Database(_) => "ActiveRecord::StatementInvalid",
             Error::Template(_) => "ActionView::Template::Error",
@@ -74,6 +78,7 @@ impl fmt::Display for Error {
             | Error::ActionNotFound(m)
             | Error::UnknownAttributeReference(m)
             | Error::IrreversibleOrder(m)
+            | Error::DeleteRestriction(m)
             | Error::Other(m) => f.write_str(m),
             Error::RecordInvalid(e) => write!(f, "Validation failed: {}", e.full_messages().join(", ")),
             Error::InvalidAuthenticityToken => f.write_str("Can't verify CSRF token authenticity."),

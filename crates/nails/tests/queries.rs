@@ -1,4 +1,5 @@
-//! has_one, has_many :through, belongs_to and eager loading with includes.
+//! has_one, has_many :through, belongs_to, dependent options, ordered
+//! associations and eager loading with includes.
 
 use nails::migration::{self, Migration, Schema};
 use nails::prelude::*;
@@ -7,7 +8,7 @@ use nails::testing::assert_queries_count;
 #[nails::model]
 #[derive(Debug, Clone, Default)]
 #[has_one(Profile, dependent = destroy)]
-#[has_many(Post)]
+#[has_many(Post, dependent = restrict_with_error)]
 pub struct User {
     pub id: i64,
     pub name: String,
@@ -16,6 +17,7 @@ impl Validations for User {}
 
 #[nails::model]
 #[derive(Debug, Clone, Default)]
+#[has_many(Attachment, dependent = nullify)]
 pub struct Profile {
     pub id: i64,
     #[belongs_to(User)]
@@ -26,7 +28,7 @@ impl Validations for Profile {}
 
 #[nails::model]
 #[derive(Debug, Clone, Default)]
-#[has_many(Comment)]
+#[has_many(Comment, order = "id DESC", dependent = restrict_with_exception)]
 #[has_many(Tag, through = Tagging)]
 pub struct Post {
     pub id: i64,
@@ -48,6 +50,8 @@ impl Validations for Comment {}
 
 #[nails::model]
 #[derive(Debug, Clone, Default)]
+#[has_many(Tagging, dependent = delete_all)]
+#[has_many(Attachment, as = attachable, dependent = nullify)]
 pub struct Tag {
     pub id: i64,
     pub name: String,
@@ -56,6 +60,7 @@ impl Validations for Tag {}
 
 #[nails::model]
 #[derive(Debug, Clone, Default)]
+#[nails(callbacks)]
 pub struct Tagging {
     pub id: i64,
     #[belongs_to(Post)]
@@ -64,6 +69,21 @@ pub struct Tagging {
     pub tag_id: i64,
 }
 impl Validations for Tagging {}
+impl Callbacks for Tagging {
+    fn before_destroy(&self) -> Result<()> {
+        Err(Error::Other("delete_all ran callbacks".into()))
+    }
+}
+
+#[nails::model]
+#[derive(Debug, Clone, Default)]
+pub struct Attachment {
+    pub id: i64,
+    pub profile_id: Option<i64>,
+    pub attachable_id: Option<i64>,
+    pub attachable_type: Option<String>,
+}
+impl Validations for Attachment {}
 
 #[nails::model]
 #[derive(Debug, Clone, Default)]
@@ -100,6 +120,11 @@ fn schema(m: &mut Schema) {
     });
     m.create_table("notes", |t| {
         t.references_polymorphic("notable");
+    });
+    m.create_table("attachments", |t| {
+        t.references("profile").null = true;
+        t.bigint("attachable_id");
+        t.string("attachable_type");
     });
 }
 
@@ -176,6 +201,10 @@ fn associations_and_includes() {
     assert_eq!(loaded.iter().map(|p| p.many(Post::TAGS).len()).collect::<Vec<_>>(), [1, 1, 2]);
     assert!(loaded.iter().all(|p| p.one(Post::USER).map(|u| u.name.as_str()) == Some("Ada")));
     assert_eq!(loaded[0].title, "One", "Loaded derefs to the record");
+    let comment_ids = posts[2].comment_ids().unwrap();
+    assert!(comment_ids[0] > comment_ids[1], "has_many order applies to post.comments()");
+    assert_eq!(loaded[2].many(Post::COMMENTS).iter().map(|c| c.id).collect::<Vec<_>>(), comment_ids, "and to includes");
+    assert_queries_count(1, || Post::where_eq("title", "Four").includes(Post::USER).includes(Post::COMMENTS).load_included().unwrap());
 
     // templates see post.comments / post.user as plain fields
     let json = serde_json::to_value(&loaded[2]).unwrap();
@@ -209,6 +238,21 @@ fn associations_and_includes() {
     grace.create_profile(&p(&[("bio", "Admiral")])).unwrap();
     grace.destroy().unwrap();
     assert_eq!(Profile::count().unwrap(), 1);
+
+    // restrict_with_error / restrict_with_exception refuse and roll back
+    assert_eq!(ada.destroy().unwrap_err().to_string(), "Validation failed: Cannot delete record because dependent posts exist");
+    assert!(ada.profile().unwrap().is_some(), "the profile destroy rolled back");
+    assert!(matches!(posts[2].destroy(), Err(Error::DeleteRestriction(m)) if m == "Cannot delete record because of dependent comments"));
+
+    // delete_all skips callbacks; nullify clears the id, and the type for `as`
+    let profile = ada.profile().unwrap().unwrap();
+    let mut attachment = profile.attachments().create(&p(&[])).unwrap();
+    rails.add_attachment(&mut attachment).unwrap();
+    rails.destroy().unwrap();
+    let attachment = Attachment::find(attachment.id).unwrap();
+    assert_eq!((Tagging::count().unwrap(), attachment.attachable_id, attachment.attachable_type, attachment.profile_id), (3, None, None, Some(profile.id)));
+    profile.destroy().unwrap();
+    assert_eq!(Attachment::find(attachment.id).unwrap().profile_id, None);
 
     let _ = std::fs::remove_file(&db);
 }

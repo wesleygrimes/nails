@@ -30,6 +30,10 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | Rails | Nails |
 |---|---|
 | `has_many :comments, dependent: :destroy` | `#[has_many(Comment, dependent = destroy)]` on the struct |
+| `dependent: :delete_all` / `:nullify` | `dependent = delete_all` (`delete` on `has_one`) / `dependent = nullify` (also clears the type for `as =`) |
+| `dependent: :restrict_with_error` | `dependent = restrict_with_error`: `destroy()` returns `Error::RecordInvalid` with "Cannot delete record because dependent comments exist" on base |
+| `dependent: :restrict_with_exception` | `dependent = restrict_with_exception`: `destroy()` returns `Error::DeleteRestriction` (500) |
+| `has_many :comments, -> { order(created_at: :desc) }` | `#[has_many(Comment, order = "created_at DESC")]`: applies to `post.comments()` and `includes`; column names only, like `order` |
 | `belongs_to :post` | `#[belongs_to(Post)] pub post_id: i64` |
 | `has_one :profile, dependent: :destroy` | `#[has_one(Profile, dependent = destroy)]` → `profile()`, `create_profile` |
 | `has_many :tags, through: :taggings` | `#[has_many(Tag, through = Tagging)]` → `post.tags()` |
@@ -41,7 +45,7 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | `post.comments` (preloaded) | `post.many(Post::COMMENTS)`; `{{ post.comments }}` in templates |
 | `belongs_to :commentable, polymorphic: true` | `#[belongs_to(polymorphic)] commentable_id` + `commentable_type: String` → `comment.commentable::<Post>()?` (`None` for another type), `set_commentable(&post)` |
 | `Comment.includes(:commentable)` | `Comment::query().includes(Comment::COMMENTABLE.of::<Post>().of::<Article>()).load_included()?` (one query per type) → `comment.polymorphic::<Post>(Comment::COMMENTABLE)`; `{{ comment.commentable }}` in templates |
-| `has_many :comments, as: :commentable` | `#[has_many(Comment, as = commentable)]` (also `has_one`, `dependent = destroy`, `includes`) |
+| `has_many :comments, as: :commentable` | `#[has_many(Comment, as = commentable)]` (also `has_one`, `dependent`, `order`, `includes`) |
 | `g model Comment commentable:references{polymorphic}` | same; `t.references_polymorphic("commentable")` in the migration |
 | fixtures: `commentable: one (Post)` | same |
 

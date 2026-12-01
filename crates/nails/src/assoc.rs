@@ -13,12 +13,13 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::ops::Deref;
+use std::time::Instant;
 
 use serde::{Serialize, Serializer};
 
-use crate::db::quote_ident;
+use crate::db::{Value, quote_ident};
 use crate::error::{Error, Result};
-use crate::record::{Model, Relation};
+use crate::record::{Errors, Model, Relation, log_sql, with_connection};
 
 #[derive(Clone, Copy, Debug)]
 pub enum AssociationKind {
@@ -40,6 +41,8 @@ pub enum AssociationKind {
 pub struct Association<O, T> {
     pub name: &'static str,
     pub kind: AssociationKind,
+    order: Option<&'static str>,
+    foreign_key_of: Option<fn(&O) -> i64>,
     _types: PhantomData<fn() -> (O, T)>,
 }
 
@@ -53,8 +56,71 @@ impl<O, T> Copy for Association<O, T> {}
 
 impl<O, T> Association<O, T> {
     pub const fn new(name: &'static str, kind: AssociationKind) -> Self {
-        Self { name, kind, _types: PhantomData }
+        Self { name, kind, order: None, foreign_key_of: None, _types: PhantomData }
     }
+
+    /// `belongs_to`, reading each record's foreign key with `foreign_key_of`.
+    pub const fn belongs_to(name: &'static str, foreign_key: &'static str, foreign_key_of: fn(&O) -> i64) -> Self {
+        Self { name, kind: AssociationKind::BelongsTo { foreign_key }, order: None, foreign_key_of: Some(foreign_key_of), _types: PhantomData }
+    }
+
+    /// `has_many :comments, -> { order(...) }`: the order preloads use, given
+    /// as column names like [`Relation::order`].
+    pub const fn order(mut self, order: &'static str) -> Self {
+        self.order = Some(order);
+        self
+    }
+}
+
+impl<O: Model, T: Model> Association<O, T> {
+    /// `dependent: :nullify`: clears the foreign key (and type, for `as`) on
+    /// the owner's records in one UPDATE, skipping callbacks.
+    #[doc(hidden)]
+    pub fn nullify(&self, owner_id: i64) -> Result<()> {
+        let (sql, binds) = match self.kind {
+            AssociationKind::HasMany { foreign_key } | AssociationKind::HasOne { foreign_key } => {
+                let fk = quote_ident(foreign_key);
+                (format!("UPDATE {} SET {fk} = NULL WHERE {fk} = ?", quote_ident(T::TABLE)), vec![(foreign_key.to_string(), Value::Integer(owner_id))])
+            }
+            AssociationKind::HasManyAs { foreign_key, type_column, type_name } | AssociationKind::HasOneAs { foreign_key, type_column, type_name } => {
+                let (fk, tc) = (quote_ident(foreign_key), quote_ident(type_column));
+                (
+                    format!("UPDATE {} SET {fk} = NULL, {tc} = NULL WHERE {fk} = ? AND {tc} = ?", quote_ident(T::TABLE)),
+                    vec![(foreign_key.to_string(), Value::Integer(owner_id)), (type_column.to_string(), Value::Text(type_name.to_string()))],
+                )
+            }
+            AssociationKind::BelongsTo { .. } | AssociationKind::Through { .. } => {
+                return Err(Error::Other(format!("dependent nullify isn't supported on {}", self.name)));
+            }
+        };
+        let started = Instant::now();
+        let values: Vec<Value> = binds.iter().map(|(_, v)| v.clone()).collect();
+        with_connection(|c| c.execute(&sql, &values))?;
+        log_sql(&format!("{} Update All", T::MODEL_NAME), &sql, &binds, started);
+        Ok(())
+    }
+
+    fn target(&self) -> Relation<T> {
+        match self.order {
+            Some(order) => Relation::new().order(order),
+            None => Relation::new(),
+        }
+    }
+}
+
+/// The error destroying a record returns when its `restrict_with_error` (or,
+/// with `raise`, `restrict_with_exception`) association isn't empty.
+#[doc(hidden)]
+pub fn delete_restriction(name: &str, one: bool, raise: bool) -> Error {
+    let name = name.replace('_', " ");
+    if raise {
+        return Error::DeleteRestriction(format!("Cannot delete record because of dependent {name}"));
+    }
+    let message =
+        if one { format!("Cannot delete record because a dependent {name} exists") } else { format!("Cannot delete record because dependent {name} exist") };
+    let mut errors = Errors::default();
+    errors.add("base", message);
+    Error::RecordInvalid(errors)
 }
 
 type Slot = (Box<dyn Any + Send + Sync>, serde_json::Value);
@@ -64,10 +130,6 @@ pub trait Preload<O> {
     fn name(&self) -> &'static str;
     /// One slot per record, in the same order as `records`.
     fn preload(&self, records: &[O]) -> Result<Vec<Slot>>;
-}
-
-fn attribute_i64<M: Serialize>(record: &M, name: &str) -> Option<i64> {
-    serde_json::to_value(record).ok()?.get(name)?.as_i64()
 }
 
 fn to_json<V: Serialize>(v: &V) -> serde_json::Value {
@@ -84,6 +146,9 @@ where
     }
 
     fn preload(&self, records: &[O]) -> Result<Vec<Slot>> {
+        if records.is_empty() {
+            return Ok(vec![]);
+        }
         let ids: Vec<i64> = records.iter().map(Model::id).collect();
         let grouped = |pairs: Vec<(i64, T)>| {
             let mut map: HashMap<i64, Vec<T>> = HashMap::new();
@@ -95,40 +160,37 @@ where
         Ok(match self.kind {
             AssociationKind::HasMany { foreign_key } => {
                 let column = format!("\"{}\".\"{foreign_key}\"", T::TABLE);
-                let mut map = grouped(Relation::<T>::new().where_in_expr(&column, &ids).load_pairs(&column)?);
+                let mut map = grouped(self.target().where_in_expr(&column, &ids).load_pairs(&column)?);
                 ids.iter().map(|id| many_slot(map.remove(id).unwrap_or_default())).collect()
             }
             AssociationKind::Through { table, owner_key, target_key } => {
                 let column = format!("\"{table}\".\"{owner_key}\"");
                 let join = format!("INNER JOIN \"{table}\" ON \"{}\".\"id\" = \"{table}\".\"{target_key}\"", T::TABLE);
-                let mut map = grouped(Relation::<T>::new().joins(&join).where_in_expr(&column, &ids).load_pairs(&column)?);
+                let mut map = grouped(self.target().joins(&join).where_in_expr(&column, &ids).load_pairs(&column)?);
                 ids.iter().map(|id| many_slot(map.remove(id).unwrap_or_default())).collect()
             }
             AssociationKind::HasManyAs { foreign_key, type_column, type_name } => {
                 let column = format!("\"{}\".\"{foreign_key}\"", T::TABLE);
                 let of_type = format!("\"{}\".\"{type_column}\" = ?", T::TABLE);
-                let mut map = grouped(Relation::<T>::new().where_(&of_type, &[&type_name]).where_in_expr(&column, &ids).load_pairs(&column)?);
+                let mut map = grouped(self.target().where_(&of_type, &[&type_name]).where_in_expr(&column, &ids).load_pairs(&column)?);
                 ids.iter().map(|id| many_slot(map.remove(id).unwrap_or_default())).collect()
             }
             AssociationKind::HasOneAs { foreign_key, type_column, type_name } => {
                 let column = format!("\"{}\".\"{foreign_key}\"", T::TABLE);
                 let of_type = format!("\"{}\".\"{type_column}\" = ?", T::TABLE);
-                let mut map = grouped(Relation::<T>::new().where_(&of_type, &[&type_name]).where_in_expr(&column, &ids).load_pairs(&column)?);
+                let mut map = grouped(self.target().where_(&of_type, &[&type_name]).where_in_expr(&column, &ids).load_pairs(&column)?);
                 ids.iter().map(|id| one_slot(map.remove(id).and_then(|v| v.into_iter().next()))).collect()
             }
             AssociationKind::HasOne { foreign_key } => {
                 let column = format!("\"{}\".\"{foreign_key}\"", T::TABLE);
-                let mut map = grouped(Relation::<T>::new().where_in_expr(&column, &ids).load_pairs(&column)?);
+                let mut map = grouped(self.target().where_in_expr(&column, &ids).load_pairs(&column)?);
                 ids.iter().map(|id| one_slot(map.remove(id).and_then(|v| v.into_iter().next()))).collect()
             }
             AssociationKind::BelongsTo { foreign_key } => {
-                let keys: Vec<Option<i64>> = records.iter().map(|r| attribute_i64(r, foreign_key)).collect();
-                let mut wanted: Vec<i64> = keys.iter().flatten().copied().collect();
-                wanted.sort_unstable();
-                wanted.dedup();
-                let column = format!("\"{}\".\"id\"", T::TABLE);
-                let found: HashMap<i64, T> = Relation::<T>::new().where_in_expr(&column, &wanted).load_pairs(&column)?.into_iter().collect();
-                keys.iter().map(|k| one_slot(k.and_then(|k| found.get(&k).cloned()))).collect()
+                let key =
+                    self.foreign_key_of.ok_or_else(|| Error::Other(format!("preloading {} needs Association::belongs_to to read {foreign_key}", self.name)))?;
+                let keys: Vec<Option<i64>> = records.iter().map(|r| Some(key(r))).collect();
+                load_targets::<T>(&keys)?.into_iter().flatten().collect()
             }
         })
     }
@@ -142,13 +204,14 @@ pub struct Polymorphic<O> {
     pub name: &'static str,
     pub foreign_key: &'static str,
     pub type_column: &'static str,
+    pointer: fn(&O) -> (&str, i64),
     targets: Vec<(&'static str, TargetLoader)>,
-    _owner: PhantomData<fn() -> O>,
 }
 
 impl<O> Polymorphic<O> {
-    pub const fn new(name: &'static str, foreign_key: &'static str, type_column: &'static str) -> Self {
-        Self { name, foreign_key, type_column, targets: Vec::new(), _owner: PhantomData }
+    /// `pointer` reads a record's type and id columns.
+    pub const fn new(name: &'static str, foreign_key: &'static str, type_column: &'static str, pointer: fn(&O) -> (&str, i64)) -> Self {
+        Self { name, foreign_key, type_column, pointer, targets: Vec::new() }
     }
 
     /// Also preload targets of type `T`.
@@ -176,16 +239,10 @@ impl<O: Model> Preload<O> for Polymorphic<O> {
     }
 
     fn preload(&self, records: &[O]) -> Result<Vec<Slot>> {
-        let pointers: Vec<(Option<String>, Option<i64>)> = records
-            .iter()
-            .map(|r| {
-                let json = to_json(r);
-                (json.get(self.type_column).and_then(|v| v.as_str()).map(str::to_string), json.get(self.foreign_key).and_then(|v| v.as_i64()))
-            })
-            .collect();
+        let pointers: Vec<(&str, i64)> = records.iter().map(self.pointer).collect();
         let mut slots: Vec<Slot> = records.iter().map(|_| (Box::new(()) as Box<dyn Any + Send + Sync>, serde_json::Value::Null)).collect();
         for (type_name, load) in &self.targets {
-            let keys: Vec<Option<i64>> = pointers.iter().map(|(t, id)| if t.as_deref() == Some(*type_name) { *id } else { None }).collect();
+            let keys: Vec<Option<i64>> = pointers.iter().map(|(t, id)| (t == type_name).then_some(*id)).collect();
             for (slot, loaded) in slots.iter_mut().zip(load(&keys)?) {
                 if let Some(loaded) = loaded {
                     *slot = loaded;
