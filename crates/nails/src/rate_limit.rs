@@ -2,10 +2,12 @@
 //! `nails_rate_limits` table, so every worker thread and process shares
 //! them, where Rails would use its cache store.
 
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use chrono::TimeDelta;
 
+use crate::DateTime;
 use crate::db::{Dialect, ToValue};
 use crate::error::Result;
 use crate::record::with_connection;
@@ -42,6 +44,7 @@ pub fn hit(key: &str, within: Duration) -> Result<i64> {
     ensure_table()?;
     let now = crate::now();
     let expires_at = now + TimeDelta::from_std(within).unwrap_or_default();
+    prune(now)?;
     with_connection(|c| {
         c.query_row(
             "INSERT INTO nails_rate_limits (key, count, expires_at) VALUES (?, 1, ?)
@@ -52,4 +55,15 @@ pub fn hit(key: &str, within: Duration) -> Result<i64> {
             &[key.to_value(), expires_at.to_value(), now.to_value(), now.to_value()],
         )
     })
+}
+
+/// Deletes expired windows, at most once a minute per process.
+fn prune(now: DateTime) -> Result<()> {
+    static LAST: AtomicI64 = AtomicI64::new(0);
+    let secs = now.and_utc().timestamp();
+    let last = LAST.load(Ordering::Relaxed);
+    if secs - last < 60 || LAST.compare_exchange(last, secs, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return Ok(());
+    }
+    with_connection(|c| c.execute("DELETE FROM nails_rate_limits WHERE expires_at <= ?", &[now.to_value()])).map(drop)
 }

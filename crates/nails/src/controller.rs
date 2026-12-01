@@ -3,7 +3,8 @@
 
 use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::net::IpAddr;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use minijinja::Value;
@@ -118,7 +119,30 @@ pub struct Request {
     pub path: String,
     pub query_string: String,
     pub headers: Vec<(String, String)>,
+    /// `request.remote_ip`: the client's address, read through trusted proxies.
     pub remote_ip: String,
+}
+
+/// `ActionDispatch::RemoteIp`: when the peer is a trusted proxy, the client
+/// is the rightmost `X-Forwarded-For` address that isn't one. Loopback and
+/// private addresses are trusted, plus the comma-separated addresses in
+/// `NAILS_TRUSTED_PROXIES`. An untrusted peer's `X-Forwarded-For` is ignored,
+/// since the client could have written it.
+pub fn remote_ip(peer: IpAddr, forwarded_for: &str) -> String {
+    if !trusted_proxy(peer) {
+        return peer.to_canonical().to_string();
+    }
+    let forwarded: Vec<IpAddr> = forwarded_for.split(',').filter_map(|ip| ip.trim().parse().ok()).collect();
+    forwarded.iter().rev().find(|ip| !trusted_proxy(**ip)).or(forwarded.first()).unwrap_or(&peer).to_canonical().to_string()
+}
+
+fn trusted_proxy(ip: IpAddr) -> bool {
+    static EXTRA: OnceLock<Vec<IpAddr>> = OnceLock::new();
+    let extra = EXTRA.get_or_init(|| std::env::var("NAILS_TRUSTED_PROXIES").unwrap_or_default().split(',').filter_map(|ip| ip.trim().parse().ok()).collect());
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || extra.contains(&ip),
+        IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00 || extra.contains(&ip),
+    }
 }
 
 impl Request {
@@ -304,5 +328,20 @@ impl Ctx {
 
     pub(crate) fn csrf_token(&mut self) -> String {
         self.session.csrf_token()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_ip_reads_through_trusted_proxies() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert_eq!(remote_ip(ip("203.0.113.7"), ""), "203.0.113.7");
+        assert_eq!(remote_ip(ip("10.0.0.2"), "203.0.113.7, 10.0.0.1"), "203.0.113.7");
+        assert_eq!(remote_ip(ip("127.0.0.1"), "1.1.1.1, 203.0.113.7"), "203.0.113.7", "only the rightmost untrusted hop counts");
+        assert_eq!(remote_ip(ip("203.0.113.7"), "1.1.1.1"), "203.0.113.7", "a direct client can't spoof X-Forwarded-For");
+        assert_eq!(remote_ip(ip("::ffff:10.0.0.2"), "fd00::1, 198.51.100.4"), "198.51.100.4");
     }
 }
