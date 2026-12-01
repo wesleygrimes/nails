@@ -46,7 +46,7 @@ pub use minijinja::context;
 pub use nails_macros::Model;
 pub use nails_macros::model;
 pub use params::Params;
-pub use record::{Callbacks, Comparison, Errors, Model, Numericality, Relation, ToParam, Validations, transaction};
+pub use record::{Callbacks, Comparison, Errors, Grouped, Model, Numericality, Relation, ToParam, Validations, transaction};
 pub use routing::{Resources, Routes};
 pub use token::GeneratesTokenFor;
 

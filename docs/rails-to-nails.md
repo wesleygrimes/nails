@@ -15,6 +15,19 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | `Post.where(title: "x").order(created_at: :desc)`, `order(Arel.sql("..."))` | `Post::where_eq("title", "x").order("created_at DESC").load()` (column names only, else `UnknownAttributeReference`), `.order_sql("...")` |
 | `Post.where(id: [1, 2])`, `joins(...)` | `.where_in("id", &[1, 2])`, `.joins("INNER JOIN ...")` |
 | `Post.where(...).ids`, `delete_all`, `destroy_all` | same names on `Relation` |
+| `Post.where.not(title: "x")`, `.or(...)`, `Post.none`, `distinct` | `Post::where_not("title", "x")`, `.or(Post::where_eq(...))`, `Post::none()`, `.distinct()` |
+| `Post.find_by!(title: "x")` | `Post::find_by_bang("title", "x")?` (`RecordNotFound`, 404) |
+| `Post.find_or_create_by(title: "x")`, `find_or_initialize_by` | `Post::find_or_create_by(&[("title", &"x")])?` (also on relations, keeping their scope) |
+| `Post.pluck(:title)`, `pluck(:id, :title)`, `pick(:title)` | `Post::pluck::<String>("title")?`, `.pluck2::<i64, String>("id", "title")`, `.pick::<String>("title")` (column names only, like `order`) |
+| `Post.sum(:views)`, `average`, `minimum`, `maximum` | `Post::query().sum::<i64>("views")?`, `.average("views")` (`Option<f64>`), `.minimum::<i64>(..)`, `.maximum::<i64>(..)` |
+| `Post.group(:status).having("COUNT(*) > ?", 1).count` | `Post::query().group("status").having("COUNT(*) > ?", &[&1]).count::<String>()?` (a `BTreeMap`; also `.sum`) |
+| `Post.find_each(batch_size: 500) { }`, `find_in_batches`, `in_batches` | `Post::find_each(500, \|post\| { ... Ok(()) })?`, `.find_in_batches(500, \|posts\| ..)`, `.in_batches(500, \|batch\| batch.update_all(..))` (by id; order is ignored) |
+| `Post.where(...).update_all(views: 0)` | `.update_all(&[("views", &0)])?` (no validations, callbacks or `updated_at`) |
+| `post.update_column(s)`, `update_attribute` | `post.update_column("views", 0)?`, `update_columns(&[..])` (no validations, callbacks or `updated_at`), `update_attribute("title", "x")` (no validations) |
+| `post.increment!(:views)`, `decrement!`, `toggle!`, `touch` | `post.increment("views", 1)?` (atomic `views = views + 1`), `decrement`, `toggle("published")`, `touch()` |
+| `scope :published, -> { where(published: true) }` | a plain associated fn: `impl Post { pub fn published() -> Relation<Post> { Post::where_eq("published", true) } }`, chained like any relation |
+| `enum :status, { draft: "draft", published: "published" }` | `#[nails(enum(status = ["draft", "published"]))]` on a `status: String` field → `is_draft()`, `set_published()` (then save), `Post::draft()`, `Post::STATUSES`, inclusion validation. Stored as the string, not an integer |
+| `after_commit :notify` | `impl Callbacks { fn after_commit(&self) }`, after a save or destroy once the outermost transaction commits (skipped on rollback); `nails::record::after_commit(\|\| ...)` for any block |
 | `has_secure_password` | `#[nails(has_secure_password)]` with `password_digest` and `#[nails(skip)]` `password`/`password_confirmation` fields → `user.authenticate(pw)`, `User::authenticate_by("email_address", email, pw)?` |
 | `user.password_reset_token`, `User.find_by_password_reset_token(token)` | `user.password_reset_token()`, `User::find_by_password_reset_token(&token)?` (15 minutes, void once the password changes) |
 | `generates_token_for :purpose, expires_in: ... { value }` | `impl GeneratesTokenFor for User { fn token_definition(&self, purpose) -> Option<(Duration, String)> }` → `user.generate_token_for("purpose")`, `User::find_by_token_for("purpose", &token)?` |

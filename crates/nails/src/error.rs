@@ -19,8 +19,9 @@ pub enum Error {
     InvalidAuthenticityToken,
     /// `AbstractController::ActionNotFound` -> 404
     ActionNotFound(String),
-    /// `ActiveRecord::UnknownAttributeReference` -> 500: `order` given
-    /// something other than column names.
+    /// `ActiveRecord::UnknownAttributeReference` -> 500: `order`, `pluck`
+    /// and the like given something other than column names, or a write to
+    /// an unknown attribute.
     UnknownAttributeReference(String),
     /// `ActiveRecord::IrreversibleOrderError` -> 500: `last` on an order it
     /// can't flip, such as `order_sql("LENGTH(title)")`.

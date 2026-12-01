@@ -191,6 +191,11 @@ fn postgres() {
     assert_eq!(Post::query().last().unwrap().unwrap().title, "Outer");
     assert_eq!((Post::count().unwrap(), Post::limit(1).count().unwrap(), Post::query().offset(1).count().unwrap()), (2, 1, 1));
 
+    // Aggregates: SUM and AVG of integers come back as NUMERIC.
+    let posts = || Post::query();
+    assert_eq!((posts().sum::<i64>("views").unwrap(), posts().average("views").unwrap(), posts().maximum::<i64>("views").unwrap()), (9, Some(4.5), Some(9)));
+    assert_eq!(posts().group("published").count::<bool>().unwrap().into_iter().collect::<Vec<_>>(), [(false, 1), (true, 1)]);
+
     // with_lock holds a row lock: another connection can't take it.
     let mut outer = Post::find_by("title", "Outer").unwrap().unwrap();
     outer

@@ -240,6 +240,47 @@ fn associations_and_includes() {
     grace.destroy().unwrap();
     assert_eq!(Profile::count().unwrap(), 1);
 
+    // pluck, pick, none, or, where_not, distinct, find_by!
+    assert_eq!(Post::order("id").pluck::<String>("title").unwrap(), ["One", "Two", "Three"]);
+    assert_eq!(Post::order("id").pluck2::<i64, String>("id", "posts.title").unwrap()[0], (posts[0].id, "One".into()));
+    assert_eq!(Post::order("title DESC").pick::<String>("title").unwrap().as_deref(), Some("Two"));
+    for bad in ["title; DROP TABLE posts", "LENGTH(title)", "a.b.c", ""] {
+        assert!(matches!(Post::pluck::<String>(bad), Err(Error::UnknownAttributeReference(_))), "{bad}");
+    }
+    assert_eq!((Post::none().count().unwrap(), Post::where_not("title", "One").count().unwrap()), (0, 2));
+    assert_eq!(titles(Post::where_eq("title", "One").or(Post::where_eq("title", "Three")).order("id")), ["One", "Three"]);
+    let commented = || Post::query().joins("INNER JOIN comments ON comments.post_id = posts.id");
+    assert_eq!((commented().count().unwrap(), commented().distinct().count().unwrap(), commented().distinct().pluck::<i64>("id").unwrap().len()), (3, 2, 2));
+    assert!(matches!(Post::find_by_bang("title", "Nope"), Err(Error::RecordNotFound(_))));
+    assert_eq!(Comment::query().group("post_id").count::<i64>().unwrap().into_values().collect::<Vec<_>>(), [1, 2]);
+
+    // find_or_create_by through an association keeps its scope
+    assert_eq!(ada.posts().find_or_create_by(&[("title", &"One")]).unwrap().id, posts[0].id);
+    let four = ada.posts().find_or_create_by(&[("title", &"Four")]).unwrap();
+    assert!(four.is_persisted() && four.user_id == ada.id);
+    assert!(Post::find_or_initialize_by(&[("title", &"Five")]).unwrap().is_new_record());
+
+    // find_each / in_batches walk ids in batches, one query per batch
+    let mut seen = vec![];
+    assert_queries_count(3, || {
+        Post::find_each(2, |p| {
+            seen.push(p.title);
+            Ok(())
+        })
+        .unwrap()
+    });
+    assert_eq!(seen, ["One", "Two", "Three", "Four"]);
+    let mut sizes = vec![];
+    Post::where_not("title", "One")
+        .find_in_batches(2, |b| {
+            sizes.push(b.len());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(sizes, [2, 1]);
+    Post::query().in_batches(3, |batch| batch.update_all(&[("title", &"Renamed")]).map(|_| ())).unwrap();
+    assert_eq!(Post::where_eq("title", "Renamed").count().unwrap(), 4);
+
     // restrict_with_error / restrict_with_exception refuse and roll back
     assert_eq!(ada.destroy().unwrap_err().to_string(), "Validation failed: Cannot delete record because dependent posts exist");
     assert!(ada.profile().unwrap().is_some(), "the profile destroy rolled back");
