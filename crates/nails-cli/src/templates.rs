@@ -1161,6 +1161,7 @@ fn should_require_sign_in_to_sign_out() {
 "##;
 
     pub const PASSWORDS_CONTROLLER: &str = r##"use nails::prelude::*;
+use std::time::Duration;
 
 use crate::app::controllers::authentication::*;
 use crate::app::mailers::PasswordsMailer;
@@ -1170,6 +1171,10 @@ pub struct PasswordsController;
 
 impl Controller for PasswordsController {
     fn before_action(c: &mut Ctx) -> Result<Option<Response>> {
+        if c.action_in(&["create"]) && c.rate_limit(10, Duration::from_secs(3 * 60))?.is_some() {
+            c.flash("alert", "Try again later.");
+            return c.redirect_to(c.path("new_password")).map(Some);
+        }
         allow_unauthenticated_access(c)
     }
 
@@ -1203,6 +1208,10 @@ impl Controller for PasswordsController {
         let Some(mut user) = User::find_by_password_reset_token(&token)? else {
             return invalid_token(c);
         };
+        if c.params().get("password").unwrap_or_default().is_empty() {
+            c.flash("alert", "Password can't be blank.");
+            return c.redirect_to(c.path_for("edit_password", &token));
+        }
         match user.update(&c.params().permit(&["password", "password_confirmation"])) {
             Ok(()) => {
                 user.sessions().destroy_all()?;
@@ -1363,6 +1372,28 @@ fn should_not_reset_with_mismatched_passwords() {
     reset_password(&mut t, &token, "new password", "different");
     t.assert_redirected_to(&t.path_for("edit_password", &token));
     assert!(User::find(user.id).unwrap().authenticate("password"));
+}
+
+#[test]
+fn should_not_reset_to_a_blank_password() {
+    let mut t = app();
+    let user = fixture::<User>("one");
+    user.sessions().create(&Params::new()).unwrap();
+    let token = user.password_reset_token();
+    reset_password(&mut t, &token, "", "");
+    t.assert_redirected_to(&t.path_for("edit_password", &token));
+    assert_eq!(user.sessions().count().unwrap(), 1);
+}
+
+#[test]
+fn should_rate_limit_reset_requests() {
+    let mut t = app();
+    for _ in 0..11 {
+        t.post(&t.path("passwords"), &[("email_address", "missing@example.com".to_string())]);
+    }
+    t.assert_redirected_to(&t.path("new_password"));
+    t.follow_redirect();
+    t.assert_body_includes("Try again later.");
 }
 "##;
 }
