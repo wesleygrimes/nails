@@ -509,11 +509,8 @@ fn with_migration_lock<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
                 c.execute("SELECT pg_advisory_lock(?)", &[key.to_value()])?;
                 Ok(key)
             })?;
-            let result = f();
-            let unlocked = with_connection(|c| c.execute("SELECT pg_advisory_unlock(?)", &[key.to_value()]));
-            let value = result?;
-            unlocked?;
-            Ok(value)
+            let _lock = AdvisoryLock(key);
+            f()
         }
         Some(Config::Sqlite(path)) if path.as_os_str() != ":memory:" => {
             let mut lock_path = path.clone().into_os_string();
@@ -523,6 +520,16 @@ fn with_migration_lock<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
             f()
         }
         _ => f(),
+    }
+}
+
+/// Releases the advisory lock even when a migration panics, so a thread that
+/// survives the panic doesn't keep the lock on its connection.
+struct AdvisoryLock(i64);
+
+impl Drop for AdvisoryLock {
+    fn drop(&mut self) {
+        let _ = with_connection(|c| c.execute("SELECT pg_advisory_unlock(?)", &[self.0.to_value()]));
     }
 }
 
