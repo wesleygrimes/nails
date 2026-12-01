@@ -292,6 +292,9 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks +
     const PARAM_KEY: &'static str;
     /// Every column except `id`, in struct order.
     const COLUMNS: &'static [&'static str];
+    /// Whether the model opted into `#[nails(callbacks)]`; without it,
+    /// saves skip queuing `after_commit`.
+    const HAS_CALLBACKS: bool = false;
 
     fn id(&self) -> i64;
     fn set_id(&mut self, id: i64);
@@ -525,8 +528,11 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks +
                 self.after_update()?
             }
             self.after_save()?;
-            let record = self.clone();
-            after_commit(move || record.after_commit())
+            if Self::HAS_CALLBACKS {
+                let record = self.clone();
+                after_commit(move || record.after_commit())?;
+            }
+            Ok(())
         });
         if result.is_err() {
             *self = before;
@@ -669,8 +675,11 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks +
                 return Err(Error::StaleObject(format!("Attempted to destroy a stale object: {}.", Self::MODEL_NAME)));
             }
             self.after_destroy()?;
-            let record = self.clone();
-            after_commit(move || record.after_commit())
+            if Self::HAS_CALLBACKS {
+                let record = self.clone();
+                after_commit(move || record.after_commit())?;
+            }
+            Ok(())
         })
     }
 
