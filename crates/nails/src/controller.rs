@@ -125,6 +125,10 @@ impl Response {
     }
 }
 
+fn head(status: u16) -> Response {
+    if matches!(status, 100..=199 | 204 | 304) { Response { status, headers: vec![], body: vec![] } } else { Response::text(status, "") }
+}
+
 /// `disposition:` for `send_data` and `send_file`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Disposition {
@@ -399,9 +403,9 @@ impl Ctx {
         Response::json(status, value)
     }
 
-    /// `head :no_content`
+    /// `head :no_content`: like Rails, no content type for 1xx, 204 and 304.
     pub fn head(&self, status: u16) -> Result<Response> {
-        Ok(Response::text(status, ""))
+        Ok(head(status))
     }
 
     /// `send_data data, filename:, type:, disposition:`. Without a content
@@ -437,7 +441,7 @@ impl Ctx {
             fresh &= last_modified.as_deref().and_then(|t| DateTime::parse_from_rfc2822(t).ok()).is_some_and(|t| t <= since);
         }
         self.validators = etag.map(|v| ("etag".to_string(), v)).into_iter().chain(last_modified.map(|v| ("last-modified".to_string(), v))).collect();
-        fresh.then(|| Response { status: 304, headers: vec![], body: vec![] })
+        fresh.then(|| head(304))
     }
 
     /// `stale? etag:, last_modified:`: whether to render. When it's false,

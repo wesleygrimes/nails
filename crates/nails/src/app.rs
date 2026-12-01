@@ -1161,6 +1161,7 @@ mod tests {
         let show = move |c: &mut Ctx| Ok(c.fresh_when(Some("posts/1-20260102"), Some(updated_at)).unwrap_or_else(|| Response::text(200, "post")));
         routes.get("/posts/:id", show);
         routes.patch("/posts/:id", show);
+        routes.get("/stale/:id", move |c: &mut Ctx| if c.is_stale(Some("posts/1-20260102"), None) { Ok(Response::text(200, "post")) } else { c.head(304) });
         let app = Arc::new(app("test", routes));
 
         let first = call(&app, "GET", "/posts/1", &[], "");
@@ -1169,6 +1170,9 @@ mod tests {
         assert_eq!(header(&first, "last-modified"), Some("Fri, 02 Jan 2026 03:04:05 GMT"));
         let cached = call(&app, "HEAD", "/posts/1", &[("if-none-match", &etag)], "");
         assert_eq!((cached.status, header(&cached, "etag")), (304, Some(etag.as_str())));
+        assert_eq!((header(&cached, "content-type"), cached.body.len()), (None, 0));
+        let headed = call(&app, "GET", "/stale/1", &[("if-none-match", &etag)], "");
+        assert_eq!((headed.status, header(&headed, "content-type"), header(&headed, "etag")), (304, None, Some(etag.as_str())));
         assert_eq!(call(&app, "GET", "/posts/1", &[("if-modified-since", "Sat, 03 Jan 2026 00:00:00 GMT")], "").status, 304);
         assert_eq!(call(&app, "GET", "/posts/1", &[("if-modified-since", "Thu, 01 Jan 2026 00:00:00 GMT")], "").status, 200);
         assert_eq!(call(&app, "GET", "/posts/1", &[("if-none-match", "W/\"other\"")], "").status, 200);
