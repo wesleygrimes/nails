@@ -96,7 +96,7 @@ fn names_for<F>() -> (String, String) {
     let segments: Vec<&str> = cleaned.split("::").collect();
     let owner = if full.contains(" as ") { segments.last().copied() } else { segments.iter().rev().nth(1).copied() };
     let owner = owner.unwrap_or("Anonymous");
-    let mut class = if owner.ends_with("Controller") { owner.to_string() } else { format!("{}Controller", cruet::to_class_case(owner)) };
+    let mut class = if owner.ends_with("Controller") { owner.to_string() } else { format!("{}Controller", cruet::to_pascal_case(owner)) };
     if full.starts_with("nails::health::") {
         class = format!("Nails::{class}");
     }
@@ -381,6 +381,9 @@ mod tests {
                     Ok(Response::text(200, "hi"))
                 }
             }
+            pub fn home(_: &mut Ctx) -> Result<Response> {
+                Ok(Response::text(200, "hi"))
+            }
         }
         let mut r = Routes::new();
         r.get("/about", pages::PagesController::about);
@@ -388,5 +391,7 @@ mod tests {
         assert_eq!(route.controller_class, "PagesController");
         assert_eq!(route.action, "about");
         assert_eq!(route.name.as_deref(), Some("about"));
+        r.get("/home", pages::home);
+        assert_eq!((r.all()[1].controller_class.as_str(), r.all()[1].controller.as_str()), ("PagesController", "pages"));
     }
 }
