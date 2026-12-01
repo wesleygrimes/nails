@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use aes_gcm::aead::{Aead, Generate, KeyInit, Nonce};
+use aes_gcm::aead::{Aead, Generate, KeyInit, Nonce, Payload};
 use aes_gcm::{Aes128Gcm, Aes256Gcm, Key};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -64,19 +64,20 @@ pub fn decrypt(message: &str, key_hex: &str) -> Result<Vec<u8>> {
         .map_err(|_| Error::Other("ActiveSupport::MessageEncryptor::InvalidMessage (wrong master key, or the file was modified)".into()))
 }
 
-/// AES-256-GCM with a raw 32-byte key, used for encrypted cookies.
-pub(crate) fn encrypt_256(plaintext: &[u8], key: &[u8; 32]) -> String {
+/// AES-256-GCM with a raw 32-byte key, used for encrypted cookies. `aad` is
+/// authenticated but not encrypted: a message only decrypts with the same one.
+pub(crate) fn encrypt_256(plaintext: &[u8], key: &[u8; 32], aad: &[u8]) -> String {
     let cipher = Aes256Gcm::new(&(*key).into());
     let iv = Nonce::<Aes256Gcm>::generate();
-    let sealed = cipher.encrypt(&iv, plaintext).expect("AES-GCM encryption cannot fail for in-memory data");
+    let sealed = cipher.encrypt(&iv, Payload { msg: plaintext, aad }).expect("AES-GCM encryption cannot fail for in-memory data");
     join(&sealed, &iv)
 }
 
-pub(crate) fn decrypt_256(message: &str, key: &[u8; 32]) -> Option<Vec<u8>> {
+pub(crate) fn decrypt_256(message: &str, key: &[u8; 32], aad: &[u8]) -> Option<Vec<u8>> {
     let cipher = Aes256Gcm::new(&(*key).into());
     let (sealed, iv) = split(message).ok()?;
     let iv = Nonce::<Aes256Gcm>::try_from(&iv[..]).ok()?;
-    cipher.decrypt(&iv, sealed.as_ref()).ok()
+    cipher.decrypt(&iv, Payload { msg: &sealed, aad }).ok()
 }
 
 /// Rails' key generator: PBKDF2-HMAC-SHA256, 1000 iterations.
@@ -196,9 +197,10 @@ mod tests {
         assert_eq!(creds.get("missing.key"), None);
 
         let k = [7u8; 32];
-        let cookie = encrypt_256(b"{}", &k);
-        assert_eq!(decrypt_256(&cookie, &k).as_deref(), Some(&b"{}"[..]));
-        assert!(decrypt_256(&cookie, &[8u8; 32]).is_none());
+        let cookie = encrypt_256(b"{}", &k, b"a");
+        assert_eq!(decrypt_256(&cookie, &k, b"a").as_deref(), Some(&b"{}"[..]));
+        assert!(decrypt_256(&cookie, &[8u8; 32], b"a").is_none());
+        assert!(decrypt_256(&cookie, &k, b"b").is_none());
     }
 }
 
@@ -214,7 +216,7 @@ mod compatibility {
         assert_eq!(super::decrypt("0+iHATnuy7cJQ6skaxKOig==--bC0NNKrtGxa9Rkuz--sMNSOQtOA4W2CeikvXIZPA==", key).unwrap(), b"aws:\n  key: abc\n");
         assert_eq!(hex::encode(super::derive_key(b"test-secret", "signed cookie")), "3b4752c92116f23a0db2637a55e520854d05266e130d7f8fec9c92ca73f1fb53");
         let cookie_key = super::derive_key(b"test-secret", "authenticated encrypted cookie");
-        assert_eq!(super::decrypt_256("7KOZ5PsazhS8zhmUkGI=--n6iEF1TosyLAj+ot--cmcWJnMqJ/XcFUhS0Fg2Ig==", &cookie_key).unwrap(), b"{\"user_id\":42}");
+        assert_eq!(super::decrypt_256("7KOZ5PsazhS8zhmUkGI=--n6iEF1TosyLAj+ot--cmcWJnMqJ/XcFUhS0Fg2Ig==", &cookie_key, b"").unwrap(), b"{\"user_id\":42}");
         assert_eq!(crate::session::sign("payload", b"secret"), "uC_LeRrOxXhZuYm0MKgmSIzi5Hn9-SMmvQoug3WkK6Q");
     }
 

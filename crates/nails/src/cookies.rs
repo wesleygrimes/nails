@@ -24,6 +24,12 @@ fn unescape(value: &str) -> String {
     form_urlencoded::parse(format!("v={value}").as_bytes()).next().map(|(_, v)| v.into_owned()).unwrap_or_default()
 }
 
+/// Rails' purpose for a cookie's value, so it only verifies under the name it
+/// was issued for.
+pub(crate) fn purpose(name: &str) -> String {
+    format!("cookie.{name}")
+}
+
 /// The request's cookies plus the ones to set on the response.
 pub struct Cookies {
     incoming: BTreeMap<String, String>,
@@ -67,23 +73,28 @@ impl Cookies {
     pub fn signed(&self, name: &str) -> Option<String> {
         let raw = self.get(name)?;
         let (value, sig) = raw.rsplit_once("--")?;
-        constant_time_eq(sign(value, &self.signing_key).as_bytes(), sig.as_bytes()).then(|| unescape(value))
+        constant_time_eq(self.signature(name, value).as_bytes(), sig.as_bytes()).then(|| unescape(value))
     }
 
     pub fn set_signed(&mut self, name: &str, value: &str) {
         let escaped = escape(value);
-        let raw = format!("{escaped}--{}", sign(&escaped, &self.signing_key));
+        let raw = format!("{escaped}--{}", self.signature(name, &escaped));
         self.write(name, &raw, "; httponly");
+    }
+
+    /// An escaped value never contains `=`, so purpose and value can't run together.
+    fn signature(&self, name: &str, escaped: &str) -> String {
+        sign(&format!("{}={escaped}", purpose(name)), &self.signing_key)
     }
 
     /// `cookies.encrypted[:name]`: unreadable and tamper-proof.
     pub fn encrypted(&self, name: &str) -> Option<String> {
-        let plain = crate::credentials::decrypt_256(self.get(name)?, &self.encryption_key)?;
+        let plain = crate::credentials::decrypt_256(self.get(name)?, &self.encryption_key, purpose(name).as_bytes())?;
         String::from_utf8(plain).ok()
     }
 
     pub fn set_encrypted(&mut self, name: &str, value: &str) {
-        let raw = crate::credentials::encrypt_256(value.as_bytes(), &self.encryption_key);
+        let raw = crate::credentials::encrypt_256(value.as_bytes(), &self.encryption_key, purpose(name).as_bytes());
         self.write(name, &raw, "; httponly");
     }
 }
@@ -108,5 +119,10 @@ mod tests {
         let forged = header.replace("user_id=42", "user_id=1");
         assert_eq!(Cookies::new(Some(&forged), [1; 32], [2; 32]).signed("user_id"), None);
         assert_eq!(Cookies::new(Some(&header), [1; 32], [9; 32]).encrypted("token"), None);
+
+        let moved = header.replace("user_id=", "admin_id=").replace("token=", "api_key=");
+        let moved = Cookies::new(Some(&moved), [1; 32], [2; 32]);
+        assert_eq!(moved.signed("admin_id"), None);
+        assert_eq!(moved.encrypted("api_key"), None);
     }
 }

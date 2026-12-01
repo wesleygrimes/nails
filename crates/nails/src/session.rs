@@ -64,14 +64,15 @@ impl Session {
     pub(crate) fn load(cookie_header: Option<&str>, name: &str, key: &[u8; 32]) -> Self {
         let data = crate::cookies::parse(cookie_header)
             .remove(name)
-            .and_then(|raw| crate::credentials::decrypt_256(&raw, key))
+            .and_then(|raw| crate::credentials::decrypt_256(&raw, key, crate::cookies::purpose(name).as_bytes()))
             .and_then(|plain| serde_json::from_slice(&plain).ok())
             .unwrap_or_default();
         Self { data, changed: false }
     }
 
     pub(crate) fn to_cookie(&self, name: &str, key: &[u8; 32]) -> String {
-        let sealed = crate::credentials::encrypt_256(&serde_json::to_vec(&self.data).unwrap_or_default(), key);
+        let plain = serde_json::to_vec(&self.data).unwrap_or_default();
+        let sealed = crate::credentials::encrypt_256(&plain, key, crate::cookies::purpose(name).as_bytes());
         format!("{name}={}; path=/; httponly; samesite=lax", crate::cookies::escape(&sealed))
     }
 }
