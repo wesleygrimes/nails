@@ -3,10 +3,10 @@
 //! helpers (`link_to`, `button_to`, `form_with`, route `*_path` helpers ...).
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use minijinja::value::{Kwargs, Rest};
-use minijinja::{AutoEscape, Environment, Error as TemplateError, ErrorKind, Value};
+use minijinja::value::{Kwargs, Object, Rest};
+use minijinja::{AutoEscape, Environment, Error as TemplateError, ErrorKind, State, Value};
 
 use crate::app::AppState;
 use crate::controller::Ctx;
@@ -43,10 +43,36 @@ fn present(v: &Value) -> bool {
     !(v.is_undefined() || v.is_none())
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct ViewState {
     content_for: BTreeMap<String, String>,
     form: Option<(String, Value)>,
+}
+
+/// The request-specific data helpers need. It travels in the render context
+/// under [`VIEW_REQUEST`] so one compiled environment can serve every request.
+#[derive(Debug)]
+struct ViewRequest {
+    host: String,
+    token: String,
+    state: Mutex<ViewState>,
+}
+
+impl Object for ViewRequest {}
+
+const VIEW_REQUEST: &str = "__nails_view_request";
+
+impl ViewRequest {
+    fn value(host: String, token: String) -> Value {
+        Value::from_object(Self { host, token, state: Mutex::default() })
+    }
+
+    fn from_state(state: &State) -> std::result::Result<Arc<Self>, TemplateError> {
+        state
+            .lookup(VIEW_REQUEST)
+            .and_then(|v| v.downcast_object::<Self>())
+            .ok_or_else(|| TemplateError::new(ErrorKind::InvalidOperation, "view helper used outside a Nails render"))
+    }
 }
 
 /// Renders `key="value"` pairs for every remaining keyword argument;
@@ -82,8 +108,17 @@ fn arg_to_param(v: &Value) -> String {
     }
 }
 
-/// Builds the template environment for one request.
-fn environment(app: Arc<AppState>, host: String, token: String, state: Arc<Mutex<ViewState>>) -> Environment<'static> {
+/// The template environment. Outside development it is built once, so
+/// templates are read and compiled on first use and then reused.
+fn environment(app: &Arc<AppState>) -> Arc<Environment<'static>> {
+    static CACHED: OnceLock<Arc<Environment<'static>>> = OnceLock::new();
+    if app.env == "development" {
+        return Arc::new(build_environment(app.clone()));
+    }
+    CACHED.get_or_init(|| Arc::new(build_environment(app.clone()))).clone()
+}
+
+fn build_environment(app: Arc<AppState>) -> Environment<'static> {
     let mut env = Environment::new();
     env.set_loader(minijinja::path_loader(app.root.join("app/views")));
     // JSON templates (the jbuilder equivalent) JSON-encode every `{{ value }}`.
@@ -101,18 +136,22 @@ fn environment(app: Arc<AppState>, host: String, token: String, state: Arc<Mutex
 
     // Route helpers: posts_path(), post_path(post), post_url(post, format="json") ...
     for name in app.routes.names().map(str::to_string).collect::<Vec<_>>() {
-        for (suffix, prefix) in [("path", String::new()), ("url", host.clone())] {
+        for (suffix, absolute) in [("path", false), ("url", true)] {
             let app = app.clone();
             let route = name.clone();
-            env.add_function(format!("{name}_{suffix}"), move |args: Rest<Value>, kwargs: Kwargs| -> std::result::Result<String, TemplateError> {
-                let format: Option<String> = kwargs.get("format")?;
-                let args: Vec<String> = args.iter().map(arg_to_param).collect();
-                let path = app.routes.path(&route, &args).unwrap_or_default();
-                Ok(match format {
-                    Some(f) => format!("{prefix}{path}.{f}"),
-                    None => format!("{prefix}{path}"),
-                })
-            });
+            env.add_function(
+                format!("{name}_{suffix}"),
+                move |state: &State, args: Rest<Value>, kwargs: Kwargs| -> std::result::Result<String, TemplateError> {
+                    let format: Option<String> = kwargs.get("format")?;
+                    let args: Vec<String> = args.iter().map(arg_to_param).collect();
+                    let path = app.routes.path(&route, &args).unwrap_or_default();
+                    let prefix = if absolute { ViewRequest::from_state(state)?.host.clone() } else { String::new() };
+                    Ok(match format {
+                        Some(f) => format!("{prefix}{path}.{f}"),
+                        None => format!("{prefix}{path}"),
+                    })
+                },
+            );
         }
     }
 
@@ -121,8 +160,7 @@ fn environment(app: Arc<AppState>, host: String, token: String, state: Arc<Mutex
         Ok(safe(format!("<a href=\"{}\"{attrs}>{}</a>", h(&url), h_value(&text))))
     });
 
-    let t = token.clone();
-    env.add_function("button_to", move |text: Value, url: String, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
+    env.add_function("button_to", |state: &State, text: Value, url: String, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
         let method: Option<String> = kwargs.get("method")?;
         let confirm: Option<String> = kwargs.get("confirm")?;
         let attrs = html_attrs(&kwargs, &["method", "confirm"])?;
@@ -133,13 +171,13 @@ fn environment(app: Arc<AppState>, host: String, token: String, state: Arc<Mutex
             "<form class=\"button_to\" method=\"post\" action=\"{}\"{confirm}>{override_field}<button type=\"submit\"{attrs}>{}</button>{}</form>",
             h(&url),
             h_value(&text),
-            hidden("authenticity_token", &t)
+            hidden("authenticity_token", &ViewRequest::from_state(state)?.token)
         )))
     });
 
     // form_with(model=post, scope="post") ... end_form()
-    let (s, t, a) = (state.clone(), token.clone(), app.clone());
-    env.add_function("form_with", move |kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
+    let a = app.clone();
+    env.add_function("form_with", move |state: &State, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
         let model: Option<Value> = kwargs.get("model")?;
         let scope: Option<String> = kwargs.get("scope")?;
         let url: Option<String> = kwargs.get("url")?;
@@ -153,35 +191,35 @@ fn environment(app: Arc<AppState>, host: String, token: String, state: Arc<Mutex
             (None, Some(scope)) => (a.routes.path(&cruet::to_plural(scope), &[]).unwrap_or_default(), method.unwrap_or_else(|| "post".into())),
             (None, None) => return Err(TemplateError::new(ErrorKind::MissingArgument, "form_with needs `url` or `scope`")),
         };
-        s.lock().unwrap().form = Some((scope.unwrap_or_default(), model));
+        let request = ViewRequest::from_state(state)?;
+        request.state.lock().unwrap().form = Some((scope.unwrap_or_default(), model));
         let method = method.to_lowercase();
         let override_field = if method == "post" || method == "get" { String::new() } else { hidden("_method", &method) };
         let form_method = if method == "get" { "get" } else { "post" };
         Ok(safe(format!(
             "<form action=\"{}\" accept-charset=\"UTF-8\" method=\"{form_method}\"{attrs}>{override_field}{}",
             h(&url),
-            hidden("authenticity_token", &t)
+            hidden("authenticity_token", &request.token)
         )))
     });
 
-    let s = state.clone();
-    env.add_function("end_form", move || -> Value {
-        s.lock().unwrap().form = None;
-        safe("</form>".into())
+    env.add_function("end_form", |state: &State| -> std::result::Result<Value, TemplateError> {
+        ViewRequest::from_state(state)?.state.lock().unwrap().form = None;
+        Ok(safe("</form>".into()))
     });
 
     // Field helpers read the scope and model set by form_with.
-    let field = |state: &Arc<Mutex<ViewState>>, name: &str| -> std::result::Result<(String, String, Value), TemplateError> {
-        let guard = state.lock().unwrap();
+    let field = |state: &State, name: &str| -> std::result::Result<(String, String, Value), TemplateError> {
+        let request = ViewRequest::from_state(state)?;
+        let guard = request.state.lock().unwrap();
         let (scope, model) = guard.form.clone().ok_or_else(|| TemplateError::new(ErrorKind::InvalidOperation, "form field helper used outside form_with"))?;
         let value = model.get_attr(name).unwrap_or(Value::UNDEFINED);
         let (input_name, id) = if scope.is_empty() { (name.to_string(), name.to_string()) } else { (format!("{scope}[{name}]"), format!("{scope}_{name}")) };
         Ok((input_name, id, value))
     };
 
-    let s = state.clone();
-    env.add_function("label", move |name: String, text: Option<String>, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
-        let (_, id, _) = field(&s, &name)?;
+    env.add_function("label", move |state: &State, name: String, text: Option<String>, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
+        let (_, id, _) = field(state, &name)?;
         let attrs = html_attrs(&kwargs, &[])?;
         let text = text.unwrap_or_else(|| crate::record::humanize(&name));
         Ok(safe(format!("<label for=\"{id}\"{attrs}>{}</label>", h(&text))))
@@ -198,9 +236,8 @@ fn environment(app: Arc<AppState>, host: String, token: String, state: Arc<Mutex
         ("url_field", "url"),
         ("telephone_field", "tel"),
     ] {
-        let s = state.clone();
-        env.add_function(helper, move |name: String, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
-            let (input_name, id, value) = field(&s, &name)?;
+        env.add_function(helper, move |state: &State, name: String, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
+            let (input_name, id, value) = field(state, &name)?;
             let attrs = html_attrs(&kwargs, &[])?;
             let value = if input_type != "password" && present(&value) {
                 let mut v = value.to_string();
@@ -215,17 +252,15 @@ fn environment(app: Arc<AppState>, host: String, token: String, state: Arc<Mutex
         });
     }
 
-    let s = state.clone();
-    env.add_function("text_area", move |name: String, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
-        let (input_name, id, value) = field(&s, &name)?;
+    env.add_function("text_area", move |state: &State, name: String, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
+        let (input_name, id, value) = field(state, &name)?;
         let attrs = html_attrs(&kwargs, &[])?;
         let value = if present(&value) { h(&value.to_string()) } else { String::new() };
         Ok(safe(format!("<textarea name=\"{}\" id=\"{id}\"{attrs}>\n{value}</textarea>", h(&input_name))))
     });
 
-    let s = state.clone();
-    env.add_function("check_box", move |name: String, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
-        let (input_name, id, value) = field(&s, &name)?;
+    env.add_function("check_box", move |state: &State, name: String, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
+        let (input_name, id, value) = field(state, &name)?;
         let attrs = html_attrs(&kwargs, &[])?;
         let checked = if value.is_true() { " checked" } else { "" };
         Ok(safe(format!(
@@ -234,11 +269,11 @@ fn environment(app: Arc<AppState>, host: String, token: String, state: Arc<Mutex
         )))
     });
 
-    let s = state.clone();
-    env.add_function("submit", move |text: Option<String>, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
+    env.add_function("submit", |state: &State, text: Option<String>, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
         let attrs = html_attrs(&kwargs, &[])?;
+        let request = ViewRequest::from_state(state)?;
         let text = text.unwrap_or_else(|| {
-            let guard = s.lock().unwrap();
+            let guard = request.state.lock().unwrap();
             match &guard.form {
                 Some((scope, model)) => {
                     let verb = if model.get_attr("id").map(|v| v.is_true()).unwrap_or(false) { "Update" } else { "Create" };
@@ -250,22 +285,22 @@ fn environment(app: Arc<AppState>, host: String, token: String, state: Arc<Mutex
         Ok(safe(format!("<input type=\"submit\" name=\"commit\" value=\"{0}\" data-disable-with=\"{0}\"{attrs}>", h(&text))))
     });
 
-    let t = token.clone();
-    env.add_function("csrf_meta_tags", move || -> Value {
-        safe(format!("<meta name=\"csrf-param\" content=\"authenticity_token\">\n    <meta name=\"csrf-token\" content=\"{}\">", h(&t)))
+    env.add_function("csrf_meta_tags", |state: &State| -> std::result::Result<Value, TemplateError> {
+        let token = &ViewRequest::from_state(state)?.token;
+        Ok(safe(format!("<meta name=\"csrf-param\" content=\"authenticity_token\">\n    <meta name=\"csrf-token\" content=\"{}\">", h(token))))
     });
 
     // content_for("title", "Posts") stores; content_for("title") reads.
-    let s = state.clone();
-    env.add_function("content_for", move |name: String, value: Option<Value>| -> Value {
-        let mut guard = s.lock().unwrap();
-        match value {
+    env.add_function("content_for", |state: &State, name: String, value: Option<Value>| -> std::result::Result<Value, TemplateError> {
+        let request = ViewRequest::from_state(state)?;
+        let mut guard = request.state.lock().unwrap();
+        Ok(match value {
             Some(v) => {
                 guard.content_for.entry(name).or_default().push_str(&h_value(&v));
                 Value::from("")
             }
             None => guard.content_for.get(&name).cloned().map(safe).unwrap_or(Value::UNDEFINED),
-        }
+        })
     });
 
     env.add_function("pluralize", |count: i64, singular: String, plural: Option<String>| -> String {
@@ -289,12 +324,12 @@ fn environment(app: Arc<AppState>, host: String, token: String, state: Arc<Mutex
 /// Renders a template inside the application layout. Returns the HTML and
 /// the "Rendered ..." log lines for partials.
 pub(crate) fn render_page(ctx: &mut Ctx, template: &str, locals: Value) -> Result<(String, Vec<String>)> {
-    let state = Arc::new(Mutex::new(ViewState::default()));
     let token = if ctx.app.api_only { String::new() } else { ctx.csrf_token() };
     let host = format!("http://{}", ctx.request.header("host").unwrap_or("localhost"));
-    let env = environment(ctx.app.clone(), host, token, state);
+    let env = environment(&ctx.app);
 
     let mut vars: BTreeMap<String, Value> = BTreeMap::new();
+    vars.insert(VIEW_REQUEST.into(), ViewRequest::value(host, token));
     vars.insert("flash".into(), Value::from_serialize(&ctx.flash_now));
     for key in ["notice", "alert"] {
         if let Some(message) = ctx.flash_now.get(key) {
@@ -331,8 +366,9 @@ pub(crate) fn render_mail(template: &str, format: &str, locals: &Value) -> Resul
         return Ok(None);
     }
     let host = format!("http://{}", app.default_host);
-    let env = environment(app.clone(), host, String::new(), Arc::new(Mutex::new(ViewState::default())));
+    let env = environment(&app);
     let mut vars: BTreeMap<String, Value> = BTreeMap::new();
+    vars.insert(VIEW_REQUEST.into(), ViewRequest::value(host, String::new()));
     if let Ok(keys) = locals.try_iter() {
         for key in keys {
             vars.insert(key.to_string(), locals.get_item(&key).unwrap_or(Value::UNDEFINED));
