@@ -159,12 +159,12 @@ fn associations_and_includes() {
     let profiles = Profile::query().includes(Profile::USER).load_included().unwrap();
     assert_eq!(profiles[0].one(Profile::USER).unwrap().name, "Ada");
 
-    // polymorphic belongs_to: 1 query for notes + 1 per named target type
+    // polymorphic belongs_to: 1 query for notes + 1 per target type present
     let targets: [(&str, i64); 4] = [("Post", posts[0].id), ("Tag", rails.id), ("User", ada.id), ("Post", 9999)];
     for (type_name, id) in targets {
         Note::create(&p(&[("notable_type", type_name), ("notable_id", &id.to_string())])).unwrap();
     }
-    let notes = assert_queries_count(3, || Note::query().order("id").includes(Note::NOTABLE.of::<Post>().of::<Tag>()).load_included().unwrap());
+    let notes = assert_queries_count(3, || Note::query().order("id").includes(Note::NOTABLE.of::<Post>().of::<Tag>().of::<Profile>()).load_included().unwrap());
     assert_eq!(notes[0].polymorphic::<Post>(Note::NOTABLE).unwrap().title, "One");
     assert!(notes[0].polymorphic::<Tag>(Note::NOTABLE).is_none());
     assert_eq!(notes[1].polymorphic::<Tag>(Note::NOTABLE).unwrap().name, "rails");

@@ -16,6 +16,7 @@ use std::ops::Deref;
 
 use serde::{Serialize, Serializer};
 
+use crate::db::quote_ident;
 use crate::error::{Error, Result};
 use crate::record::{Model, Relation};
 
@@ -161,7 +162,10 @@ fn load_targets<T: Model + Send + Sync + 'static>(keys: &[Option<i64>]) -> Resul
     let mut wanted: Vec<i64> = keys.iter().flatten().copied().collect();
     wanted.sort_unstable();
     wanted.dedup();
-    let column = format!("\"{}\".\"id\"", T::TABLE);
+    if wanted.is_empty() {
+        return Ok(keys.iter().map(|_| None).collect());
+    }
+    let column = format!("{}.{}", quote_ident(T::TABLE), quote_ident("id"));
     let found: HashMap<i64, T> = Relation::<T>::new().where_in_expr(&column, &wanted).load_pairs(&column)?.into_iter().collect();
     Ok(keys.iter().map(|k| k.map(|k| one_slot(found.get(&k).cloned()))).collect())
 }
