@@ -123,6 +123,9 @@ fn associations_and_includes() {
     assert_eq!(Post::query().where_in("id", &[posts[0].id, posts[2].id]).count().unwrap(), 2);
     assert_eq!(Post::query().where_in("id", &[]).count().unwrap(), 0);
 
+    // a column name can't break out of its quotes
+    assert!(User::where_eq("name\" = \"name\" OR \"name", "nobody").count().is_err());
+
     // includes: 1 query for posts + 1 per association, however many posts
     let loaded =
         assert_queries_count(4, || Post::query().order("id").includes(Post::COMMENTS).includes(Post::TAGS).includes(Post::USER).load_included().unwrap());

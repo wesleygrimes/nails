@@ -12,7 +12,7 @@ use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use postgres::types::{FromSql, IsNull, ToSql, Type, to_sql_checked};
 use postgres::{Client, NoTls, Statement};
 
-use super::{FromValue, Row, Value};
+use super::{FromValue, Row, Value, quote_ident};
 use crate::error::{Error, Result};
 
 type BoxError = Box<dyn std::error::Error + Sync + Send>;
@@ -331,10 +331,6 @@ fn with_maintenance<T>(conninfo: &str, f: impl FnOnce(&mut Client, &str, bool) -
     let mut client = admin.connect(NoTls).map_err(error)?;
     let exists = !client.query("SELECT 1 FROM pg_database WHERE datname = $1", &[&name]).map_err(error)?.is_empty();
     f(&mut client, &name, exists)
-}
-
-fn quote_ident(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 /// `CREATE DATABASE`, unless it exists. Returns whether it was created.

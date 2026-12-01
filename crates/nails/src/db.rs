@@ -180,6 +180,12 @@ impl FromValue for Vec<u8> {
     }
 }
 
+/// Quotes an SQL identifier, doubling any `"` inside it so it can't end
+/// the identifier early.
+pub(crate) fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
 /// How timestamps are written as text (SQLite): what rusqlite used, so
 /// existing databases and string comparisons keep working.
 pub(crate) fn format_datetime(t: &NaiveDateTime) -> String {

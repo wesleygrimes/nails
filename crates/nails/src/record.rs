@@ -15,7 +15,7 @@ use serde::{Serialize, Serializer};
 
 use crate::DateTime;
 use crate::assoc::{Loaded, Preload};
-use crate::db::{Config, Connection, Row, ToValue, Value};
+use crate::db::{Config, Connection, Row, ToValue, Value, quote_ident};
 use crate::error::{Error, Result};
 use crate::params::Params;
 
@@ -466,7 +466,7 @@ impl<M: Model> Relation<M> {
     }
 
     pub fn where_eq(mut self, column: &str, value: impl ToValue) -> Self {
-        self.wheres.push(format!("\"{}\".\"{column}\" = ?", M::TABLE));
+        self.wheres.push(format!("{}.{} = ?", quote_ident(M::TABLE), quote_ident(column)));
         self.binds.push((column.to_string(), value.to_value()));
         self
     }
@@ -520,7 +520,7 @@ impl<M: Model> Relation<M> {
 
     /// `Post.where(id: [1, 2, 3])` is `Post::query().where_in("id", &[1, 2, 3])`.
     pub fn where_in(self, column: &str, ids: &[i64]) -> Self {
-        let expr = format!("\"{}\".\"{column}\"", M::TABLE);
+        let expr = format!("{}.{}", quote_ident(M::TABLE), quote_ident(column));
         self.where_in_expr(&expr, ids)
     }
 
