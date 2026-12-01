@@ -5,10 +5,11 @@
 //! `Integer` bound to an `int4` column goes out as an `i32`, and so on).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use hashlink::LruCache;
+use postgres::error::SqlState;
 use postgres::types::{FromSql, IsNull, ToSql, Type, to_sql_checked};
 use postgres::{Client, Statement};
 
@@ -19,10 +20,14 @@ mod tls;
 
 type BoxError = Box<dyn std::error::Error + Sync + Send>;
 
+/// Prepared statements kept per connection, like Rails' `statement_limit`.
+/// Dropping an evicted `Statement` closes it on the server.
+const STATEMENT_LIMIT: usize = 1000;
+
 pub(super) struct Postgres {
     /// Always `Some` until dropped.
     client: RefCell<Option<Client>>,
-    statements: RefCell<HashMap<String, Statement>>,
+    statements: RefCell<LruCache<String, Statement>>,
 }
 
 /// Closes clients on a plain thread. Connections live in thread-locals, and
@@ -61,10 +66,17 @@ impl Drop for Postgres {
 
 pub(super) fn error(e: postgres::Error) -> Error {
     match e.as_db_error() {
-        Some(db) => Error::Database(match db.detail() {
-            Some(detail) => format!("{}: {} ({detail})", db.severity(), db.message()),
-            None => format!("{}: {}", db.severity(), db.message()),
-        }),
+        Some(db) => {
+            let message = match db.detail() {
+                Some(detail) => format!("{}: {} ({detail})", db.severity(), db.message()),
+                None => format!("{}: {}", db.severity(), db.message()),
+            };
+            match *db.code() {
+                SqlState::UNIQUE_VIOLATION => Error::RecordNotUnique(message),
+                SqlState::FOREIGN_KEY_VIOLATION => Error::InvalidForeignKey(message),
+                _ => Error::Database(message),
+            }
+        }
         None => Error::Database(match std::error::Error::source(&e) {
             Some(cause) => format!("{e}: {cause}"),
             None => e.to_string(),
@@ -72,32 +84,57 @@ pub(super) fn error(e: postgres::Error) -> Error {
     }
 }
 
-/// Rewrites `?` placeholders as `$1`, `$2`, ... outside quotes.
+/// Rewrites `?` placeholders as `$1`, `$2`, ... outside quotes, comments
+/// and dollar-quoted strings. `?|` and `?&` stay jsonb operators, and `??`
+/// is a literal `?` (for the jsonb `?` operator).
 pub(super) fn number_placeholders(sql: &str) -> String {
     let mut out = String::with_capacity(sql.len() + 8);
     let mut n = 0;
-    let mut quote: Option<char> = None;
-    for ch in sql.chars() {
-        match (quote, ch) {
-            (None, '\'' | '"') => quote = Some(ch),
-            (Some(q), c) if c == q => quote = None,
-            (None, '?') => {
-                n += 1;
-                out.push_str(&format!("${n}"));
+    let mut rest = sql;
+    while let Some(ch) = rest.chars().next() {
+        let len = match ch {
+            '\'' | '"' => rest[1..].find(ch).map_or(rest.len(), |i| i + 2),
+            '-' if rest.starts_with("--") => rest.find('\n').unwrap_or(rest.len()),
+            '/' if rest.starts_with("/*") => rest.find("*/").map_or(rest.len(), |i| i + 2),
+            '$' if !out.ends_with(is_ident_char) => match dollar_tag(rest) {
+                Some(tag) => rest[tag.len()..].find(tag).map_or(rest.len(), |i| i + 2 * tag.len()),
+                None => 1,
+            },
+            '?' if rest.starts_with("?|") || rest.starts_with("?&") => 2,
+            '?' => {
+                if rest.starts_with("??") {
+                    out.push('?');
+                    rest = &rest[2..];
+                } else {
+                    n += 1;
+                    out.push_str(&format!("${n}"));
+                    rest = &rest[1..];
+                }
                 continue;
             }
-            _ => {}
-        }
-        out.push(ch);
+            _ => ch.len_utf8(),
+        };
+        out.push_str(&rest[..len]);
+        rest = &rest[len..];
     }
     out
+}
+
+fn is_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// The `$tag$` (or `$$`) opening a dollar-quoted string at the start of `s`.
+fn dollar_tag(s: &str) -> Option<&str> {
+    let end = s[1..].find(|c| !is_ident_char(c))? + 1;
+    (s[end..].starts_with('$') && !s[1..].starts_with(|c: char| c.is_ascii_digit())).then(|| &s[..=end])
 }
 
 impl Postgres {
     pub(super) fn connect(conninfo: &str) -> Result<Self> {
         let (config, tls) = tls::config(conninfo)?;
         let client = config.connect(tls).map_err(error)?;
-        Ok(Self { client: RefCell::new(Some(client)), statements: RefCell::default() })
+        Ok(Self { client: RefCell::new(Some(client)), statements: RefCell::new(LruCache::new(STATEMENT_LIMIT)) })
     }
 
     fn client(&self) -> std::cell::RefMut<'_, Client> {
@@ -109,7 +146,7 @@ impl Postgres {
     }
 
     fn statement(&self, sql: &str) -> Result<Statement> {
-        if let Some(statement) = self.statements.borrow().get(sql) {
+        if let Some(statement) = self.statements.borrow_mut().get(sql) {
             return Ok(statement.clone());
         }
         let statement = self.client().prepare(&number_placeholders(sql)).map_err(error)?;
@@ -371,6 +408,15 @@ mod tests {
     #[test]
     fn numbers_placeholders_outside_quotes() {
         assert_eq!(number_placeholders("SELECT ? WHERE a = '?' AND \"b?\" = ?"), "SELECT $1 WHERE a = '?' AND \"b?\" = $2");
+    }
+
+    #[test]
+    fn leaves_comments_dollar_quotes_and_jsonb_operators_alone() {
+        assert_eq!(number_placeholders("SELECT ? -- why?\nFROM t /* a? b */ WHERE x = ?"), "SELECT $1 -- why?\nFROM t /* a? b */ WHERE x = $2");
+        assert_eq!(number_placeholders("SELECT $$ ? $$, $fn$ $$ ? $fn$, ?"), "SELECT $$ ? $$, $fn$ $$ ? $fn$, $1");
+        assert_eq!(number_placeholders("SELECT a$b, ? WHERE c$d = ?"), "SELECT a$b, $1 WHERE c$d = $2");
+        assert_eq!(number_placeholders("WHERE tags ?| ? AND tags ?& ? AND tags ?? ?"), "WHERE tags ?| $1 AND tags ?& $2 AND tags ? $3");
+        assert_eq!(number_placeholders("SELECT 'it''s?', ? -- ?"), "SELECT 'it''s?', $1 -- ?");
     }
 
     #[test]

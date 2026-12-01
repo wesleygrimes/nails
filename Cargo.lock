@@ -1086,6 +1086,7 @@ dependencies = [
  "cruet",
  "form_urlencoded",
  "futures-util",
+ "hashlink",
  "hex",
  "hmac",
  "http-body-util",

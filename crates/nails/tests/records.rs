@@ -194,6 +194,13 @@ fn active_record() {
     assert_eq!(first.lock_version, 2);
     first.destroy().unwrap();
 
+    // constraint violations come back typed, like RecordNotUnique / InvalidForeignKey
+    with_connection(|c| c.execute("CREATE UNIQUE INDEX index_events_on_seats ON events (seats)", &[])).unwrap();
+    let duplicate = with_connection(|c| c.execute("INSERT INTO events (seats) VALUES (20)", &[]));
+    assert!(matches!(duplicate, Err(Error::RecordNotUnique(_))), "{duplicate:?}");
+    let orphan = with_connection(|c| c.execute("INSERT INTO comments (post_id, created_at, updated_at) VALUES (999, '', '')", &[]));
+    assert!(matches!(orphan, Err(Error::InvalidForeignKey(_))), "{orphan:?}");
+
     // has_many build/create stamps the foreign key; belongs_to reads back
     let comment = post.comments().create(&params(&[("body", "First!")])).unwrap();
     assert_eq!(comment.post_id, post.id);

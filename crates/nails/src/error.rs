@@ -27,6 +27,10 @@ pub enum Error {
     IrreversibleOrder(String),
     /// `ActionController::Redirecting::UnsafeRedirectError` -> 500
     UnsafeRedirect(String),
+    /// `ActiveRecord::RecordNotUnique` -> 500: a unique index rejected the write.
+    RecordNotUnique(String),
+    /// `ActiveRecord::InvalidForeignKey` -> 500: a foreign key rejected the write.
+    InvalidForeignKey(String),
     /// A database error (`ActiveRecord::StatementInvalid`), as the driver reported it.
     Database(String),
     Template(minijinja::Error),
@@ -58,6 +62,8 @@ impl Error {
             Error::UnknownAttributeReference(_) => "ActiveRecord::UnknownAttributeReference",
             Error::IrreversibleOrder(_) => "ActiveRecord::IrreversibleOrderError",
             Error::UnsafeRedirect(_) => "ActionController::Redirecting::UnsafeRedirectError",
+            Error::RecordNotUnique(_) => "ActiveRecord::RecordNotUnique",
+            Error::InvalidForeignKey(_) => "ActiveRecord::InvalidForeignKey",
             Error::Database(_) => "ActiveRecord::StatementInvalid",
             Error::Template(_) => "ActionView::Template::Error",
             Error::Other(_) => "RuntimeError",
@@ -78,7 +84,7 @@ impl fmt::Display for Error {
             Error::RecordInvalid(e) => write!(f, "Validation failed: {}", e.full_messages().join(", ")),
             Error::InvalidAuthenticityToken => f.write_str("Can't verify CSRF token authenticity."),
             Error::UnsafeRedirect(to) => write!(f, "Unsafe redirect to {to:?}, use redirect_to_external to redirect anyway."),
-            Error::Database(e) => write!(f, "{e}"),
+            Error::RecordNotUnique(e) | Error::InvalidForeignKey(e) | Error::Database(e) => write!(f, "{e}"),
             Error::Template(e) => write!(f, "{e:#}"),
         }
     }

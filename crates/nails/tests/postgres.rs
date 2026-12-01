@@ -154,7 +154,23 @@ fn postgres() {
     let raw = with_connection(|c| {
         c.execute("INSERT INTO posts (title, created_at, updated_at) VALUES (?, ?, ?)", &["Hello".to_value(), nails::now().to_value(), nails::now().to_value()])
     });
-    assert!(matches!(raw, Err(Error::Database(ref m)) if m.contains("unique")), "{raw:?}");
+    assert!(matches!(raw, Err(Error::RecordNotUnique(ref m)) if m.contains("unique")), "{raw:?}");
+    let orphan = with_connection(|c| {
+        c.execute(
+            "INSERT INTO comments (post_id, created_at, updated_at) VALUES (?, ?, ?)",
+            &[999_999.to_value(), nails::now().to_value(), nails::now().to_value()],
+        )
+    });
+    assert!(matches!(orphan, Err(Error::InvalidForeignKey(_))), "{orphan:?}");
+
+    // The statement cache keeps the 1000 most recent, closing the rest on the server.
+    let prepared = with_connection(|c| {
+        for i in 0..1010 {
+            c.query(&format!("SELECT {i}"), &[])?;
+        }
+        c.query_row::<i64>("SELECT COUNT(*) FROM pg_prepared_statements", &[])
+    });
+    assert_eq!(prepared.unwrap(), 1000);
 
     // Updates and associations.
     post.update(&params(&[("views", "8")])).unwrap();
