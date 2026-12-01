@@ -309,6 +309,53 @@ pub mod scaffold {
 // }
 "##;
 
+    pub const SCAFFOLD_SYSTEM_TEST: &str = r##"use crate::application_system_test_case::*;
+
+fn setup() -> (SystemTest, __CLASS__) {
+    (browser(), fixture::<__CLASS__>("one"))
+}
+
+#[test]
+fn visiting_the_index() {
+    let (t, _) = setup();
+    t.visit(&t.path("__PLURAL__"));
+    t.assert_selector_with_text("h1", "__HUMAN_PLURAL__");
+}
+
+#[test]
+fn should_create___SINGULAR__() {
+    let (t, __SINGULAR__) = setup();
+    t.visit(&t.path("__PLURAL__"));
+    t.click_on("New __HUMAN_LOWER__");
+
+__FIELDS__    t.click_on("Create __HUMAN__");
+
+    t.assert_text("__HUMAN__ was successfully created");
+    t.click_on("Back to __HUMAN_PLURAL_LOWER__");
+}
+
+#[test]
+fn should_update___SINGULAR__() {
+    let (t, __SINGULAR__) = setup();
+    t.visit(&t.path_for("__SINGULAR__", &__SINGULAR__));
+    t.click_on("Edit this __HUMAN_LOWER__");
+
+__FIELDS__    t.click_on("Update __HUMAN__");
+
+    t.assert_text("__HUMAN__ was successfully updated");
+    t.click_on("Back to __HUMAN_PLURAL_LOWER__");
+}
+
+#[test]
+fn should_destroy___SINGULAR__() {
+    let (t, __SINGULAR__) = setup();
+    t.visit(&t.path_for("__SINGULAR__", &__SINGULAR__));
+    t.click_on("Destroy this __HUMAN_LOWER__");
+
+    t.assert_text("__HUMAN__ was successfully destroyed");
+}
+"##;
+
     pub const MODEL: &str = r##"use nails::prelude::*;
 
 // Every model is in scope, like Rails autoloading.

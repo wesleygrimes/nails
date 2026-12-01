@@ -242,7 +242,7 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
             let value = if input_type != "password" && present(&value) {
                 let mut v = value.to_string();
                 if input_type == "datetime-local" {
-                    v.truncate(19);
+                    v.truncate(16);
                 }
                 format!(" value=\"{}\"", h(&v))
             } else {

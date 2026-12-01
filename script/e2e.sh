@@ -41,3 +41,7 @@ fi
 "$nails" db:migrate
 "$nails" test
 "$nails" runner 'Post::count()?'
+# System tests need Chrome; here they only have to compile.
+if [[ -f test/system/main.rs ]]; then
+  cargo test --quiet --test system --no-run
+fi

@@ -179,10 +179,26 @@ impl Field {
         }
     }
 
+    /// Filling in the field's form input from `record` in a generated system
+    /// test, like Rails' `fill_in "Title", with: @post.title`.
+    fn system_test_step(&self, record: &str) -> String {
+        let label = cruet::to_sentence_case(&self.name);
+        if self.kind == "boolean" {
+            return format!("    if {record}.{} {{\n        t.check({label:?});\n    }}\n", self.column());
+        }
+        let value = match self.kind.as_str() {
+            // datetime-local inputs take minutes, like Capybara sets them.
+            "datetime" | "timestamp" => format!("{record}.{}.map(|v| v.format(\"%Y-%m-%dT%H:%M\").to_string()).unwrap_or_default()", self.column()),
+            _ => self.test_param(record),
+        };
+        let value = value.strip_suffix(".clone()").unwrap_or(&value);
+        format!("    t.fill_in({label:?}, &{value});\n")
+    }
+
     fn form_helper(&self) -> &'static str {
         match self.kind.as_str() {
             "text" => "text_area",
-            "integer" | "float" | "decimal" => "number_field",
+            "integer" => "number_field",
             "boolean" => "check_box",
             "date" => "date_field",
             "datetime" | "timestamp" => "datetime_field",
@@ -400,7 +416,15 @@ fn scaffold(root: &Path, name: &str, args: &[String]) -> Result<(), String> {
     create_file(root, &format!("{views}/show.json.jinja"), &n.fill(t::SHOW_JSON))?;
     create_file(root, &format!("{views}/_{}.json.jinja", n.singular), &n.fill(t::PARTIAL_JSON).replace("__ATTRIBUTES__", &json_attributes))?;
     create_file(root, &format!("{views}/_{}.html.jinja", n.singular), &n.fill(t::PARTIAL).replace("__ATTRIBUTES__", &format!("{}\n", attributes.trim_end())))?;
-    Ok(())
+
+    println!("      \x1b[1;32minvoke\x1b[0m  system_test");
+    ensure_system_test_setup(root)?;
+    let mut sorted: Vec<&Field> = fields.iter().collect();
+    sorted.sort_by_key(|f| f.column());
+    let steps: String = sorted.iter().map(|f| f.system_test_step(&n.singular)).collect();
+    let steps = if steps.is_empty() { steps } else { format!("{steps}\n") };
+    create_file(root, &format!("test/system/{}_test.rs", n.plural), &n.fill(t::SCAFFOLD_SYSTEM_TEST).replace("__FIELDS__", &steps))?;
+    append_line(root, "test/system/main.rs", &format!("mod {}_test;", n.plural))
 }
 
 fn migration(root: &Path, name: &str, args: &[String]) -> Result<(), String> {
@@ -529,9 +553,18 @@ fn mailer(root: &Path, name: &str, actions: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `rails g system_test users`. The first one also sets up test/system and
-/// turns on nails' `system-tests` feature for the app's tests.
+/// `rails g system_test users`.
 fn system_test(root: &Path, name: &str) -> Result<(), String> {
+    ensure_system_test_setup(root)?;
+    let n = Names::new(name);
+    let file = format!("{}_test", cruet::to_snake_case(name));
+    create_file(root, &format!("test/system/{file}.rs"), &n.fill(t::SYSTEM_TEST))?;
+    append_line(root, "test/system/main.rs", &format!("mod {file};"))
+}
+
+/// The first system test sets up test/system and turns on nails'
+/// `system-tests` feature for the app's tests.
+fn ensure_system_test_setup(root: &Path) -> Result<(), String> {
     ensure_test_setup(root)?;
     let app = crate::package_name(root)?;
     let cargo_path = root.join("Cargo.toml");
@@ -561,10 +594,7 @@ fn system_test(root: &Path, name: &str) -> Result<(), String> {
         create_file(root, "test/system/main.rs", a::SYSTEM_TEST_MAIN)?;
         create_file(root, "test/system/application_system_test_case.rs", &a::APPLICATION_SYSTEM_TEST_CASE.replace("__APP__", &app))?;
     }
-    let n = Names::new(name);
-    let file = format!("{}_test", cruet::to_snake_case(name));
-    create_file(root, &format!("test/system/{file}.rs"), &n.fill(t::SYSTEM_TEST))?;
-    append_line(root, "test/system/main.rs", &format!("mod {file};"))
+    Ok(())
 }
 
 /// `rails generate authentication`: users with `has_secure_password`,
