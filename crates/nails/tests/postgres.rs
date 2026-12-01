@@ -8,7 +8,7 @@
 //! connection config is process-global.
 #![cfg(feature = "postgres")]
 
-use nails::db::{Config, Dialect, ToValue};
+use nails::db::{Config, Dialect, ToValue, Value};
 use nails::migration::{self, Migration, Schema};
 use nails::prelude::*;
 use nails::record::with_connection;
@@ -204,6 +204,18 @@ fn postgres() {
     let minute = std::time::Duration::from_secs(60);
     assert_eq!(nails::rate_limit::hit("sessions#create:1.2.3.4", minute).unwrap(), 1);
     assert_eq!(nails::rate_limit::hit("sessions#create:1.2.3.4", minute).unwrap(), 2);
+
+    // Clearing finished jobs keeps recent and failed ones.
+    nails::jobs::clear_finished().unwrap();
+    let old = (nails::now() - std::time::Duration::from_secs(2 * 86_400)).to_value();
+    let now = nails::now().to_value();
+    for (finished, failed) in [(&old, &Value::Null), (&now, &Value::Null), (&Value::Null, &old)] {
+        let sql = "INSERT INTO nails_jobs (queue, class_name, arguments, scheduled_at, finished_at, failed_at, created_at) VALUES ('default', 'CountJob', '{}', ?, ?, ?, ?)";
+        with_connection(|c| c.execute(sql, &[old.clone(), finished.clone(), failed.clone(), old.clone()])).unwrap();
+    }
+    assert_eq!(nails::jobs::clear_finished().unwrap(), 1);
+    let left: i64 = with_connection(|c| c.query_row("SELECT COUNT(*) FROM nails_jobs", &[])).unwrap();
+    assert_eq!(left, 2);
 
     // Rollback and the schema dump.
     migration::rollback(&migrations(), 1).unwrap();
