@@ -34,12 +34,23 @@ pub struct AppState {
     /// Derived from `secret_key_base`, like Rails' key generator.
     cookie_encryption_key: [u8; 32],
     cookie_signing_key: [u8; 32],
+    /// For `generates_token_for`. Derived on first use when the command
+    /// didn't need `secret_key_base` at boot.
+    token_key: OnceLock<[u8; 32]>,
 }
 
 impl AppState {
     fn session_cookie_name(&self) -> String {
         format!("_{}_session", self.name)
     }
+
+    pub(crate) fn token_key(&self) -> [u8; 32] {
+        *self.token_key.get_or_init(|| token_key(&secret_key_base(&self.root, &self.env)))
+    }
+}
+
+fn token_key(secret: &[u8]) -> [u8; 32] {
+    crate::credentials::derive_key(secret, "generates_token_for")
 }
 
 fn cookie_keys(secret: &[u8]) -> ([u8; 32], [u8; 32]) {
@@ -162,6 +173,7 @@ impl Application {
             name: self.name.clone(),
             cookie_encryption_key: cookie_keys(b"test-secret").0,
             cookie_signing_key: cookie_keys(b"test-secret").1,
+            token_key: OnceLock::from(token_key(b"test-secret")),
             root,
             env: "test".into(),
             routes: self.routes,
@@ -196,6 +208,7 @@ impl Application {
             name: self.name.clone(),
             cookie_encryption_key,
             cookie_signing_key,
+            token_key: if serving { OnceLock::from(token_key(&secret)) } else { OnceLock::new() },
             root,
             env,
             routes: std::mem::take(&mut self.routes),
@@ -846,6 +859,7 @@ mod tests {
             force_ssl: false,
             cookie_encryption_key,
             cookie_signing_key,
+            token_key: OnceLock::from(token_key(b"secret")),
         }
     }
 

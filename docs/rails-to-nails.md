@@ -16,6 +16,8 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | `Post.where(id: [1, 2])`, `joins(...)` | `.where_in("id", &[1, 2])`, `.joins("INNER JOIN ...")` |
 | `Post.where(...).ids`, `delete_all`, `destroy_all` | same names on `Relation` |
 | `has_secure_password` | `#[nails(has_secure_password)]` with `password_digest` and `#[nails(skip)]` `password`/`password_confirmation` fields → `user.authenticate(pw)`, `User::authenticate_by("email_address", email, pw)?` |
+| `user.password_reset_token`, `User.find_by_password_reset_token(token)` | `user.password_reset_token()`, `User::find_by_password_reset_token(&token)?` (15 minutes, void once the password changes) |
+| `generates_token_for :purpose, expires_in: ... { value }` | `impl GeneratesTokenFor for User { fn token_definition(&self, purpose) -> Option<(Duration, String)> }` → `user.generate_token_for("purpose")`, `User::find_by_token_for("purpose", &token)?` |
 | `before_save :set_slug` | `#[nails(callbacks)]` + `impl Callbacks { fn before_save }` |
 | `ActiveRecord::Base.transaction { }` | `nails::transaction(\|\| { ... })` (nests via savepoints) |
 | `ActiveRecord::Base.connection.select_all(sql)` | `nails::record::with_connection(\|c\| c.query(sql, &[id.to_value()]))` |
@@ -97,7 +99,7 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | `bin/rails server` (code reloading) | `nails server`: rebuilds and restarts on `.rs` changes; compile errors show in the browser |
 | `bin/rails db:migrate`, `routes`, `s` | `nails db:migrate`, `nails routes`, `nails s` |
 | `bin/rails runner "Post.count"` | `nails runner 'Post::count()?'` |
-| `bin/rails generate authentication` | `nails g authentication`, then `require_authentication(c)` in a controller's `before_action` and `Current::user(c)` (no password resets yet) |
+| `bin/rails generate authentication` | `nails g authentication`, then `require_authentication(c)` in a controller's `before_action` and `Current::user(c)`; includes emailed password resets at `/passwords/new` |
 | `bin/rails generate script backfill` | `nails g script backfill` → `nails runner script/backfill.rs` |
 | `bin/rails console` | `nails console` (one line at a time; `let` variables carry over when they're records, `Vec`s or `Option`s of records, or serde values; others are dropped after their line) |
 | `bin/rails dbconsole` | `nails dbconsole` (psql or sqlite3) |

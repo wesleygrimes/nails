@@ -1063,6 +1063,10 @@ impl Controller for SessionsController {
     {{ submit("Sign in") }}
   </div>
 {{ end_form() }}
+
+<br>
+
+{{ link_to("Forgot password?", new_password_path()) }}
 "##;
 
     pub const USERS_FIXTURE: &str = r##"# Every fixture user signs in with the password "password".
@@ -1153,6 +1157,212 @@ fn should_require_sign_in_to_sign_out() {
     let mut t = app();
     t.delete(&t.path("session"));
     t.assert_redirected_to(&t.path("new_session"));
+}
+"##;
+
+    pub const PASSWORDS_CONTROLLER: &str = r##"use nails::prelude::*;
+
+use crate::app::controllers::authentication::*;
+use crate::app::mailers::PasswordsMailer;
+use crate::app::models::User;
+
+pub struct PasswordsController;
+
+impl Controller for PasswordsController {
+    fn before_action(c: &mut Ctx) -> Result<Option<Response>> {
+        allow_unauthenticated_access(c)
+    }
+
+    // GET /passwords/new
+    fn new(c: &mut Ctx) -> Result<Response> {
+        c.render(context! {})
+    }
+
+    // POST /passwords
+    fn create(c: &mut Ctx) -> Result<Response> {
+        let email_address = User::normalize_email_address(c.params().get("email_address").unwrap_or_default());
+        if let Some(user) = User::find_by("email_address", email_address)? {
+            PasswordsMailer::reset(&user).deliver_later()?;
+        }
+        c.flash("notice", "Password reset instructions sent (if user with that email address exists).");
+        c.redirect_to(c.path("new_session"))
+    }
+
+    // GET /passwords/:token/edit
+    fn edit(c: &mut Ctx) -> Result<Response> {
+        let token = c.params().get("id").unwrap_or_default().to_string();
+        if User::find_by_password_reset_token(&token)?.is_none() {
+            return invalid_token(c);
+        }
+        c.render(context! { token })
+    }
+
+    // PATCH/PUT /passwords/:token
+    fn update(c: &mut Ctx) -> Result<Response> {
+        let token = c.params().get("id").unwrap_or_default().to_string();
+        let Some(mut user) = User::find_by_password_reset_token(&token)? else {
+            return invalid_token(c);
+        };
+        match user.update(&c.params().permit(&["password", "password_confirmation"])) {
+            Ok(()) => {
+                user.sessions().destroy_all()?;
+                c.flash("notice", "Password has been reset.");
+                c.redirect_to(c.path("new_session"))
+            }
+            Err(Error::RecordInvalid(_)) => {
+                c.flash("alert", "Passwords did not match.");
+                c.redirect_to(c.path_for("edit_password", &token))
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+fn invalid_token(c: &mut Ctx) -> Result<Response> {
+    c.flash("alert", "Password reset link is invalid or has expired.");
+    c.redirect_to(c.path("new_password"))
+}
+"##;
+
+    pub const NEW_PASSWORD: &str = r##"{{ content_for("title", "Forgot your password?") }}
+
+{% if alert %}<div style="color: red">{{ alert }}</div>{% endif %}
+
+<h1>Forgot your password?</h1>
+
+{{ form_with(url=passwords_path()) }}
+  <div>
+    {{ email_field("email_address", required=true, autofocus=true, autocomplete="username", placeholder="Enter your email address", value=params.email_address) }}
+  </div>
+
+  <div>
+    {{ submit("Email reset instructions") }}
+  </div>
+{{ end_form() }}
+"##;
+
+    pub const EDIT_PASSWORD: &str = r##"{{ content_for("title", "Update your password") }}
+
+{% if alert %}<div style="color: red">{{ alert }}</div>{% endif %}
+
+<h1>Update your password</h1>
+
+{{ form_with(url=password_path(token), method="put") }}
+  <div>
+    {{ password_field("password", required=true, autocomplete="new-password", placeholder="Enter new password", maxlength=72) }}
+  </div>
+
+  <div>
+    {{ password_field("password_confirmation", required=true, autocomplete="new-password", placeholder="Repeat new password", maxlength=72) }}
+  </div>
+
+  <div>
+    {{ submit("Save") }}
+  </div>
+{{ end_form() }}
+"##;
+
+    pub const PASSWORDS_MAILER: &str = r##"use nails::prelude::*;
+
+use crate::app::models::User;
+
+pub struct PasswordsMailer;
+
+impl PasswordsMailer {
+    pub fn reset(user: &User) -> Mail {
+        let token = user.password_reset_token();
+        Mail::new("passwords_mailer/reset").to(&user.email_address).subject("Reset your password").with(context! { token })
+    }
+}
+"##;
+
+    pub const RESET_HTML: &str = r##"<p>
+  You can reset your password within the next 15 minutes on
+  {{ link_to("this password reset page", edit_password_url(token)) }}.
+</p>
+"##;
+
+    pub const RESET_TEXT: &str = r##"You can reset your password within the next 15 minutes on this password reset page:
+{{ edit_password_url(token) }}
+"##;
+
+    pub const PASSWORDS_CONTROLLER_TEST: &str = r##"use crate::test_helper::*;
+
+fn reset_password(t: &mut IntegrationTest, token: &str, password: &str, confirmation: &str) {
+    t.put(&t.path_for("password", &token), &[("password", password.to_string()), ("password_confirmation", confirmation.to_string())]);
+}
+
+#[test]
+fn should_get_new() {
+    let mut t = app();
+    t.get(&t.path("new_password"));
+    t.assert_response("success");
+}
+
+#[test]
+fn should_email_reset_instructions() {
+    let mut t = app();
+    let user = fixture::<User>("one");
+    assert_enqueued_jobs(1, || {
+        t.post(&t.path("passwords"), &[("email_address", user.email_address.clone())]);
+    });
+    t.assert_redirected_to(&t.path("new_session"));
+
+    perform_enqueued_jobs();
+    let mail = deliveries().pop().expect("a reset email");
+    assert_eq!(mail.to, [user.email_address]);
+    assert_eq!(mail.subject, "Reset your password");
+    assert!(mail.text.unwrap().contains("/passwords/"));
+}
+
+#[test]
+fn should_respond_the_same_for_an_unknown_email_address() {
+    let mut t = app();
+    assert_enqueued_jobs(0, || {
+        t.post(&t.path("passwords"), &[("email_address", "missing@example.com".to_string())]);
+    });
+    t.assert_redirected_to(&t.path("new_session"));
+}
+
+#[test]
+fn should_get_edit_with_a_valid_token() {
+    let mut t = app();
+    let token = fixture::<User>("one").password_reset_token();
+    t.get(&t.path_for("edit_password", &token));
+    t.assert_response("success");
+}
+
+#[test]
+fn should_reject_an_invalid_token() {
+    let mut t = app();
+    t.get(&t.path_for("edit_password", &"invalid"));
+    t.assert_redirected_to(&t.path("new_password"));
+}
+
+#[test]
+fn should_reset_the_password_and_sign_out_everywhere() {
+    let mut t = app();
+    let user = fixture::<User>("one");
+    user.sessions().create(&Params::new()).unwrap();
+    let token = user.password_reset_token();
+
+    reset_password(&mut t, &token, "new password", "new password");
+    t.assert_redirected_to(&t.path("new_session"));
+    assert!(User::find(user.id).unwrap().authenticate("new password"));
+    assert_eq!(user.sessions().count().unwrap(), 0);
+
+    reset_password(&mut t, &token, "another password", "another password");
+    t.assert_redirected_to(&t.path("new_password"));
+}
+
+#[test]
+fn should_not_reset_with_mismatched_passwords() {
+    let mut t = app();
+    let user = fixture::<User>("one");
+    let token = user.password_reset_token();
+    reset_password(&mut t, &token, "new password", "different");
+    t.assert_redirected_to(&t.path_for("edit_password", &token));
+    assert!(User::find(user.id).unwrap().authenticate("password"));
 }
 "##;
 }

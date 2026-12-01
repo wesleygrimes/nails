@@ -16,7 +16,7 @@ Generators:
   mailer     NAME [action ...]       Mailer with HTML and text views
   script     NAME                    One-off script in script/ (nails runner script/NAME.rs)
   system_test NAME                   Browser test in test/system (nails test:system)
-  authentication                     User and Session models, sign-in and sign-out
+  authentication                     User and Session models, sign-in, sign-out and password resets
 
 Field types: string text integer float decimal boolean date datetime references";
 
@@ -519,13 +519,17 @@ fn job(root: &Path, name: &str) -> Result<(), String> {
     append_line(root, "app/jobs/mod.rs", &format!("pub use {file}::{class}Job;"))
 }
 
+fn ensure_mailers(root: &Path) -> Result<(), String> {
+    ensure_app_module(root, "mailers", crate::templates::app::MAILERS_MOD)?;
+    create_file(root, "app/views/layouts/mailer.html.jinja", crate::templates::app::MAILER_LAYOUT_HTML)?;
+    create_file(root, "app/views/layouts/mailer.text.jinja", crate::templates::app::MAILER_LAYOUT_TEXT)
+}
+
 fn mailer(root: &Path, name: &str, actions: &[String]) -> Result<(), String> {
     let base = cruet::to_snake_case(name.trim_end_matches("Mailer"));
     let class = cruet::to_pascal_case(&base);
     let file = format!("{base}_mailer");
-    ensure_app_module(root, "mailers", crate::templates::app::MAILERS_MOD)?;
-    create_file(root, "app/views/layouts/mailer.html.jinja", crate::templates::app::MAILER_LAYOUT_HTML)?;
-    create_file(root, "app/views/layouts/mailer.text.jinja", crate::templates::app::MAILER_LAYOUT_TEXT)?;
+    ensure_mailers(root)?;
 
     let mut fns = String::new();
     for action in actions {
@@ -598,8 +602,8 @@ fn ensure_system_test_setup(root: &Path) -> Result<(), String> {
 }
 
 /// `rails generate authentication`: users with `has_secure_password`,
-/// database-backed sessions, a sign-in page and the functions controllers
-/// call to require sign-in.
+/// database-backed sessions, a sign-in page, emailed password resets and the
+/// functions controllers call to require sign-in.
 fn authentication(root: &Path) -> Result<(), String> {
     use crate::templates::authentication as a;
     if is_api(root) {
@@ -622,12 +626,27 @@ fn authentication(root: &Path) -> Result<(), String> {
     create_file(root, "app/views/sessions/new.html.jinja", a::NEW_SESSION)?;
     add_route(root, "    r.resource_only::<SessionsController>(\"session\", &[\"new\", \"create\", \"destroy\"]);")?;
 
+    ensure_mailers(root)?;
+    create_file(root, "app/mailers/passwords_mailer.rs", a::PASSWORDS_MAILER)?;
+    append_line(root, "app/mailers/mod.rs", "pub mod passwords_mailer;")?;
+    append_line(root, "app/mailers/mod.rs", "pub use passwords_mailer::PasswordsMailer;")?;
+    create_file(root, "app/views/passwords_mailer/reset.html.jinja", a::RESET_HTML)?;
+    create_file(root, "app/views/passwords_mailer/reset.text.jinja", a::RESET_TEXT)?;
+    create_file(root, "app/controllers/passwords_controller.rs", a::PASSWORDS_CONTROLLER)?;
+    append_line(root, "app/controllers/mod.rs", "pub mod passwords_controller;")?;
+    append_line(root, "app/controllers/mod.rs", "pub use passwords_controller::PasswordsController;")?;
+    create_file(root, "app/views/passwords/new.html.jinja", a::NEW_PASSWORD)?;
+    create_file(root, "app/views/passwords/edit.html.jinja", a::EDIT_PASSWORD)?;
+    add_route(root, "    r.resources_only::<PasswordsController>(\"passwords\", &[\"new\", \"create\", \"edit\", \"update\"]);")?;
+
     ensure_test_setup(root)?;
     create_file(root, "test/fixtures/users.yml", a::USERS_FIXTURE)?;
     create_file(root, "test/models/user_test.rs", a::USER_TEST)?;
     append_line(root, "test/models/mod.rs", "mod user_test;")?;
     create_file(root, "test/controllers/sessions_controller_test.rs", a::SESSIONS_CONTROLLER_TEST)?;
     append_line(root, "test/controllers/mod.rs", "mod sessions_controller_test;")?;
+    create_file(root, "test/controllers/passwords_controller_test.rs", a::PASSWORDS_CONTROLLER_TEST)?;
+    append_line(root, "test/controllers/mod.rs", "mod passwords_controller_test;")?;
 
     println!("\nRequire sign-in in a controller with `fn before_action(c: &mut Ctx) -> Result<Option<Response>> {{ require_authentication(c) }}`");
     println!("(from `crate::app::controllers::authentication`), and read the signed-in user with `Current::user(c)`.");

@@ -48,9 +48,11 @@ use syn::{Data, DeriveInput, Fields, Ident, LitStr, Path, parse_macro_input};
 /// `#[nails(has_secure_password)]` is Rails' `has_secure_password`. It needs a
 /// `password_digest: String` column and two skipped `Option<String>` fields,
 /// `password` and `password_confirmation`, and adds `set_password`,
-/// `authenticate` and `authenticate_by`. Assigning `password` stores its
-/// bcrypt digest; validations check it is present, at most 72 bytes and
-/// matches its confirmation. The digest is never serialized.
+/// `authenticate`, `authenticate_by`, `password_reset_token` and
+/// `find_by_password_reset_token`. Assigning `password` stores its bcrypt
+/// digest; validations check it is present, at most 72 bytes and matches its
+/// confirmation. The digest is never serialized. Reset tokens last 15
+/// minutes and are bound to the digest, so changing the password voids them.
 #[proc_macro_derive(Model, attributes(nails, has_many, has_one, belongs_to))]
 pub fn derive_model(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -503,6 +505,17 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                         Ok(None)
                     }
                 }
+            }
+
+            /// `user.password_reset_token`
+            pub fn password_reset_token(&self) -> String {
+                ::nails::token::generate(self, "password_reset", ::nails::secure_password::RESET_TOKEN_EXPIRES_IN, &self.password_digest)
+            }
+
+            /// `User.find_by_password_reset_token(token)`: the user, unless the
+            /// token is forged, expired or from before the password last changed.
+            pub fn find_by_password_reset_token(token: &str) -> ::nails::Result<Option<Self>> {
+                ::nails::token::find_by_token("password_reset", token, |record: &Self| Some(record.password_digest.clone()))
             }
         }
     });
