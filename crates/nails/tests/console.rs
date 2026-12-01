@@ -13,6 +13,7 @@ use nails::prelude::*;
 pub struct Post {
     pub id: i64,
     pub title: String,
+    pub price: Decimal,
     pub created_at: DateTime,
     pub updated_at: DateTime,
 }
@@ -26,7 +27,7 @@ fn json(snapshot: Option<String>, kind: &str) -> String {
 
 #[test]
 fn bindings_round_trip() {
-    let post = Post { id: 7, title: "unsaved edit".into(), created_at: nails::now(), ..Default::default() };
+    let post = Post { id: 7, title: "unsaved edit".into(), price: Decimal::new(30, 2), created_at: nails::now(), ..Default::default() };
     let restored = restore_record(|| Ok(Post::default()), &json((&&&&&Binding(&post)).snapshot(), "record")).unwrap();
     assert_eq!(restored, post);
 

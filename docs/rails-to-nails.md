@@ -44,6 +44,7 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | `has_many :comments, as: :commentable` | `#[has_many(Comment, as = commentable)]` (also `has_one`, `dependent = destroy`, `includes`) |
 | `g model Comment commentable:references{polymorphic}` | same; `t.references_polymorphic("commentable")` in the migration |
 | fixtures: `commentable: one (Post)` | same |
+| `g model Product 'price:decimal{10,2}'` | same → `pub price: Decimal` (exact, like `BigDecimal`; JSON renders `"9.99"`) and `t.decimal("price").precision(10).scale(2)` |
 
 ## Controllers, routes and views
 
@@ -115,5 +116,5 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 
 Generators: `scaffold`, `model`, `migration`, `controller`, `job`, `mailer`,
 `script`, `system_test` and `authentication`. Field types: `string`, `text`, `integer`, `float`,
-`decimal`, `boolean`, `date`, `datetime` and `references`.
+`decimal` (or `decimal{10,2}` for precision and scale), `boolean`, `date`, `datetime` and `references`.
 

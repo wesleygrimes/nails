@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use chrono::{NaiveDate, NaiveDateTime};
+use rust_decimal::Decimal;
 use serde::Serialize;
 
 use crate::error::{Error, Result};
@@ -244,7 +245,7 @@ macro_rules! from_param_parse {
         }
     )*};
 }
-from_param_parse!(i64, i32, u32, u64, f64, f32);
+from_param_parse!(i64, i32, u32, u64, f64, f32, Decimal);
 
 impl FromParam for bool {
     fn from_param(value: &str) -> Option<Self> {

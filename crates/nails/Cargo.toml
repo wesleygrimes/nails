@@ -29,6 +29,7 @@ percent-encoding = "2.3.2"
 postgres = { version = "0.19", features = ["with-chrono-0_4"], optional = true }
 rand = "0.10"
 rusqlite = { version = "0.43.0", features = ["bundled", "chrono"] }
+rust_decimal = "1.43.0"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 scraper = "0.29.0"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -47,4 +48,4 @@ webpki-roots = { version = "1", optional = true }
 # their [dev-dependencies] so production builds leave it out.
 system-tests = ["dep:tokio-tungstenite", "dep:futures-util"]
 # The PostgreSQL adapter (`adapter: postgresql` in config/database.yml).
-postgres = ["dep:postgres", "dep:bytes", "dep:rustls", "dep:tokio-postgres-rustls", "dep:webpki-roots"]
+postgres = ["dep:postgres", "dep:bytes", "dep:rustls", "dep:tokio-postgres-rustls", "dep:webpki-roots", "rust_decimal/db-postgres"]

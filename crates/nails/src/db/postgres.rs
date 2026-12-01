@@ -11,6 +11,7 @@ use std::rc::Rc;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use postgres::types::{FromSql, IsNull, ToSql, Type, to_sql_checked};
 use postgres::{Client, Statement};
+use rust_decimal::Decimal;
 
 use super::{FromValue, Row, Value, quote_ident};
 use crate::error::{Error, Result};
@@ -164,7 +165,7 @@ fn read(row: &postgres::Row, i: usize) -> Result<Value> {
         Type::OID => get(row, i, |n: u32| Value::Integer(n.into())),
         Type::FLOAT4 => get(row, i, |f: f32| Value::Real(f.into())),
         Type::FLOAT8 => get(row, i, Value::Real),
-        Type::NUMERIC => get(row, i, |n: Numeric| Value::Real(n.0)),
+        Type::NUMERIC => get(row, i, Value::Decimal),
         Type::TIMESTAMP => get(row, i, Value::DateTime),
         Type::TIMESTAMPTZ => get(row, i, |t: DateTime<Utc>| Value::DateTime(t.naive_utc())),
         Type::DATE => get(row, i, Value::Date),
@@ -207,7 +208,7 @@ impl ToSql for Param<'_> {
             Type::OID => u32::from_value(v).map_err(convert)?.to_sql(ty, out),
             Type::FLOAT4 => f32::from_value(v).map_err(convert)?.to_sql(ty, out),
             Type::FLOAT8 => f64::from_value(v).map_err(convert)?.to_sql(ty, out),
-            Type::NUMERIC => Numeric(f64::from_value(v).map_err(convert)?).to_sql(ty, out),
+            Type::NUMERIC => Decimal::from_value(v).map_err(convert)?.to_sql(ty, out),
             Type::TIMESTAMP => NaiveDateTime::from_value(v).map_err(convert)?.to_sql(ty, out),
             Type::TIMESTAMPTZ => NaiveDateTime::from_value(v).map_err(convert)?.and_utc().to_sql(ty, out),
             Type::DATE => NaiveDate::from_value(v).map_err(convert)?.to_sql(ty, out),
@@ -230,86 +231,6 @@ impl ToSql for Param<'_> {
     }
 
     to_sql_checked!();
-}
-
-/// `numeric` as an `f64`, which is how Nails models `decimal` columns.
-#[derive(Debug)]
-struct Numeric(f64);
-
-const NUMERIC_NEG: u16 = 0x4000;
-const NUMERIC_NAN: u16 = 0xC000;
-
-impl ToSql for Numeric {
-    fn to_sql(&self, _: &Type, out: &mut bytes::BytesMut) -> std::result::Result<IsNull, BoxError> {
-        let (ndigits, weight, sign, dscale, digits) = encode_numeric(self.0);
-        out.extend_from_slice(&ndigits.to_be_bytes());
-        out.extend_from_slice(&weight.to_be_bytes());
-        out.extend_from_slice(&sign.to_be_bytes());
-        out.extend_from_slice(&dscale.to_be_bytes());
-        for d in digits {
-            out.extend_from_slice(&d.to_be_bytes());
-        }
-        Ok(IsNull::No)
-    }
-
-    fn accepts(ty: &Type) -> bool {
-        *ty == Type::NUMERIC
-    }
-
-    to_sql_checked!();
-}
-
-impl<'a> FromSql<'a> for Numeric {
-    fn from_sql(_: &Type, raw: &'a [u8]) -> std::result::Result<Self, BoxError> {
-        let word =
-            |i: usize| -> std::result::Result<u16, BoxError> { Ok(u16::from_be_bytes(raw.get(i * 2..i * 2 + 2).ok_or("truncated numeric")?.try_into()?)) };
-        let (ndigits, weight, sign) = (word(0)? as usize, word(1)? as i16, word(2)?);
-        if sign == NUMERIC_NAN {
-            return Ok(Numeric(f64::NAN));
-        }
-        let mut value = 0.0;
-        for i in 0..ndigits {
-            value += word(4 + i)? as f64 * 10_000f64.powi(weight as i32 - i as i32);
-        }
-        Ok(Numeric(if sign == NUMERIC_NEG { -value } else { value }))
-    }
-
-    fn accepts(ty: &Type) -> bool {
-        *ty == Type::NUMERIC
-    }
-}
-
-/// Postgres' binary numeric: base-10000 digits with a weight (the exponent
-/// of the first digit) and a display scale.
-fn encode_numeric(x: f64) -> (u16, i16, u16, u16, Vec<u16>) {
-    if !x.is_finite() {
-        return (0, 0, NUMERIC_NAN, 0, vec![]);
-    }
-    let sign = if x < 0.0 { NUMERIC_NEG } else { 0 };
-    // f64's Display is the shortest string that round-trips, never exponential.
-    let text = format!("{}", x.abs());
-    let (int, frac) = text.split_once('.').unwrap_or((&text, ""));
-    let dscale = frac.len() as u16;
-    let int = int.trim_start_matches('0');
-    // Pad so the integer part splits into groups of 4 from the right, and the
-    // fraction into groups of 4 from the left.
-    let int_padded = format!("{}{int}", "0".repeat((4 - int.len() % 4) % 4));
-    let frac_padded = format!("{frac}{}", "0".repeat((4 - frac.len() % 4) % 4));
-    let groups = |s: &str| s.as_bytes().chunks(4).map(|c| std::str::from_utf8(c).unwrap().parse::<u16>().unwrap()).collect::<Vec<_>>();
-    let int_groups = groups(&int_padded);
-    let mut digits: Vec<u16> = int_groups.iter().copied().chain(groups(&frac_padded)).collect();
-    let mut weight = int_groups.len() as i16 - 1;
-    while digits.first() == Some(&0) {
-        digits.remove(0);
-        weight -= 1;
-    }
-    while digits.last() == Some(&0) {
-        digits.pop();
-    }
-    if digits.is_empty() {
-        weight = 0;
-    }
-    (digits.len() as u16, weight, sign, dscale, digits)
 }
 
 /// `pg_dump --schema-only`, without the session settings and comments, as
@@ -371,20 +292,5 @@ mod tests {
     #[test]
     fn numbers_placeholders_outside_quotes() {
         assert_eq!(number_placeholders("SELECT ? WHERE a = '?' AND \"b?\" = ?"), "SELECT $1 WHERE a = '?' AND \"b?\" = $2");
-    }
-
-    #[test]
-    fn numeric_round_trips() {
-        for x in [0.0, 1.0, 9.99, -12345.678, 0.0001, 100000000.5, 1e-9, 123456789012.25] {
-            let (ndigits, weight, sign, dscale, digits) = encode_numeric(x);
-            let mut raw = vec![];
-            for w in [ndigits, weight as u16, sign, dscale].into_iter().chain(digits) {
-                raw.extend_from_slice(&w.to_be_bytes());
-            }
-            let back = Numeric::from_sql(&Type::NUMERIC, &raw).unwrap().0;
-            assert!((back - x).abs() <= x.abs() * 1e-12, "{x} came back as {back}");
-        }
-        // 9.99 is 9 and 9900/10000, with two decimal places.
-        assert_eq!(encode_numeric(9.99), (2, 0, 0, 2, vec![9, 9900]));
     }
 }

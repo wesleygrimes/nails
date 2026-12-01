@@ -29,7 +29,7 @@ if [[ " $* " == *" postgresql "* ]]; then
 fi
 
 "$nails" g model Author name:string
-"$nails" g scaffold Post author:references title:string body:text published:boolean views:integer rating:float published_on:date
+"$nails" g scaffold Post author:references title:string body:text published:boolean views:integer rating:float 'price:decimal{10,2}' published_on:date
 "$nails" g scaffold Comment 'commentable:references{polymorphic}' body:text
 # Like Rails, the polymorphic fixture names a placeholder type; point it at a real model.
 perl -pi -e 's/commentable_type: Commentable/commentable_type: Post/' test/fixtures/comments.yml

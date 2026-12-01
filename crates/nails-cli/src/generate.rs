@@ -18,7 +18,7 @@ Generators:
   system_test NAME                   Browser test in test/system (nails test:system)
   authentication                     User and Session models, sign-in, sign-out and password resets
 
-Field types: string text integer float decimal boolean date datetime references";
+Field types: string text integer float decimal decimal{10,2} boolean date datetime references";
 
 pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
     if args.first().is_some_and(|kind| kind == "authentication") {
@@ -81,6 +81,8 @@ impl Names {
 struct Field {
     name: String,
     kind: String,
+    /// `.precision(10).scale(2)` from `decimal{10,2}`.
+    modifiers: String,
 }
 
 impl Field {
@@ -91,17 +93,27 @@ impl Field {
         for a in args {
             let mut parts = a.split(':');
             let name = cruet::to_snake_case(parts.next().unwrap_or_default());
-            let kind = parts.next().unwrap_or("string").to_string();
+            let mut kind = parts.next().unwrap_or("string").to_string();
             if matches!(kind.as_str(), "references{polymorphic}" | "belongs_to{polymorphic}") {
-                fields.push(Field { name: name.clone(), kind: "polymorphic".into() });
-                fields.push(Field { name: format!("{name}_type"), kind: "polymorphic_type".into() });
+                fields.push(Field { name: name.clone(), kind: "polymorphic".into(), modifiers: String::new() });
+                fields.push(Field { name: format!("{name}_type"), kind: "polymorphic_type".into(), modifiers: String::new() });
                 continue;
+            }
+            let mut modifiers = String::new();
+            // Like Rails, `decimal{10-2}` and `decimal{10.2}` too, since the shell expands `{10,2}` unless quoted.
+            if let Some(options) = kind.strip_prefix("decimal{").and_then(|o| o.strip_suffix('}')) {
+                let Some((precision, scale)) = options.split_once([',', '.', '-']).and_then(|(p, s)| Some((p.parse::<u32>().ok()?, s.parse::<u32>().ok()?)))
+                else {
+                    return Err(format!("Could not generate field '{name}': expected decimal{{precision,scale}}, got '{kind}'."));
+                };
+                modifiers = format!(".precision({precision}).scale({scale})");
+                kind = "decimal".into();
             }
             let known = ["string", "text", "integer", "float", "decimal", "boolean", "date", "datetime", "timestamp", "references", "belongs_to"];
             if !known.contains(&kind.as_str()) {
                 return Err(format!("Could not generate field '{name}' with unknown type '{kind}'."));
             }
-            fields.push(Field { name, kind });
+            fields.push(Field { name, kind, modifiers });
         }
         Ok(fields)
     }
@@ -135,7 +147,8 @@ impl Field {
     fn rust_type(&self) -> &'static str {
         match self.kind.as_str() {
             "integer" | "references" | "belongs_to" | "polymorphic" => "i64",
-            "float" | "decimal" => "f64",
+            "float" => "f64",
+            "decimal" => "Decimal",
             "boolean" => "bool",
             "date" => "Option<Date>",
             "datetime" | "timestamp" => "Option<DateTime>",
@@ -149,7 +162,7 @@ impl Field {
             "polymorphic" => format!("        t.references_polymorphic({:?});\n", self.name),
             "polymorphic_type" => String::new(),
             "timestamp" => format!("        t.datetime({:?});\n", self.name),
-            k => format!("        t.{k}({:?});\n", self.name),
+            k => format!("        t.{k}({:?}){};\n", self.name, self.modifiers),
         }
     }
 
@@ -436,7 +449,8 @@ fn migration(root: &Path, name: &str, args: &[String]) -> Result<(), String> {
         b.push_str("        t.timestamps();\n    });\n");
         b
     } else if let Some((_, table)) = snake.strip_prefix("add_").and_then(|s| s.rsplit_once("_to_")) {
-        let mut body: String = fields.iter().map(|f| format!("    m.add_column({table:?}, {:?}, {:?});\n", f.column(), f.column_kind())).collect();
+        let mut body: String =
+            fields.iter().map(|f| format!("    m.add_column({table:?}, {:?}, {:?}){};\n", f.column(), f.column_kind(), f.modifiers)).collect();
         for f in fields.iter().filter(|f| f.kind == "polymorphic") {
             body.push_str(&format!("    m.add_index({table:?}, &[\"{0}_type\", \"{0}_id\"], false);\n", f.name));
         }

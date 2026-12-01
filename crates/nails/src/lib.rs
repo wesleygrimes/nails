@@ -55,6 +55,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Timestamps are stored as UTC `datetime(6)` columns.
 pub type DateTime = chrono::NaiveDateTime;
 pub type Date = chrono::NaiveDate;
+/// `decimal` columns: exact, like Rails' BigDecimal. JSON gets a string, `"9.99"`.
+pub use rust_decimal::Decimal;
 
 /// `Time.current`, truncated to microseconds like Rails stores it.
 pub fn now() -> DateTime {
@@ -101,8 +103,8 @@ pub mod health {
 /// Everything a controller or model file needs: `use nails::prelude::*;`
 pub mod prelude {
     pub use crate::{
-        Association, Callbacks, Comparison, Controller, Ctx, Date, DateTime, Error, Errors, GeneratesTokenFor, Job, Loaded, Mail, Model, Numericality, Params,
-        Relation, Response, Result, Routes, ToParam, Validations, context, transaction,
+        Association, Callbacks, Comparison, Controller, Ctx, Date, DateTime, Decimal, Error, Errors, GeneratesTokenFor, Job, Loaded, Mail, Model, Numericality,
+        Params, Relation, Response, Result, Routes, ToParam, Validations, context, transaction,
     };
 }
 

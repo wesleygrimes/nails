@@ -28,11 +28,25 @@ pub struct Column {
     pub null: bool,
     pub default: Option<String>,
     pub references: Option<String>,
+    pub precision: Option<u32>,
+    pub scale: Option<u32>,
 }
 
 impl Column {
     fn new(name: &str, sql_type: &'static str) -> Self {
-        Self { name: name.to_string(), sql_type, null: true, default: None, references: None }
+        Self { name: name.to_string(), sql_type, null: true, default: None, references: None, precision: None, scale: None }
+    }
+
+    /// `precision: 10`: total digits a decimal column keeps.
+    pub fn precision(&mut self, digits: u32) -> &mut Self {
+        self.precision = Some(digits);
+        self
+    }
+
+    /// `scale: 2`: digits after the decimal point. Needs a precision.
+    pub fn scale(&mut self, digits: u32) -> &mut Self {
+        self.scale = Some(digits);
+        self
     }
 
     /// `null: false`
@@ -65,6 +79,11 @@ impl Column {
 
     fn to_sql(&self, dialect: Dialect) -> String {
         let mut sql = format!("\"{}\" {}", self.name, self.sql_type(dialect));
+        match (self.precision, self.scale) {
+            (Some(p), Some(s)) => sql.push_str(&format!("({p},{s})")),
+            (Some(p), None) => sql.push_str(&format!("({p})")),
+            _ => {}
+        }
         if !self.null {
             sql.push_str(" NOT NULL");
         }
@@ -183,8 +202,12 @@ impl Schema {
     /// `add_column :posts, :published, :boolean`. A `references` column
     /// (`"author_id"` or `"author"`) is `add_reference`: indexed, and
     /// nullable, since SQLite can't add a NOT NULL column without a default.
-    pub fn add_column(&mut self, table: &str, name: &str, kind: &str) {
+    pub fn add_column(&mut self, table: &str, name: &str, kind: &str) -> &mut Column {
         self.ops.push(Op::AddColumn { table: table.into(), column: typed_column(name, kind) });
+        match self.ops.last_mut() {
+            Some(Op::AddColumn { column, .. }) => column,
+            _ => unreachable!(),
+        }
     }
 
     /// Reversible when the type is given, like Rails. With `"references"`

@@ -23,6 +23,7 @@ pub struct Post {
     pub title: String,
     pub published: bool,
     pub rating: f64,
+    pub price: Decimal,
     pub views: i64,
     pub publish_on: Option<Date>,
     pub created_at: DateTime,
@@ -75,6 +76,7 @@ fn create_posts(m: &mut Schema) {
         t.string("title").not_null();
         t.boolean("published").not_null().default("0");
         t.decimal("rating").not_null().default("0");
+        t.decimal("price").precision(10).scale(2).not_null().default("0");
         t.integer("views").not_null().default("0");
         t.date("publish_on");
         t.timestamps();
@@ -135,11 +137,16 @@ fn postgres() {
     });
     assert_eq!(migration::applied_versions().unwrap(), ["1", "2", "3"]);
     let columns = with_connection(|c| c.columns("posts")).unwrap();
-    assert_eq!(columns, ["id", "title", "published", "rating", "views", "publish_on", "created_at", "updated_at"]);
+    assert_eq!(columns, ["id", "title", "published", "rating", "price", "views", "publish_on", "created_at", "updated_at"]);
 
     // Types round-trip: bool, numeric, integer into int4, date, timestamps.
     let day = Date::from_ymd_opt(2026, 12, 25).unwrap();
-    let mut post = Post::create(&params(&[("title", "Hello"), ("published", "1"), ("rating", "4.25"), ("views", "7"), ("publish_on", "2026-12-25")])).unwrap();
+    let mut post =
+        Post::create(&params(&[("title", "Hello"), ("published", "1"), ("rating", "4.25"), ("price", "0.1"), ("views", "7"), ("publish_on", "2026-12-25")]))
+            .unwrap();
+    post.price += "0.2".parse::<Decimal>().unwrap();
+    post.save().unwrap();
+    assert_eq!(Post::find(post.id).unwrap().price.to_string(), "0.30", "exact, at the column's scale");
     assert!(post.id > 0);
     let found = Post::find(post.id).unwrap();
     assert!(found.published);
@@ -253,5 +260,6 @@ fn postgres() {
     migration::dump_schema(&schema).unwrap();
     let dump = std::fs::read_to_string(&schema).unwrap();
     assert!(dump.contains("CREATE TABLE public.posts"), "{dump}");
+    assert!(dump.contains("price numeric(10,2) DEFAULT 0 NOT NULL"), "{dump}");
     assert!(dump.contains("-- Schema version: 2"));
 }

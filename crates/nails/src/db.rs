@@ -8,6 +8,7 @@
 use std::rc::Rc;
 
 use chrono::{NaiveDate, NaiveDateTime};
+use rust_decimal::Decimal;
 
 use crate::error::{Error, Result};
 
@@ -24,6 +25,7 @@ pub enum Value {
     Null,
     Integer(i64),
     Real(f64),
+    Decimal(Decimal),
     Text(String),
     Blob(Vec<u8>),
     Bool(bool),
@@ -98,6 +100,7 @@ impl FromValue for f64 {
         match value {
             Value::Real(f) => Ok(*f),
             Value::Integer(n) => Ok(*n as f64),
+            Value::Decimal(d) => f64::try_from(*d).map_err(|e| e.to_string()),
             Value::Text(s) => s.trim().parse().map_err(|_| format!("invalid number {s:?}")),
             other => Err(format!("expected a number, got {other:?}")),
         }
@@ -107,6 +110,25 @@ impl FromValue for f64 {
 impl FromValue for f32 {
     fn from_value(value: &Value) -> std::result::Result<Self, String> {
         f64::from_value(value).map(|f| f as f32)
+    }
+}
+
+impl ToValue for Decimal {
+    fn to_value(&self) -> Value {
+        Value::Decimal(*self)
+    }
+}
+
+impl FromValue for Decimal {
+    fn from_value(value: &Value) -> std::result::Result<Self, String> {
+        match value {
+            Value::Decimal(d) => Ok(*d),
+            Value::Integer(n) => Ok((*n).into()),
+            // f64's Display is the shortest string that reads back as the same float.
+            Value::Real(f) => f.to_string().parse().map_err(|_| format!("{f} doesn't fit in a decimal")),
+            Value::Text(s) => s.trim().parse().map_err(|_| format!("invalid decimal {s:?}")),
+            other => Err(format!("expected a decimal, got {other:?}")),
+        }
     }
 }
 
@@ -150,6 +172,7 @@ impl FromValue for String {
             // SQLite columns can hold any type; a number in a string column still reads.
             Value::Integer(n) => Ok(n.to_string()),
             Value::Real(f) => Ok(f.to_string()),
+            Value::Decimal(d) => Ok(d.to_string()),
             Value::Bool(b) => Ok(b.to_string()),
             Value::DateTime(t) => Ok(format_datetime(t)),
             Value::Date(d) => Ok(d.format("%F").to_string()),
@@ -340,6 +363,7 @@ fn to_sqlite(value: &Value) -> rusqlite::types::Value {
         Value::Null => S::Null,
         Value::Integer(n) => S::Integer(*n),
         Value::Real(f) => S::Real(*f),
+        Value::Decimal(d) => S::Text(d.to_string()),
         Value::Text(s) => S::Text(s.clone()),
         Value::Blob(b) => S::Blob(b.clone()),
         Value::Bool(b) => S::Integer(*b as i64),
