@@ -16,6 +16,10 @@ struct CountJob {
 }
 
 impl Job for CountJob {
+    fn max_attempts() -> u32 {
+        2
+    }
+
     fn perform(&self) -> Result<()> {
         PERFORMED.fetch_add(self.by, Ordering::SeqCst);
         Ok(())
@@ -75,6 +79,13 @@ fn job_queue() {
     with_connection(|c| c.execute("UPDATE nails_jobs SET scheduled_at = '2000-01-01 00:00:00' WHERE id = ?", &[flaky.to_value()])).unwrap();
     assert_eq!(nails::jobs::work_off().unwrap(), 1);
     assert_eq!(job_state(flaky), (2, false, true));
+
+    // a claim left behind by a worker that died is taken again after the timeout
+    let orphan = CountJob { by: 10 }.perform_later().unwrap();
+    with_connection(|c| c.execute("UPDATE nails_jobs SET claimed_at = '2000-01-01 00:00:00', attempts = 1 WHERE id = ?", &[orphan.to_value()])).unwrap();
+    assert_eq!(nails::jobs::work_off().unwrap(), 1);
+    assert_eq!(PERFORMED.load(Ordering::SeqCst), 14);
+    assert_eq!(job_state(orphan), (2, true, false));
 
     let _ = std::fs::remove_file(&db);
 }

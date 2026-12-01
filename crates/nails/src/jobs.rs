@@ -195,11 +195,20 @@ struct Claimed {
     created_at: DateTime,
 }
 
-/// Atomically claims the next due job. One UPDATE ... RETURNING, so two
-/// workers can never take the same row.
+/// How long a claim lasts before another worker may take the job, for a
+/// worker that died mid-job. `NAILS_JOB_CLAIM_TIMEOUT` (seconds) overrides
+/// the 10 minute default.
+fn claim_timeout() -> TimeDelta {
+    let secs = std::env::var("NAILS_JOB_CLAIM_TIMEOUT").ok().and_then(|s| s.parse().ok()).unwrap_or(600);
+    TimeDelta::seconds(secs)
+}
+
+/// Atomically claims the next due job, including one whose claim has timed
+/// out. One UPDATE ... RETURNING, so two workers can never take the same row.
 fn claim_next() -> Result<Option<Claimed>> {
     ensure_table()?;
     let now = crate::now();
+    let stale = now - claim_timeout();
     with_connection(|c| {
         // On Postgres, SKIP LOCKED lets workers claim different rows at
         // once instead of queueing behind each other's locks.
@@ -208,11 +217,11 @@ fn claim_next() -> Result<Option<Claimed>> {
             &format!(
                 "UPDATE nails_jobs SET claimed_at = ?, attempts = attempts + 1
                  WHERE id = (SELECT id FROM nails_jobs
-                             WHERE finished_at IS NULL AND failed_at IS NULL AND claimed_at IS NULL AND scheduled_at <= ?
+                             WHERE finished_at IS NULL AND failed_at IS NULL AND (claimed_at IS NULL OR claimed_at <= ?) AND scheduled_at <= ?
                              ORDER BY scheduled_at, id LIMIT 1{lock})
                  RETURNING id, class_name, arguments, attempts, queue, created_at"
             ),
-            &[now.to_value(), now.to_value()],
+            &[now.to_value(), stale.to_value(), now.to_value()],
         )?;
         Ok(match rows.first() {
             Some(r) => Some(Claimed {
@@ -245,6 +254,8 @@ fn execute(job: Claimed) -> Result<()> {
     ));
     let started = Instant::now();
     let (outcome, max_attempts) = match registry.handlers.get(name) {
+        // Only a reclaim after a worker died can push attempts past the max.
+        Some((_, max)) if job.attempts > *max => (Err(Error::Other("the worker running this job stopped before it finished".into())), *max),
         Some((handler, max)) => {
             let run = catch_unwind(AssertUnwindSafe(|| handler(&job.arguments)));
             (run.unwrap_or_else(|panic| Err(Error::Other(panic_message(panic)))), *max)
@@ -327,12 +338,13 @@ pub(crate) fn spawn_worker() {
 /// Counts by state, for `nails jobs:status`.
 pub fn status() -> Result<()> {
     ensure_table()?;
+    let stale = crate::now() - claim_timeout();
     let counts: Vec<(String, i64)> = with_connection(|c| {
         c.query(
             "SELECT CASE WHEN finished_at IS NOT NULL THEN 'finished' WHEN failed_at IS NOT NULL THEN 'failed'
-                         WHEN claimed_at IS NOT NULL THEN 'claimed' ELSE 'pending' END AS state, COUNT(*)
+                         WHEN claimed_at <= ? THEN 'stale' WHEN claimed_at IS NOT NULL THEN 'claimed' ELSE 'pending' END AS state, COUNT(*)
              FROM nails_jobs GROUP BY state ORDER BY state",
-            &[],
+            &[stale.to_value()],
         )?
         .iter()
         .map(|r| Ok((r.get_index(0)?, r.get_index(1)?)))
