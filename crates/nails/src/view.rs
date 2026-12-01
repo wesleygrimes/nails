@@ -98,7 +98,7 @@ fn html_attrs(kwargs: &Kwargs, skip: &[&str]) -> std::result::Result<String, Tem
         if v == Value::from(true) {
             out.push_str(&format!(" {name}"));
         } else {
-            out.push_str(&format!(" {name}=\"{}\"", h(&v.to_string())));
+            out.push_str(&format!(" {name}=\"{}\"", h_value(&v)));
         }
     }
     Ok(out)
@@ -143,6 +143,15 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
             AutoEscape::Html
         }
     });
+    // Like Rails' `escape_html_entities_in_json`, so JSON is safe inside `<script>`.
+    env.set_formatter(|out, state, value| {
+        if state.auto_escape() != AutoEscape::Json || value.is_safe() {
+            return minijinja::escape_formatter(out, state, value);
+        }
+        let json = serde_json::to_string(value).map_err(|e| TemplateError::new(ErrorKind::BadSerialization, "unable to format to JSON").with_source(e))?;
+        let json = json.replace('<', "\\u003c").replace('>', "\\u003e").replace('&', "\\u0026");
+        out.write_str(&json).map_err(TemplateError::from)
+    });
     env.set_keep_trailing_newline(true);
 
     // Route helpers: posts_path(), post_path(post), post_url(post, format="json") ...
@@ -152,26 +161,28 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
             let route = name.clone();
             env.add_function(
                 format!("{name}_{suffix}"),
-                move |state: &State, args: Rest<Value>, kwargs: Kwargs| -> std::result::Result<String, TemplateError> {
+                move |state: &State, args: Rest<Value>, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
                     let format: Option<String> = kwargs.get("format")?;
                     let args: Vec<String> = args.iter().map(arg_to_param).collect();
                     let path = app.routes.path(&route, &args).map_err(route_error)?;
                     let prefix = if absolute { ViewRequest::from_state(state)?.host.clone() } else { String::new() };
-                    Ok(match format {
+                    let url = match format {
                         Some(f) => format!("{prefix}{path}.{f}"),
                         None => format!("{prefix}{path}"),
-                    })
+                    };
+                    // minijinja's HTML escaping turns `/` into `&#x2f;`; `h` leaves it readable.
+                    Ok(if state.auto_escape() == AutoEscape::Html { safe(h(&url)) } else { Value::from(url) })
                 },
             );
         }
     }
 
-    env.add_function("link_to", |text: Value, url: String, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
+    env.add_function("link_to", |text: Value, url: Value, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
         let attrs = html_attrs(&kwargs, &[])?;
-        Ok(safe(format!("<a href=\"{}\"{attrs}>{}</a>", h(&url), h_value(&text))))
+        Ok(safe(format!("<a href=\"{}\"{attrs}>{}</a>", h_value(&url), h_value(&text))))
     });
 
-    env.add_function("button_to", |state: &State, text: Value, url: String, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
+    env.add_function("button_to", |state: &State, text: Value, url: Value, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
         let method: Option<String> = kwargs.get("method")?;
         let confirm: Option<String> = kwargs.get("confirm")?;
         let attrs = html_attrs(&kwargs, &["method", "confirm"])?;
@@ -180,7 +191,7 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
         let confirm = confirm.map(|c| format!(" data-turbo-confirm=\"{}\"", h(&c))).unwrap_or_default();
         Ok(safe(format!(
             "<form class=\"button_to\" method=\"post\" action=\"{}\"{confirm}>{override_field}<button type=\"submit\"{attrs}>{}</button>{}</form>",
-            h(&url),
+            h_value(&url),
             h_value(&text),
             hidden("authenticity_token", &ViewRequest::from_state(state)?.token)
         )))
@@ -191,15 +202,17 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
     env.add_function("form_with", move |state: &State, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
         let model: Option<Value> = kwargs.get("model")?;
         let scope: Option<String> = kwargs.get("scope")?;
-        let url: Option<String> = kwargs.get("url")?;
+        let url: Option<Value> = kwargs.get("url")?;
         let method: Option<String> = kwargs.get("method")?;
         let attrs = html_attrs(&kwargs, &["model", "scope", "url", "method"])?;
         let model = model.unwrap_or(Value::UNDEFINED);
         let persisted = model.get_attr("id").map(|id| id.is_true()).unwrap_or(false);
         let (url, method) = match (url, &scope) {
-            (Some(u), _) => (u, method.unwrap_or_else(|| "post".into())),
-            (None, Some(scope)) if persisted => (a.routes.path(scope, &[arg_to_param(&model)]).map_err(route_error)?, method.unwrap_or_else(|| "patch".into())),
-            (None, Some(scope)) => (a.routes.path(&cruet::to_plural(scope), &[]).map_err(route_error)?, method.unwrap_or_else(|| "post".into())),
+            (Some(u), _) => (h_value(&u), method.unwrap_or_else(|| "post".into())),
+            (None, Some(scope)) if persisted => {
+                (h(&a.routes.path(scope, &[arg_to_param(&model)]).map_err(route_error)?), method.unwrap_or_else(|| "patch".into()))
+            }
+            (None, Some(scope)) => (h(&a.routes.path(&cruet::to_plural(scope), &[]).map_err(route_error)?), method.unwrap_or_else(|| "post".into())),
             (None, None) => return Err(TemplateError::new(ErrorKind::MissingArgument, "form_with needs `url` or `scope`")),
         };
         let request = ViewRequest::from_state(state)?;
@@ -208,8 +221,7 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
         let override_field = if method == "post" || method == "get" { String::new() } else { hidden("_method", &method) };
         let form_method = if method == "get" { "get" } else { "post" };
         Ok(safe(format!(
-            "<form action=\"{}\" accept-charset=\"UTF-8\" method=\"{form_method}\"{attrs}>{override_field}{}",
-            h(&url),
+            "<form action=\"{url}\" accept-charset=\"UTF-8\" method=\"{form_method}\"{attrs}>{override_field}{}",
             hidden("authenticity_token", &request.token)
         )))
     });
@@ -418,6 +430,7 @@ mod tests {
         for (source, expected) in [
             ("{{ x }}", "&lt;script&gt;&quot;&#x27;&amp;".to_string()),
             ("{{ link_to(x, x) }}", format!("<a href=\"{e}\">{e}</a>")),
+            ("{{ post_path(x) }}", "/posts/%3Cscript%3E%22&#39;&amp;".to_string()),
             ("{{ link_to(x, post_path(x)) }}", format!("<a href=\"/posts/%3Cscript%3E%22&#39;&amp;\">{e}</a>")),
             (
                 "{{ button_to(x, x, confirm=x) }}",
@@ -439,7 +452,7 @@ mod tests {
         ] {
             assert_eq!(render("t.html.jinja", source), expected, "{source}");
         }
-        assert_eq!(render("t.json.jinja", "{{ x }}"), r#""<script>\"'&""#);
+        assert_eq!(render("t.json.jinja", "{{ x }} {{ post_url(1) }}"), r#""\u003cscript\u003e\"'\u0026" "/posts/1""#);
         assert_eq!(render("t.text.jinja", "{{ x }}"), x);
     }
 
