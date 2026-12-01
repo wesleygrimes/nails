@@ -8,7 +8,8 @@ use nails::console::{
 };
 use nails::prelude::*;
 
-#[derive(Model, Debug, Clone, Default, PartialEq)]
+#[nails::model]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Post {
     pub id: i64,
     pub title: String,

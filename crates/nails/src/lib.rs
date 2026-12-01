@@ -2,7 +2,7 @@
 //!
 //! | Rails                        | Nails                                   |
 //! |------------------------------|-----------------------------------------|
-//! | `ApplicationRecord`          | `#[derive(Model)]` + [`Model`]          |
+//! | `ApplicationRecord`          | `#[nails::model]` + [`Model`]           |
 //! | `ActionController::Base`     | [`Controller`] + [`Ctx`]                |
 //! | `config/routes.rb`           | `config/routes.rs` drawing [`Routes`]   |
 //! | ERB views                    | `app/views/**/*.html.jinja`             |
@@ -42,7 +42,9 @@ pub use jobs::{Job, Jobs};
 pub use mailer::Mail;
 pub use migration::Migration;
 pub use minijinja::context;
+#[doc(hidden)]
 pub use nails_macros::Model;
+pub use nails_macros::model;
 pub use params::Params;
 pub use record::{Callbacks, Comparison, Errors, Model, Numericality, Relation, ToParam, Validations, transaction};
 pub use routing::Routes;

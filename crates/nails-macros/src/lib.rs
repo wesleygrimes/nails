@@ -1,11 +1,15 @@
-//! Procedural macros for Nails. `#[derive(Model)]` is the Rust stand-in for
+//! Procedural macros for Nails. `#[nails::model]` is the Rust stand-in for
 //! `class Post < ApplicationRecord`: it maps a struct onto a table by convention.
 
 use proc_macro::TokenStream;
 use quote::{format_ident, quote};
+use syn::parse::Parser;
 use syn::{Data, DeriveInput, Fields, Ident, LitStr, Path, parse_macro_input};
 
-/// Derives `nails::Model`, `nails::ToParam` and `serde::Serialize` for a struct.
+/// The field `#[nails::model]` adds to hold input that failed to type-cast.
+const RAW_FIELD: &str = "__nails_raw";
+
+/// Implements `nails::Model`, `nails::ToParam` and `serde::Serialize` for a struct.
 ///
 /// The struct must have an `id: i64` field. The table name is the pluralized
 /// snake_case struct name (`BlogPost` -> `blog_posts`) unless overridden with
@@ -53,6 +57,31 @@ use syn::{Data, DeriveInput, Fields, Ident, LitStr, Path, parse_macro_input};
 /// digest; validations check it is present, at most 72 bytes and matches its
 /// confirmation. The digest is never serialized. Reset tokens last 15
 /// minutes and are bound to the digest, so changing the password voids them.
+///
+/// Input that doesn't type-cast (`age=abc`) fails validation with "is not a
+/// number" or "is invalid", and forms show it again, like Rails'
+/// `age_before_type_cast`.
+#[proc_macro_attribute]
+pub fn model(args: TokenStream, input: TokenStream) -> TokenStream {
+    let args = proc_macro2::TokenStream::from(args);
+    let mut input = parse_macro_input!(input as DeriveInput);
+    if !args.is_empty() {
+        return syn::Error::new_spanned(args, "#[nails::model] takes no arguments").to_compile_error().into();
+    }
+    if let Data::Struct(data) = &mut input.data
+        && let Fields::Named(fields) = &mut data.fields
+    {
+        let raw = format_ident!("{}", RAW_FIELD);
+        match syn::Field::parse_named.parse2(quote! { #[nails(skip)] #[doc(hidden)] pub #raw: ::nails::record::RawAttributes }) {
+            Ok(field) => fields.named.push(field),
+            Err(err) => return err.to_compile_error().into(),
+        }
+    }
+    input.attrs.insert(0, syn::parse_quote!(#[derive(::nails::Model)]));
+    quote!(#input).into()
+}
+
+#[doc(hidden)]
 #[proc_macro_derive(Model, attributes(nails, has_many, has_one, belongs_to))]
 pub fn derive_model(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -192,6 +221,9 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             return Err(syn::Error::new_spanned(&a.field, format!("a polymorphic belongs_to needs a `{base}_type: String` field")));
         }
     }
+    if !all.iter().any(|f| f == RAW_FIELD) {
+        return Err(syn::Error::new_spanned(ident, "use `#[nails::model]` on the struct instead of `#[derive(Model)]`"));
+    }
     if !all.iter().any(|f| f == "id") {
         return Err(syn::Error::new_spanned(ident, "Model requires an `id: i64` field"));
     }
@@ -200,7 +232,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let columns: Vec<_> = stored.iter().copied().filter(|f| *f != "id").collect();
     let column_names: Vec<String> = columns.iter().map(|f| f.to_string()).collect();
     // With has_secure_password, `password` is assigned through `set_password`.
-    let assignable: Vec<_> = skipped.iter().filter(|f| !(has_secure_password && *f == "password")).collect();
+    let assignable: Vec<_> = skipped.iter().filter(|f| *f != RAW_FIELD && !(has_secure_password && *f == "password")).collect();
     let assignable_names: Vec<String> = assignable.iter().map(|f| f.to_string()).collect();
     let serialized: Vec<_> = stored.iter().copied().filter(|f| !(has_secure_password && *f == "password_digest")).collect();
     let serialized_names: Vec<String> = serialized.iter().map(|f| f.to_string()).collect();
@@ -544,11 +576,11 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 match name {
                     #set_password_arm
                     #( #column_names => {
-                        self.#columns = ::nails::params::FromParam::from_param(value).unwrap_or_default();
+                        self.__nails_raw.cast(&mut self.#columns, #column_names, value);
                         true
                     } )*
                     #( #assignable_names => {
-                        self.#assignable = ::nails::params::FromParam::from_param(value).unwrap_or_default();
+                        self.__nails_raw.cast(&mut self.#assignable, #assignable_names, value);
                         true
                     } )*
                     _ => false,
@@ -563,6 +595,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
 
             #[allow(unused_variables)]
             fn validate_derived(&self, errors: &mut ::nails::Errors) {
+                self.__nails_raw.validate(errors);
                 #( #belongs_to_checks )*
                 #secure_password_checks
             }
@@ -588,8 +621,12 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         impl ::nails::__private::serde::Serialize for #ident {
             fn serialize<S: ::nails::__private::serde::Serializer>(&self, serializer: S) -> ::std::result::Result<S::Ok, S::Error> {
                 use ::nails::__private::serde::ser::SerializeStruct;
-                let mut state = serializer.serialize_struct(#model_name, #field_count)?;
+                let raw = self.__nails_raw.for_forms();
+                let mut state = serializer.serialize_struct(#model_name, #field_count + raw.is_some() as usize)?;
                 #( state.serialize_field(#serialized_names, &self.#serialized)?; )*
+                if let Some(raw) = raw {
+                    state.serialize_field(#RAW_FIELD, raw)?;
+                }
                 state.end()
             }
         }

@@ -3,7 +3,8 @@
 use nails::migration::{self, Migration, Schema};
 use nails::prelude::*;
 
-#[derive(Model, Debug, Clone, Default)]
+#[nails::model]
+#[derive(Debug, Clone, Default)]
 #[nails(has_secure_password)]
 pub struct User {
     pub id: i64,

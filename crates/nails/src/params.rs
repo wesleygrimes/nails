@@ -126,6 +126,9 @@ pub(crate) fn is_filtered(name: &str) -> bool {
 /// Type casting from a form string into a model attribute, the job
 /// `ActiveModel::Type` does in Rails.
 pub trait FromParam: Sized {
+    /// The validation error when a value doesn't cast.
+    const INVALID: &'static str = "is invalid";
+
     fn from_param(value: &str) -> Option<Self>;
 }
 
@@ -138,6 +141,8 @@ impl FromParam for String {
 macro_rules! from_param_parse {
     ($($t:ty),*) => {$(
         impl FromParam for $t {
+            const INVALID: &'static str = "is not a number";
+
             fn from_param(value: &str) -> Option<Self> { value.trim().parse().ok() }
         }
     )*};
@@ -165,8 +170,10 @@ impl FromParam for NaiveDate {
 }
 
 impl<T: FromParam> FromParam for Option<T> {
+    const INVALID: &'static str = T::INVALID;
+
     fn from_param(value: &str) -> Option<Self> {
-        if value.trim().is_empty() { Some(None) } else { Some(T::from_param(value)) }
+        if value.trim().is_empty() { Some(None) } else { T::from_param(value).map(Some) }
     }
 }
 

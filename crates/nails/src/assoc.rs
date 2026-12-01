@@ -1,6 +1,6 @@
 //! Association metadata and eager loading (`includes`).
 //!
-//! `#[derive(Model)]` generates one typed constant per association, such as
+//! `#[nails::model]` generates one typed constant per association, such as
 //! `Post::COMMENTS: Association<Post, Comment>`. Pass them to
 //! `Relation::includes` to load each association in a single query instead of
 //! one per record, then read them back with [`Loaded::many`] / [`Loaded::one`].

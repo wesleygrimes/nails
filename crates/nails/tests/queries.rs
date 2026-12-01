@@ -4,7 +4,8 @@ use nails::migration::{self, Migration, Schema};
 use nails::prelude::*;
 use nails::testing::assert_queries_count;
 
-#[derive(Model, Debug, Clone, Default)]
+#[nails::model]
+#[derive(Debug, Clone, Default)]
 #[has_one(Profile, dependent = destroy)]
 #[has_many(Post)]
 pub struct User {
@@ -13,7 +14,8 @@ pub struct User {
 }
 impl Validations for User {}
 
-#[derive(Model, Debug, Clone, Default)]
+#[nails::model]
+#[derive(Debug, Clone, Default)]
 pub struct Profile {
     pub id: i64,
     #[belongs_to(User)]
@@ -22,7 +24,8 @@ pub struct Profile {
 }
 impl Validations for Profile {}
 
-#[derive(Model, Debug, Clone, Default)]
+#[nails::model]
+#[derive(Debug, Clone, Default)]
 #[has_many(Comment)]
 #[has_many(Tag, through = Tagging)]
 pub struct Post {
@@ -33,7 +36,8 @@ pub struct Post {
 }
 impl Validations for Post {}
 
-#[derive(Model, Debug, Clone, Default)]
+#[nails::model]
+#[derive(Debug, Clone, Default)]
 pub struct Comment {
     pub id: i64,
     #[belongs_to(Post)]
@@ -42,14 +46,16 @@ pub struct Comment {
 }
 impl Validations for Comment {}
 
-#[derive(Model, Debug, Clone, Default)]
+#[nails::model]
+#[derive(Debug, Clone, Default)]
 pub struct Tag {
     pub id: i64,
     pub name: String,
 }
 impl Validations for Tag {}
 
-#[derive(Model, Debug, Clone, Default)]
+#[nails::model]
+#[derive(Debug, Clone, Default)]
 pub struct Tagging {
     pub id: i64,
     #[belongs_to(Post)]
@@ -59,7 +65,8 @@ pub struct Tagging {
 }
 impl Validations for Tagging {}
 
-#[derive(Model, Debug, Clone, Default)]
+#[nails::model]
+#[derive(Debug, Clone, Default)]
 pub struct Note {
     pub id: i64,
     #[belongs_to(polymorphic, optional)]

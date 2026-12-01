@@ -13,7 +13,8 @@ use nails::migration::{self, Migration, Schema};
 use nails::prelude::*;
 use nails::record::with_connection;
 
-#[derive(Model, Debug, Clone, Default)]
+#[nails::model]
+#[derive(Debug, Clone, Default)]
 #[has_many(Comment, dependent = destroy)]
 #[has_many(Tagging)]
 #[has_many(Tag, through = Tagging)]
@@ -35,7 +36,8 @@ impl Validations for Post {
     }
 }
 
-#[derive(Model, Debug, Clone, Default)]
+#[nails::model]
+#[derive(Debug, Clone, Default)]
 pub struct Comment {
     pub id: i64,
     #[belongs_to(Post)]
@@ -47,7 +49,8 @@ pub struct Comment {
 
 impl Validations for Comment {}
 
-#[derive(Model, Debug, Clone, Default)]
+#[nails::model]
+#[derive(Debug, Clone, Default)]
 pub struct Tag {
     pub id: i64,
     pub name: String,
@@ -55,7 +58,8 @@ pub struct Tag {
 
 impl Validations for Tag {}
 
-#[derive(Model, Debug, Clone, Default)]
+#[nails::model]
+#[derive(Debug, Clone, Default)]
 pub struct Tagging {
     pub id: i64,
     #[belongs_to(Post)]

@@ -220,7 +220,8 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
         let request = ViewRequest::from_state(state)?;
         let guard = request.state.lock().unwrap();
         let (scope, model) = guard.form.clone().ok_or_else(|| TemplateError::new(ErrorKind::InvalidOperation, "form field helper used outside form_with"))?;
-        let value = model.get_attr(name).unwrap_or(Value::UNDEFINED);
+        let raw = model.get_attr("__nails_raw").and_then(|raw| raw.get_attr(name)).unwrap_or(Value::UNDEFINED);
+        let value = if raw.is_undefined() { model.get_attr(name).unwrap_or(Value::UNDEFINED) } else { raw };
         let (input_name, id) = if scope.is_empty() { (name.to_string(), name.to_string()) } else { (format!("{scope}[{name}]"), format!("{scope}_{name}")) };
         Ok((input_name, id, value))
     };

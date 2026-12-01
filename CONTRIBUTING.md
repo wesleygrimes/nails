@@ -67,7 +67,7 @@ nails/
 │   │   │   ├── testing.rs      # IntegrationTest, fixtures, assertions
 │   │   │   └── system_testing* # SystemTest and a small Chrome DevTools client
 │   │   └── tests/              # records, queries, jobs, postgres
-│   ├── nails-macros/           # #[derive(Model)]
+│   ├── nails-macros/           # #[nails::model]
 │   └── nails-cli/              # the `nails` command
 │       └── src/                # new, generate, dev server, runner, credentials, templates
 ├── .github/                    # CI, issue and PR templates

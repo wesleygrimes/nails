@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "The #[derive(Model)] macro for Nails"
+description = "The #[nails::model] macro for Nails"
 keywords = ["derive", "orm", "rails"]
 categories = ["development-tools::procedural-macro-helpers"]
 

@@ -362,7 +362,8 @@ fn should_destroy___SINGULAR__() {
 #[allow(unused_imports)]
 use super::*;
 
-#[derive(Model, Debug, Clone, Default)]
+#[nails::model]
+#[derive(Debug, Clone, Default)]
 pub struct __CLASS__ {
     pub id: i64,
 __FIELDS__    pub created_at: DateTime,
@@ -818,7 +819,8 @@ pub mod authentication {
 #[allow(unused_imports)]
 use super::*;
 
-#[derive(Model, Debug, Clone, Default)]
+#[nails::model]
+#[derive(Debug, Clone, Default)]
 #[nails(has_secure_password, callbacks)]
 #[has_many(Session, dependent = destroy)]
 pub struct User {
@@ -861,7 +863,8 @@ impl Callbacks for User {
 #[allow(unused_imports)]
 use super::*;
 
-#[derive(Model, Debug, Clone, Default)]
+#[nails::model]
+#[derive(Debug, Clone, Default)]
 pub struct Session {
     pub id: i64,
     #[belongs_to(User)]

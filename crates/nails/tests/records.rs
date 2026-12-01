@@ -7,7 +7,8 @@ use nails::migration::{self, Migration, Schema};
 use nails::prelude::*;
 use nails::record::with_connection;
 
-#[derive(Model, Debug, Clone, Default)]
+#[nails::model]
+#[derive(Debug, Clone, Default)]
 #[nails(callbacks)]
 #[has_many(Comment, dependent = destroy)]
 pub struct Post {
@@ -38,7 +39,8 @@ impl Callbacks for Post {
     }
 }
 
-#[derive(Model, Debug, Clone, Default)]
+#[nails::model]
+#[derive(Debug, Clone, Default)]
 pub struct Comment {
     pub id: i64,
     #[belongs_to(Post)]
@@ -49,6 +51,17 @@ pub struct Comment {
 }
 
 impl Validations for Comment {}
+
+#[nails::model]
+#[derive(Debug, Clone, Default)]
+pub struct Event {
+    pub id: i64,
+    pub seats: i64,
+    pub starts_on: Date,
+    pub capacity: Option<i64>,
+}
+
+impl Validations for Event {}
 
 fn create_posts(m: &mut Schema) {
     m.create_table("posts", |t| {
@@ -98,6 +111,22 @@ fn active_record() {
 
     // validations still run first
     assert!(matches!(Post::create(&params(&[("title", " ")])), Err(Error::RecordInvalid(_))));
+
+    // input that doesn't type-cast fails validation instead of saving a default
+    with_connection(|c| c.execute("CREATE TABLE events (id INTEGER PRIMARY KEY, seats INTEGER, starts_on DATE, capacity INTEGER)", &[])).unwrap();
+    let mut event = Event::new(&params(&[("seats", "abc"), ("starts_on", "2026-13-45"), ("capacity", "lots")]));
+    match event.save() {
+        Err(Error::RecordInvalid(e)) => assert_eq!(e.full_messages(), vec!["Capacity is not a number", "Seats is not a number", "Starts on is invalid"]),
+        other => panic!("expected RecordInvalid, got {other:?}"),
+    }
+    assert_eq!(Event::count().unwrap(), 0);
+    assert!(!serde_json::to_string(&event).unwrap().contains("abc"));
+    let raw = minijinja::Value::from_serialize(&event).get_attr("__nails_raw").unwrap();
+    assert_eq!(raw.get_attr("seats").unwrap().to_string(), "abc");
+    event.update(&params(&[("seats", "12"), ("starts_on", "2026-12-01"), ("capacity", "40")])).unwrap();
+    assert_eq!((event.seats, event.starts_on.to_string(), event.capacity), (12, "2026-12-01".into(), Some(40)));
+    event.update(&params(&[("capacity", " ")])).unwrap();
+    assert_eq!(event.reload().unwrap().capacity, None);
 
     // has_many build/create stamps the foreign key; belongs_to reads back
     let comment = post.comments().create(&params(&[("body", "First!")])).unwrap();

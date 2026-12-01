@@ -24,7 +24,8 @@ expect, with the same names and the same app layout. Your models and
 controllers are plain synchronous Rust, with no `.await`.
 
 ```rust
-#[derive(Model, Debug, Clone, Default)]
+#[nails::model]
+#[derive(Debug, Clone, Default)]
 #[has_many(Comment, dependent = destroy)]
 pub struct Post {
     pub id: i64,
@@ -131,7 +132,7 @@ blog/
 
 ## Features
 
-- **Active Record:** `#[derive(Model)]`, validations, callbacks,
+- **Active Record:** `#[nails::model]`, validations, callbacks,
   transactions, `has_many`, `has_one`, `through`, polymorphic associations and
   `includes`.
 - **Controllers and routes:** `resources`, strong params, `before_action`,
@@ -158,13 +159,14 @@ The code below is what the generators write, plus a few lines added by hand.
 
 ### Models
 
-A model is a struct with `#[derive(Model)]`. The table is the plural of the
+A model is a struct with `#[nails::model]`. The table is the plural of the
 struct name. Associations are attributes; validations go in `Validations`.
 
 ```rust
 use nails::prelude::*;
 
-#[derive(Model, Debug, Clone, Default)]
+#[nails::model]
+#[derive(Debug, Clone, Default)]
 #[has_many(Comment, dependent = destroy)]
 pub struct Post {
     pub id: i64,
@@ -181,7 +183,8 @@ impl Validations for Post {
     }
 }
 
-#[derive(Model, Debug, Clone, Default)]
+#[nails::model]
+#[derive(Debug, Clone, Default)]
 pub struct Comment {
     pub id: i64,
     #[belongs_to(Post)]
@@ -317,7 +320,7 @@ associations, jobs, mail, testing and the CLI.
 
 | Rails | Nails |
 |---|---|
-| `class Post < ApplicationRecord` | `#[derive(Model)] struct Post` |
+| `class Post < ApplicationRecord` | `#[nails::model] struct Post` |
 | `has_many :comments, dependent: :destroy` | `#[has_many(Comment, dependent = destroy)]` |
 | `Post.where(title: "x").order(...)` | `Post::where_eq("title", "x").order("...").load()` |
 | `resources :posts` | `r.resources::<PostsController>("posts")` |

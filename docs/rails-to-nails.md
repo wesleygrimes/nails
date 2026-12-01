@@ -6,7 +6,7 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 
 | Rails | Nails |
 |---|---|
-| `class Post < ApplicationRecord` | `#[derive(Model)] struct Post` |
+| `class Post < ApplicationRecord` | `#[nails::model] struct Post` |
 | `validates :title, presence: true` | `errors.validates_presence_of("title", &self.title)` |
 | `validates :age, numericality: { only_integer: true, greater_than: 0 }` | `errors.validates_numericality_of("age", &self.age, Numericality { only_integer: true, greater_than: Some(0.0), ..Default::default() })` |
 | `validates :ends_at, comparison: { greater_than: :starts_at }` | `errors.validates_comparison_of("ends_at", &self.ends_at, Comparison { greater_than: Some(self.starts_at), ..Default::default() })` |

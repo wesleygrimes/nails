@@ -1,5 +1,5 @@
 //! ActiveRecord: a connection per thread, the `Model` trait that
-//! `#[derive(Model)]` implements, a chainable `Relation` query builder, and
+//! `#[nails::model]` implements, a chainable `Relation` query builder, and
 //! ActiveModel-style validation errors.
 
 use std::cell::RefCell;
@@ -242,7 +242,7 @@ macro_rules! to_param_display {
 }
 to_param_display!(i64, i32, u32, u64, str, String);
 
-/// The ActiveRecord API. Implemented by `#[derive(Model)]`; every query and
+/// The ActiveRecord API. Implemented by `#[nails::model]`; every query and
 /// persistence method is provided.
 pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks {
     const TABLE: &'static str;
@@ -744,6 +744,46 @@ fn order_ident(part: &str) -> Option<String> {
 impl<M: Model> Default for Relation<M> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Form input that failed to type-cast, by attribute, kept so validation can
+/// reject it and forms can show it again (Rails' `*_before_type_cast`).
+/// `#[nails::model]` adds one to every model.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RawAttributes(BTreeMap<String, (String, &'static str)>);
+
+impl RawAttributes {
+    /// Assigns `value` cast to `T`; when it doesn't cast, resets the
+    /// attribute and keeps the raw input.
+    pub fn cast<T: crate::params::FromParam + Default>(&mut self, attribute: &mut T, name: &str, value: &str) {
+        match T::from_param(value) {
+            Some(v) => {
+                *attribute = v;
+                self.0.remove(name);
+            }
+            None => {
+                *attribute = T::default();
+                self.0.insert(name.to_string(), (value.to_string(), T::INVALID));
+            }
+        }
+    }
+
+    pub fn validate(&self, errors: &mut Errors) {
+        for (name, (_, message)) in &self.0 {
+            errors.add(name, *message);
+        }
+    }
+
+    /// Serialized into templates only, so it never reaches a `.json` response.
+    pub fn for_forms(&self) -> Option<&Self> {
+        (!self.0.is_empty() && minijinja::value::serializing_for_value()).then_some(self)
+    }
+}
+
+impl Serialize for RawAttributes {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.iter().map(|(name, (raw, _))| (name, raw)))
     }
 }
 
