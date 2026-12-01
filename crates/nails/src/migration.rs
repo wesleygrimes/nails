@@ -322,11 +322,15 @@ fn sqlite_remove_column(c: &Connection, table: &str, column: &str) -> Result<Vec
     let mut kept_indexes = Vec::new();
     for index in c.query("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL", &[table.to_value()])? {
         let name: String = index.get("name")?;
-        let columns = c.query(&format!("PRAGMA index_info(\"{name}\")"), &[])?;
-        if columns.iter().any(|r| r.get::<Option<String>>("name").is_ok_and(|n| n.as_deref() == Some(column))) {
+        let index_sql: String = index.get("sql")?;
+        let columns: Vec<Option<String>> = c.query(&format!("PRAGMA index_info(\"{name}\")"), &[])?.iter().map(|r| r.get("name")).collect::<Result<_>>()?;
+        if columns.iter().any(Option::is_none) && index_sql.contains(column) {
+            return Err(Error::Other(format!("Can't remove {table}.{column}: the expression index {name} uses it. Remove the index first.")));
+        }
+        if columns.iter().any(|n| n.as_deref() == Some(column)) {
             sql.push(format!("DROP INDEX \"{name}\""));
         } else {
-            kept_indexes.push(index.get("sql")?);
+            kept_indexes.push(index_sql);
         }
     }
     let foreign_keys = c.query(&format!("PRAGMA foreign_key_list(\"{table}\")"), &[])?;
@@ -336,11 +340,27 @@ fn sqlite_remove_column(c: &Connection, table: &str, column: &str) -> Result<Vec
         return Ok(sql);
     }
 
-    let autoincrement =
-        c.query_row::<String>("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", &[table.to_value()])?.contains("AUTOINCREMENT");
+    let table_sql: String = c.query_row("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", &[table.to_value()])?;
+    let table_info = c.query(&format!("PRAGMA table_info(\"{table}\")"), &[])?;
+    let unquoted = table_sql.split(['"', '\'']).step_by(2).collect::<Vec<_>>().join(" ").to_uppercase();
+    let mut lost: Vec<&str> = ["CHECK", "UNIQUE", "GENERATED"]
+        .into_iter()
+        .filter(|keyword| unquoted.split(|ch: char| !ch.is_alphanumeric() && ch != '_').any(|word| word == *keyword))
+        .collect();
+    if table_info.iter().filter(|info| info.get::<i64>("pk").is_ok_and(|pk| pk > 0)).count() > 1 {
+        lost.push("composite PRIMARY KEY");
+    }
+    if !lost.is_empty() {
+        return Err(Error::Other(format!("Can't remove {table}.{column}: rebuilding {table} would drop its {} constraints.", lost.join(", "))));
+    }
+    let autoincrement = unquoted.contains("AUTOINCREMENT");
+    let sequence = match autoincrement {
+        true => c.query("SELECT seq FROM sqlite_sequence WHERE name = ?", &[table.to_value()])?.into_iter().next(),
+        false => None,
+    };
     let mut names = Vec::new();
     let mut definitions = Vec::new();
-    for info in c.query(&format!("PRAGMA table_info(\"{table}\")"), &[])? {
+    for info in table_info {
         let name: String = info.get("name")?;
         if name == column {
             continue;
@@ -379,6 +399,11 @@ fn sqlite_remove_column(c: &Connection, table: &str, column: &str) -> Result<Vec
         format!("INSERT INTO \"{table}\" ({names}) SELECT {names} FROM {copy}"),
         format!("DROP TABLE {copy}"),
     ]);
+    if let Some(row) = sequence {
+        let seq: i64 = row.get("seq")?;
+        sql.push(format!("DELETE FROM sqlite_sequence WHERE name = '{table}'"));
+        sql.push(format!("INSERT INTO sqlite_sequence (name, seq) VALUES ('{table}', {seq})"));
+    }
     sql.extend(kept_indexes);
     Ok(sql)
 }

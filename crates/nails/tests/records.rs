@@ -168,7 +168,11 @@ fn active_record() {
     migration::migrate(&migrations[..3]).unwrap();
     let kept = Comment::all().unwrap().remove(0);
     with_connection(|c| c.execute("INSERT INTO replies (comment_id) VALUES (?)", &[kept.id.to_value()])).unwrap();
+    let deleted = locked.comments().create(&params(&[("body", "deleted")])).unwrap();
+    deleted.destroy().unwrap();
     migration::migrate(&migrations).unwrap();
+    let next_id = with_connection(|c| c.query_row::<i64>("INSERT INTO comments (created_at, updated_at) VALUES ('', '') RETURNING id", &[])).unwrap();
+    assert_eq!(next_id, deleted.id + 1);
     let schema = |sql: &str| with_connection(|c| c.query(sql, &[])).unwrap().len();
     assert_eq!(with_connection(|c| c.columns("comments")).unwrap(), ["id", "created_at", "updated_at"]);
     assert_eq!(schema("PRAGMA index_list(comments)"), 0);
