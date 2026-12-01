@@ -234,6 +234,11 @@ fn postgres() {
     Post::find(post.id).unwrap().destroy().unwrap();
     assert_eq!(Comment::count().unwrap(), before - 1);
 
+    // upsert_all: one INSERT ... ON CONFLICT DO UPDATE, filling timestamps.
+    let rows: [&[(&str, &dyn ToValue)]; 2] = [&[("title", &"Outer"), ("views", &3)], &[("title", &"Upserted"), ("views", &1)]];
+    assert_eq!(Post::upsert_all(&rows, &["title"]).unwrap(), 2);
+    assert_eq!(Post::order("title").where_("title IN ('Outer', 'Upserted')", &[]).pluck::<i64>("views").unwrap(), [3, 1]);
+
     // The rate limit upsert.
     let minute = std::time::Duration::from_secs(60);
     assert_eq!(nails::rate_limit::hit("sessions#create:1.2.3.4", minute).unwrap(), 1);

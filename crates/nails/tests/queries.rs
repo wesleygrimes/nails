@@ -75,6 +75,28 @@ pub struct Note {
 }
 impl Validations for Note {}
 
+#[nails::model]
+#[derive(Debug, Clone, Default)]
+#[has_many(Topic)]
+pub struct Forum {
+    pub id: i64,
+    pub name: String,
+    pub topics_count: i64,
+    pub created_at: DateTime,
+    pub updated_at: DateTime,
+}
+impl Validations for Forum {}
+
+#[nails::model]
+#[derive(Debug, Clone, Default)]
+pub struct Topic {
+    pub id: i64,
+    #[belongs_to(Forum, counter_cache, touch)]
+    pub forum_id: i64,
+    pub title: String,
+}
+impl Validations for Topic {}
+
 fn schema(m: &mut Schema) {
     m.create_table("users", |t| {
         t.string("name");
@@ -100,6 +122,16 @@ fn schema(m: &mut Schema) {
     });
     m.create_table("notes", |t| {
         t.references_polymorphic("notable");
+    });
+    m.create_table("forums", |t| {
+        t.string("name");
+        t.integer("topics_count").not_null().default("0");
+        t.timestamps();
+        t.index(&["name"], true);
+    });
+    m.create_table("topics", |t| {
+        t.references("forum");
+        t.string("title");
     });
 }
 
@@ -250,6 +282,29 @@ fn associations_and_includes() {
     assert_eq!(sizes, [2, 1]);
     Post::query().in_batches(3, |batch| batch.update_all(&[("title", &"Renamed")]).map(|_| ())).unwrap();
     assert_eq!(Post::where_eq("title", "Renamed").count().unwrap(), 4);
+
+    // insert_all skips duplicates and fills timestamps; upsert_all updates on unique_by
+    assert_eq!(Forum::insert_all(&[&[("name", &"rust")], &[("name", &"rails")], &[("name", &"rust")]]).unwrap(), 2);
+    assert_eq!(Forum::upsert_all(&[&[("name", &"rust"), ("topics_count", &7)], &[("name", &"go"), ("topics_count", &0)]], &["name"]).unwrap(), 2);
+    assert_eq!(Forum::order("name").pluck2::<String, i64>("name", "topics_count").unwrap(), [("go".into(), 0), ("rails".into(), 0), ("rust".into(), 7)]);
+    assert!(Forum::find_by("name", "go").unwrap().unwrap().created_at > DateTime::default());
+    assert!(Forum::insert_all(&[&[("name; --", &"x")]]).is_err() && Forum::upsert_all(&[&[("name", &"x")]], &["nope"]).is_err());
+    assert!(Forum::insert_all(&[&[("name", &"a")], &[("topics_count", &1)]]).is_err());
+
+    // counter_cache and touch: create, move to another forum, destroy, reset
+    let forum = |name: &str| Forum::find_by("name", name).unwrap().unwrap();
+    let (rust, rails) = (forum("rust"), forum("rails"));
+    Forum::update_all(&[("updated_at", &DateTime::default())]).unwrap();
+    let mut topic = Topic::create(&p(&[("forum_id", &rust.id.to_string()), ("title", "Hi")])).unwrap();
+    assert_eq!(forum("rust").topics_count, 8);
+    assert!(forum("rust").updated_at > DateTime::default() && forum("rails").updated_at == DateTime::default());
+    topic.update(&p(&[("forum_id", &rails.id.to_string())])).unwrap();
+    assert_eq!((forum("rust").topics_count, forum("rails").topics_count), (7, 1));
+    assert!(forum("rails").updated_at > DateTime::default());
+    topic.destroy().unwrap();
+    assert_eq!(forum("rails").topics_count, 0);
+    Forum::reset_counters(rust.id, Forum::TOPICS).unwrap();
+    assert_eq!(forum("rust").topics_count, 0);
 
     let _ = std::fs::remove_file(&db);
 }

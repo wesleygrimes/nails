@@ -25,6 +25,9 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | `Post.where(...).update_all(views: 0)` | `.update_all(&[("views", &0)])?` (no validations, callbacks or `updated_at`) |
 | `post.update_column(s)`, `update_attribute` | `post.update_column("views", 0)?`, `update_columns(&[..])` (no validations, callbacks or `updated_at`), `update_attribute("title", "x")` (no validations) |
 | `post.increment!(:views)`, `decrement!`, `toggle!`, `touch` | `post.increment("views", 1)?` (atomic `views = views + 1`), `decrement`, `toggle("published")`, `touch()` |
+| `Post.update_counters(id, comments_count: 1)` | `Post::update_counters(id, &[("comments_count", 1)])?` |
+| `Post.insert_all([{ title: "a" }, ...])` | `Post::insert_all(&[&[("title", &"a")], ...])?` (one INSERT; skips validations, callbacks and rows hitting a unique index; fills `created_at`/`updated_at`; returns the count) |
+| `Post.upsert_all([...], unique_by: :slug)` | `Post::upsert_all(&[..], &["slug"])?` (`ON CONFLICT (slug) DO UPDATE`; Postgres, SQLite 3.24+) |
 | `scope :published, -> { where(published: true) }` | a plain associated fn: `impl Post { pub fn published() -> Relation<Post> { Post::where_eq("published", true) } }`, chained like any relation |
 | `enum :status, { draft: "draft", published: "published" }` | `#[nails(enum(status = ["draft", "published"]))]` on a `status: String` field → `is_draft()`, `set_published()` (then save), `Post::draft()`, `Post::STATUSES`, inclusion validation. Stored as the string, not an integer |
 | `after_commit :notify` | `impl Callbacks { fn after_commit(&self) }`, after a save or destroy once the outermost transaction commits (skipped on rollback); `nails::record::after_commit(\|\| ...)` for any block |
@@ -32,7 +35,7 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | `user.password_reset_token`, `User.find_by_password_reset_token(token)` | `user.password_reset_token()`, `User::find_by_password_reset_token(&token)?` (15 minutes, void once the password changes) |
 | `generates_token_for :purpose, expires_in: ... { value }` | `impl GeneratesTokenFor for User { fn token_definition(&self, purpose) -> Option<(Duration, String)> }` → `user.generate_token_for("purpose")`, `User::find_by_token_for("purpose", &token)?` |
 | `before_save :set_slug` | `#[nails(callbacks)]` + `impl Callbacks { fn before_save }` |
-| `post.changed?`, `changed`, `will_save_change_to_title?`, `saved_change_to_title?` | `post.changed()`, `changed_attributes()`, `will_save_change_to("title")`, `saved_change_to("title")` (saves write only changed columns, and skip the UPDATE when nothing changed) |
+| `post.changed?`, `changed`, `will_save_change_to_title?`, `saved_change_to_title?` | `post.changed()`, `changed_attributes()`, `will_save_change_to("title")`, `saved_change_to("title")`, `attribute_before_last_save("title")` (saves write only changed columns, and skip the UPDATE when nothing changed) |
 | `lock_version` column → `ActiveRecord::StaleObjectError` | same column → `Error::StaleObject` (409) from `save` and `destroy` |
 | `Post.lock`, `post.with_lock { }` | `Post::query().lock()` (`FOR UPDATE` on Postgres), `post.with_lock(\|p\| ...)` |
 | `ActiveRecord::Base.transaction { }` | `nails::transaction(\|\| { ... })` (nests via savepoints) |
@@ -44,6 +47,8 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 |---|---|
 | `has_many :comments, dependent: :destroy` | `#[has_many(Comment, dependent = destroy)]` on the struct |
 | `belongs_to :post` | `#[belongs_to(Post)] pub post_id: i64` |
+| `belongs_to :post, counter_cache: true` | `#[belongs_to(Post, counter_cache)]` keeps `posts.comments_count` current on create, destroy and moves (`counter_cache = "column"` to rename); `Post::reset_counters(id, Post::COMMENTS)?` recounts |
+| `belongs_to :post, touch: true` | `#[belongs_to(Post, touch)]` sets the post's `updated_at` after the comment is saved or destroyed, skipping callbacks |
 | `has_one :profile, dependent: :destroy` | `#[has_one(Profile, dependent = destroy)]` → `profile()`, `create_profile` |
 | `has_many :tags, through: :taggings` | `#[has_many(Tag, through = Tagging)]` → `post.tags()` |
 | `post.comments.create(params)` | `post.comments().create(&params)?` |

@@ -26,6 +26,7 @@ const RESERVED: &[&str] = &[
     "dirty_mut",
     "validate_derived",
     "destroy_dependents",
+    "sync_belongs_to",
     "query",
     "all",
     "where_",
@@ -51,6 +52,10 @@ const RESERVED: &[&str] = &[
     "pick",
     "find_each",
     "update_all",
+    "update_counters",
+    "reset_counters",
+    "insert_all",
+    "upsert_all",
     "new",
     "create",
     "assign_attributes",
@@ -63,6 +68,7 @@ const RESERVED: &[&str] = &[
     "will_save_change_to",
     "saved_changes",
     "saved_change_to",
+    "attribute_before_last_save",
     "save",
     "create_or_update",
     "persist",
@@ -112,7 +118,10 @@ fn enum_collision(value: &str) -> Option<String> {
 ///   `dependent = destroy` to destroy them with the parent, and
 ///   `foreign_key = "author_id"` to override the `post_id` default.
 /// - `#[belongs_to(Post)]` on a `post_id: i64` field adds `comment.post()` and
-///   the "Post must exist" validation. Add `optional` to skip the validation.
+///   the "Post must exist" validation. Add `optional` to skip the validation,
+///   `counter_cache` to keep `posts.comments_count` up to date (or
+///   `counter_cache = "column"`), and `touch` to bump the post's `updated_at`
+///   whenever the comment is saved or destroyed.
 ///
 /// - `#[has_one(Profile)]` adds `user.profile()`, `build_profile` and
 ///   `create_profile`; `dependent = destroy` works here too.
@@ -209,6 +218,8 @@ struct BelongsTo {
     model: Option<Path>,
     field: Ident,
     optional: bool,
+    counter_cache: Option<String>,
+    touch: bool,
 }
 
 fn last_ident(path: &Path) -> String {
@@ -314,16 +325,35 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         for attr in f.attrs.iter().filter(|a| a.path().is_ident("belongs_to")) {
             let mut assoc: Option<BelongsTo> = None;
             attr.parse_nested_meta(|meta| {
+                let new = |model| BelongsTo { model, field: f.ident.clone().unwrap(), optional: false, counter_cache: None, touch: false };
+                let polymorphic = assoc.as_ref().is_some_and(|a| a.model.is_none());
                 if meta.path.is_ident("optional")
                     && let Some(assoc) = assoc.as_mut()
                 {
                     assoc.optional = true;
+                } else if meta.path.is_ident("counter_cache")
+                    && !polymorphic
+                    && let Some(assoc) = assoc.as_mut()
+                {
+                    let column = if meta.input.peek(syn::Token![=]) {
+                        meta.value()?.parse::<LitStr>()?.value()
+                    } else {
+                        format!("{}_count", cruet::to_plural(&param_key))
+                    };
+                    assoc.counter_cache = Some(column);
+                } else if meta.path.is_ident("touch")
+                    && !polymorphic
+                    && let Some(assoc) = assoc.as_mut()
+                {
+                    assoc.touch = true;
                 } else if meta.path.is_ident("polymorphic") && assoc.is_none() {
-                    assoc = Some(BelongsTo { model: None, field: f.ident.clone().unwrap(), optional: false });
+                    assoc = Some(new(None));
                 } else if assoc.is_none() {
-                    assoc = Some(BelongsTo { model: Some(meta.path.clone()), field: f.ident.clone().unwrap(), optional: false });
-                } else {
+                    assoc = Some(new(Some(meta.path.clone())));
+                } else if polymorphic {
                     return Err(meta.error("expected `optional`"));
+                } else {
+                    return Err(meta.error("expected `optional`, `counter_cache` or `touch`"));
                 }
                 Ok(())
             })?;
@@ -613,6 +643,21 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             }
         }
     });
+    let belongs_to_syncs = belongs_to.iter().filter(|a| a.counter_cache.is_some() || a.touch).map(|a| {
+        let model = &a.model;
+        let name = a.field.to_string();
+        let counter_cache = match &a.counter_cache {
+            Some(column) => quote! { Some(#column) },
+            None => quote! { None },
+        };
+        let touch = a.touch;
+        quote! { ::nails::record::sync_belongs_to::<Self, #model>(self, #name, #counter_cache, #touch, destroyed)?; }
+    });
+    let counter_caches = belongs_to.iter().filter_map(|a| {
+        let column = a.counter_cache.as_ref()?;
+        let name = a.field.to_string();
+        Some(quote! { (#name, #column) })
+    });
     let belongs_to_checks = belongs_to.iter().filter(|a| !a.optional).map(|a| {
         let field = &a.field;
         let name = field.to_string();
@@ -709,6 +754,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             const PARAM_KEY: &'static str = #param_key;
             const COLUMNS: &'static [&'static str] = &[#(#column_names),*];
             const HAS_CALLBACKS: bool = #has_callbacks;
+            const COUNTER_CACHES: &'static [(&'static str, &'static str)] = &[#(#counter_caches),*];
 
             fn id(&self) -> i64 { self.id }
             fn set_id(&mut self, id: i64) { self.id = id; }
@@ -768,6 +814,12 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
 
             fn destroy_dependents(&self) -> ::nails::Result<()> {
                 #( #dependents )*
+                Ok(())
+            }
+
+            #[allow(unused_variables)]
+            fn sync_belongs_to(&self, destroyed: bool) -> ::nails::Result<()> {
+                #( #belongs_to_syncs )*
                 Ok(())
             }
         }
