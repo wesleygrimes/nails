@@ -80,6 +80,7 @@ pub struct Account {
     pub id: i64,
     pub balance: i64,
     pub lock_version: i64,
+    pub updated_at: DateTime,
 }
 
 impl Validations for Account {}
@@ -175,14 +176,19 @@ fn active_record() {
     post.save().unwrap();
 
     // optimistic locking: the second of two edits to one version fails
-    with_connection(|c| c.execute("CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance INTEGER, lock_version INTEGER NOT NULL DEFAULT 0)", &[])).unwrap();
+    with_connection(|c| {
+        c.execute("CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance INTEGER, lock_version INTEGER NOT NULL DEFAULT 0, updated_at TEXT)", &[])
+    })
+    .unwrap();
     let mut first = Account::create(&params(&[("balance", "10")])).unwrap();
     let mut second = Account::find(first.id).unwrap();
     first.balance = 20;
     first.save().unwrap();
     second.balance = 30;
+    let stale = second.clone();
     assert!(matches!(second.save(), Err(Error::StaleObject(_))));
-    assert_eq!((first.lock_version, second.lock_version, second.reload().unwrap().balance), (1, 0, 20));
+    assert_eq!((second.lock_version, second.updated_at, second.changed_attributes()), (0, stale.updated_at, vec!["balance"]));
+    assert_eq!((first.lock_version, second.reload().unwrap().balance), (1, 20));
     assert!(matches!(second.destroy(), Err(Error::StaleObject(_))));
     first.with_lock(|a| a.update(&params(&[("balance", "25")]))).unwrap();
     assert_eq!(first.lock_version, 2);

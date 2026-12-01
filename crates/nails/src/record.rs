@@ -410,14 +410,17 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks {
     // -- Persistence -------------------------------------------------------
 
     /// `post.save`: validates, stamps timestamps, then INSERTs or UPDATEs.
-    /// Returns `Error::RecordInvalid(errors)` when validation fails.
+    /// Returns `Error::RecordInvalid(errors)` when validation fails. When the
+    /// save rolls back, the record is left as it was before, so it can be
+    /// retried.
     fn save(&mut self) -> Result<()> {
         self.before_validation()?;
         let errors = self.errors();
         if !errors.is_empty() {
             return Err(Error::RecordInvalid(errors));
         }
-        transaction(|| {
+        let before = self.clone();
+        let result = transaction(|| {
             let creating = self.is_new_record();
             self.before_save()?;
             if creating {
@@ -432,7 +435,11 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks {
                 self.after_update()?
             }
             self.after_save()
-        })
+        });
+        if result.is_err() {
+            *self = before;
+        }
+        result
     }
 
     /// The INSERT/UPDATE behind `save`, without validations or callbacks.
@@ -478,8 +485,7 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks {
             }
             let updated = with_connection(|c| c.execute(&sql, &bind_values(&binds)))?;
             log_sql(&format!("{} Update", Self::MODEL_NAME), &sql, &binds, started);
-            if let Some(version) = lock.filter(|_| updated == 0) {
-                self.assign_attribute(LOCK_COLUMN, &version.to_string());
+            if lock.is_some() && updated == 0 {
                 return Err(Error::StaleObject(format!("Attempted to update a stale object: {}.", Self::MODEL_NAME)));
             }
         }
