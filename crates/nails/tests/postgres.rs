@@ -242,8 +242,8 @@ fn postgres() {
         )
     });
     assert!(orphan.is_err());
-    let dir = std::env::temp_dir().join(format!("nails_pg_fixtures_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
     std::fs::write(dir.join("comments.yml"), "later:\n  post: fixture_post\n  body: before its post\n").unwrap();
     std::fs::write(dir.join("posts.yml"), "fixture_post:\n  title: From a fixture\n").unwrap();
     nails::testing::load_fixtures(&dir).unwrap();
@@ -285,7 +285,7 @@ fn postgres() {
     // Rollback and the schema dump.
     migration::rollback(&migrations(), 1).unwrap();
     assert!(!with_connection(|c| c.table_exists("taggings")).unwrap());
-    let schema = std::env::temp_dir().join(format!("nails_pg_schema_{}.sql", std::process::id()));
+    let schema = tmp.path().join("schema.sql");
     migration::dump_schema(&schema).unwrap();
     let dump = std::fs::read_to_string(&schema).unwrap();
     assert!(dump.contains("CREATE TABLE public.posts"), "{dump}");

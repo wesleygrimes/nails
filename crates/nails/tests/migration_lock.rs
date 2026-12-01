@@ -17,8 +17,8 @@ fn create_comments(m: &mut Schema) {
 
 #[test]
 fn concurrent_migrations() {
-    let db = std::env::temp_dir().join(format!("nails_migration_lock_{}.sqlite3", std::process::id()));
-    let _ = std::fs::remove_file(&db);
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("migration_lock.sqlite3");
     nails::record::establish_connection(&db);
     let migrations = [Migration::new("1", "CreatePosts", create_posts), Migration::new("2", "CreateComments", create_comments)];
 

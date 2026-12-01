@@ -14,7 +14,8 @@ fn welcome() -> Mail {
 
 #[test]
 fn mailer() {
-    let root = std::env::temp_dir().join(format!("nails_mailer_{}", std::process::id()));
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
     let views = root.join("app/views");
     std::fs::create_dir_all(views.join("user_mailer")).unwrap();
     std::fs::create_dir_all(views.join("layouts")).unwrap();
@@ -72,6 +73,4 @@ fn mailer() {
 
     let missing = Mail::new("user_mailer/missing").render().unwrap_err();
     assert!(missing.to_string().contains("Missing template user_mailer/missing"), "{missing}");
-
-    let _ = std::fs::remove_dir_all(&root);
 }

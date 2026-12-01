@@ -51,8 +51,8 @@ fn job_state(id: i64) -> (i64, bool, bool) {
 
 #[test]
 fn job_queue() {
-    let db = std::env::temp_dir().join(format!("nails_jobs_{}.sqlite3", std::process::id()));
-    let _ = std::fs::remove_file(&db);
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("jobs.sqlite3");
     nails::record::establish_connection(&db);
     let mut jobs = Jobs::default();
     jobs.register::<CountJob>().register::<FlakyJob>();
@@ -115,6 +115,4 @@ fn job_queue() {
     assert_eq!(nails::jobs::clear_finished().unwrap(), 1);
     let left: Vec<i64> = with_connection(|c| c.query("SELECT id FROM nails_jobs ORDER BY id", &[])?.iter().map(|r| r.get_index(0)).collect()).unwrap();
     assert_eq!(left, vec![later, flaky, orphan, mail]);
-
-    let _ = std::fs::remove_file(&db);
 }

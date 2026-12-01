@@ -7,8 +7,8 @@ use nails::testing::travel;
 
 #[test]
 fn rate_limit_store() {
-    let db = std::env::temp_dir().join(format!("nails_rate_limits_{}.sqlite3", std::process::id()));
-    let _ = std::fs::remove_file(&db);
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("rate_limits.sqlite3");
     nails::record::establish_connection(&db);
 
     let minute = Duration::from_secs(60);

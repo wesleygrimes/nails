@@ -29,8 +29,8 @@ fn create_users(m: &mut Schema) {
 fn has_secure_password() {
     // SAFETY: set before anything else in this test binary reads the environment.
     unsafe { std::env::set_var("NAILS_ENV", "test") };
-    let db = std::env::temp_dir().join(format!("nails_secure_password_{}.sqlite3", std::process::id()));
-    let _ = std::fs::remove_file(&db);
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("secure_password.sqlite3");
     nails::record::establish_connection(&db);
     migration::migrate(&[Migration::new("1", "CreateUsers", create_users)]).unwrap();
 
@@ -57,6 +57,4 @@ fn has_secure_password() {
 
     let long = User::new(&Params::from_pairs(&[("password", &"a".repeat(73))]));
     assert_eq!(long.errors().full_messages(), ["Password is too long (maximum is 72 bytes)"]);
-
-    let _ = std::fs::remove_file(&db);
 }

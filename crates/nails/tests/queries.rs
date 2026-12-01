@@ -178,8 +178,8 @@ fn p(pairs: &[(&str, &str)]) -> Params {
 
 #[test]
 fn associations_and_includes() {
-    let db = std::env::temp_dir().join(format!("nails_queries_{}.sqlite3", std::process::id()));
-    let _ = std::fs::remove_file(&db);
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("queries.sqlite3");
     nails::record::establish_connection(&db);
     migration::migrate(&[Migration::new("1", "Schema", schema)]).unwrap();
 
@@ -408,6 +408,4 @@ fn associations_and_includes() {
     assert_eq!(forum("rails").topics_count, 0);
     Forum::reset_counters(rust.id, Forum::TOPICS).unwrap();
     assert_eq!(forum("rust").topics_count, 0);
-
-    let _ = std::fs::remove_file(&db);
 }

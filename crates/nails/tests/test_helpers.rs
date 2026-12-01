@@ -70,8 +70,8 @@ impl Job for CleanupJob {
 
 #[test]
 fn jobs_mail_and_fixtures() {
-    let db = std::env::temp_dir().join(format!("nails_test_helpers_{}.sqlite3", std::process::id()));
-    let _ = std::fs::remove_file(&db);
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("test_helpers.sqlite3");
     nails::record::establish_connection(&db);
     let mut jobs = Jobs::default();
     jobs.register::<CleanupJob>();
@@ -106,8 +106,8 @@ fn jobs_mail_and_fixtures() {
         assert_no_emails(|| message.deliver().unwrap());
     }));
 
-    let dir = std::env::temp_dir().join(format!("nails_test_helpers_fixtures_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tmp.path().join("fixtures");
+    std::fs::create_dir(&dir).unwrap();
     with_connection(|c| {
         c.execute_batch("CREATE TABLE events (id integer PRIMARY KEY, starts_at datetime(6), ends_at datetime(6), created_at datetime(6), on_day date)")
     })
@@ -125,7 +125,4 @@ fn jobs_mail_and_fixtures() {
     std::fs::write(dir.join("events.yml"), "bad:\n  starts_at: {{ yesterday }}\n").unwrap();
     let error = load_fixtures(&dir).unwrap_err().to_string();
     assert!(error.contains("unknown placeholder {{ yesterday }}"), "{error}");
-
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_file(&db);
 }

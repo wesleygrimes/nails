@@ -154,8 +154,8 @@ fn params(pairs: &[(&str, &str)]) -> Params {
 
 #[test]
 fn active_record() {
-    let db = std::env::temp_dir().join(format!("nails_records_{}.sqlite3", std::process::id()));
-    let _ = std::fs::remove_file(&db);
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("records.sqlite3");
     nails::record::establish_connection(&db);
     migration::migrate(&[Migration::new("1", "CreatePosts", create_posts), Migration::new("2", "CreateComments", create_comments)]).unwrap();
 
@@ -398,8 +398,6 @@ fn active_record() {
     assert_eq!(with_connection(|c| c.columns("comments")).unwrap(), ["id", "created_at", "updated_at", "post_id", "body", "rating"]);
     assert_eq!(schema("PRAGMA index_list(comments)"), 1);
     assert_eq!(schema("PRAGMA foreign_key_list(comments)"), 1);
-
-    let _ = std::fs::remove_file(&db);
 }
 
 #[test]

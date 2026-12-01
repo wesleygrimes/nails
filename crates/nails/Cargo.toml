@@ -51,3 +51,6 @@ webpki-roots = { version = "1", optional = true }
 system-tests = ["dep:tokio-tungstenite", "dep:futures-util"]
 # The PostgreSQL adapter (`adapter: postgresql` in config/database.yml).
 postgres = ["dep:postgres", "dep:bytes", "dep:hashlink", "dep:rustls", "dep:tokio-postgres-rustls", "dep:webpki-roots", "rust_decimal/db-postgres"]
+
+[dev-dependencies]
+tempfile = "3.27.0"
