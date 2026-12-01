@@ -15,6 +15,7 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | `Post.where(title: "x").order(...)` | `Post::where_eq("title", "x").order("...").load()` |
 | `Post.where(id: [1, 2])`, `joins(...)` | `.where_in("id", &[1, 2])`, `.joins("INNER JOIN ...")` |
 | `Post.where(...).ids`, `delete_all`, `destroy_all` | same names on `Relation` |
+| `has_secure_password` | `#[nails(has_secure_password)]` with `password_digest` and `#[nails(skip)]` `password`/`password_confirmation` fields → `user.authenticate(pw)`, `User::authenticate_by("email_address", email, pw)?` |
 | `before_save :set_slug` | `#[nails(callbacks)]` + `impl Callbacks { fn before_save }` |
 | `ActiveRecord::Base.transaction { }` | `nails::transaction(\|\| { ... })` (nests via savepoints) |
 | `ActiveRecord::Base.connection.select_all(sql)` | `nails::record::with_connection(\|c\| c.query(sql, &[id.to_value()]))` |
@@ -43,6 +44,7 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | Rails | Nails |
 |---|---|
 | `resources :posts` | `r.resources::<PostsController>("posts")` |
+| `resource :session, only: [:new, :create, :destroy]` | `r.resource_only::<SessionsController>("session", &["new", "create", "destroy"])` |
 | `root "posts#index"` | `r.root(PostsController::index)` |
 | `params.expect(post: [:title])` | `c.params().expect("post", &["title"])` |
 | `before_action :authenticate, only: [:edit]` | `fn before_action(c)` + `c.action_in(&["edit"])` |
@@ -93,6 +95,7 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | `bin/rails server` (code reloading) | `nails server`: rebuilds and restarts on `.rs` changes; compile errors show in the browser |
 | `bin/rails db:migrate`, `routes`, `s` | `nails db:migrate`, `nails routes`, `nails s` |
 | `bin/rails runner "Post.count"` | `nails runner 'Post::count()?'` |
+| `bin/rails generate authentication` | `nails g authentication`, then `require_authentication(c)` in a controller's `before_action` and `Current::user(c)` (no password resets yet) |
 | `bin/rails generate script backfill` | `nails g script backfill` → `nails runner script/backfill.rs` |
 | `bin/rails console` | `nails console` (one expression per line, no saved variables) |
 | `bin/rails dbconsole` | `nails dbconsole` (psql or sqlite3) |
@@ -101,6 +104,6 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | `Rails.application.credentials.dig(:aws, :key)` | `nails::credentials().get("aws.key")` |
 
 Generators: `scaffold`, `model`, `migration`, `controller`, `job`, `mailer`,
-`script` and `system_test`. Field types: `string`, `text`, `integer`, `float`,
+`script`, `system_test` and `authentication`. Field types: `string`, `text`, `integer`, `float`,
 `decimal`, `boolean`, `date`, `datetime` and `references`.
 

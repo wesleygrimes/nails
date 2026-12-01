@@ -35,6 +35,9 @@ fi
 perl -pi -e 's/commentable_type: Commentable/commentable_type: Post/' test/fixtures/comments.yml
 "$nails" g job ProcessPost
 "$nails" g mailer Notifier welcome
+if [[ " $* " != *" --api "* ]]; then
+  "$nails" g authentication
+fi
 "$nails" db:migrate
 "$nails" test
 "$nails" runner 'Post::count()?'

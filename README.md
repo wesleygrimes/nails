@@ -139,7 +139,7 @@ blog/
 - **Views:** Jinja templates with Rails helper names: `link_to`,
   `form_with`, `content_for`, partials and JSON views.
 - **Generators:** `scaffold`, `model`, `migration`, `controller`, `job`,
-  `mailer`, `script` and `system_test`.
+  `mailer`, `script`, `system_test` and `authentication`.
 - **Jobs and mail:** `perform_later`, mailers with `deliver_later`, and a
   mail preview at `/nails/mails` in development.
 - **Testing:** fixtures, integration tests, `assert_select`, and system tests
