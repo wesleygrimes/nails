@@ -6,10 +6,48 @@ use std::process::Command;
 use crate::templates::app as t;
 use crate::{create_file, framework_path};
 
-pub fn run(args: &[String]) -> Result<(), String> {
-    let Some(path) = args.iter().find(|a| !a.starts_with('-')) else {
-        return Err("Usage: nails new APP_PATH".into());
+/// The databases `nails new -d` accepts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Database {
+    Sqlite,
+    Postgres,
+}
+
+/// Splits `nails new` arguments into the app path and the database, accepting
+/// `-d NAME`, `--database NAME` and `--database=NAME` like Rails.
+fn parse(args: &[String]) -> Result<(String, Database), String> {
+    let mut path = None;
+    let mut database = "sqlite3".to_string();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "-d" || arg == "--database" {
+            database = iter.next().ok_or("Usage: nails new APP_PATH [-d sqlite3|postgresql]")?.clone();
+        } else if let Some(value) = arg.strip_prefix("--database=") {
+            database = value.to_string();
+        } else if !arg.starts_with('-') && path.is_none() {
+            path = Some(arg.clone());
+        }
+    }
+    let path = path.ok_or("Usage: nails new APP_PATH [--api] [-d sqlite3|postgresql]")?;
+    let database = match database.as_str() {
+        "sqlite3" | "sqlite" => Database::Sqlite,
+        "postgresql" | "postgres" => Database::Postgres,
+        other => return Err(format!("Invalid value for --database option. Supported for preconfiguration are: sqlite3, postgresql (got {other:?}).")),
     };
+    Ok((path, database))
+}
+
+/// `config/database.yml`, as `rails new` writes it for each adapter.
+fn database_yml(name: &str, database: Database) -> String {
+    match database {
+        Database::Sqlite => crate::templates::app::DATABASE_YML_SQLITE.to_string(),
+        Database::Postgres => crate::templates::app::DATABASE_YML_POSTGRES.replace("__APP__", name),
+    }
+}
+
+pub fn run(args: &[String]) -> Result<(), String> {
+    let (path, database) = parse(args)?;
+    let path = path.as_str();
     let root = PathBuf::from(path);
     if root.join("Cargo.toml").exists() {
         return Err(format!(
@@ -61,13 +99,16 @@ pub fn run(args: &[String]) -> Result<(), String> {
         if api && html_only.contains(rel) {
             continue;
         }
-        let contents = if api && *rel == "src/lib.rs" {
+        let contents = if *rel == "Cargo.toml" && database == Database::Postgres {
+            contents.replace("nails = { path = \"__NAILS_PATH__\" }", "nails = { path = \"__NAILS_PATH__\", features = [\"postgres\"] }")
+        } else if api && *rel == "src/lib.rs" {
             contents.replace("        .seeds(seeds::run)\n", "        .seeds(seeds::run)\n        .api_only()\n")
         } else {
             contents.to_string()
         };
         create_file(&root, rel, &fill(&contents))?;
     }
+    create_file(&root, "config/database.yml", &database_yml(&name, database))?;
     for (code, message) in [
         ("400", "The server cannot process the request due to a client error."),
         ("404", "The page you were looking for doesn't exist."),
@@ -86,6 +127,42 @@ pub fn run(args: &[String]) -> Result<(), String> {
             println!("         \x1b[1;32mrun\x1b[0m  git init from \".\"");
         }
     }
-    println!("\nDone! Next:\n\n  cd {path}\n  nails generate scaffold Post title:string body:text\n  nails db:migrate\n  nails server\n");
+    let postgres_note = if database == Database::Postgres { "  # Postgres must be running; config/database.yml has the connection.\n" } else { "" };
+    println!(
+        "\nDone! Next:\n\n  cd {path}\n{postgres_note}  nails db:create\n  nails generate scaffold Post title:string body:text\n  nails db:migrate\n  nails server\n"
+    );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_the_database_option() {
+        assert_eq!(parse(&args(&["blog"])).unwrap(), ("blog".into(), Database::Sqlite));
+        assert_eq!(parse(&args(&["-d", "postgresql", "blog"])).unwrap(), ("blog".into(), Database::Postgres));
+        assert_eq!(parse(&args(&["blog", "--database=postgresql", "--api"])).unwrap(), ("blog".into(), Database::Postgres));
+        assert_eq!(parse(&args(&["blog", "--database", "sqlite3"])).unwrap(), ("blog".into(), Database::Sqlite));
+        assert!(parse(&args(&["blog", "-d", "mysql"])).is_err());
+        assert!(parse(&args(&["-d", "postgresql"])).is_err());
+    }
+
+    #[test]
+    fn database_yml_loads_for_each_environment() {
+        let root = std::path::Path::new("/app");
+        let sqlite = database_yml("blog", Database::Sqlite);
+        for env in ["development", "test", "production"] {
+            assert_eq!(nails::db::Config::from_yaml(root, &sqlite, env).unwrap(), nails::db::Config::Sqlite(root.join(format!("storage/{env}.sqlite3"))));
+        }
+        let postgres = database_yml("blog", Database::Postgres);
+        for env in ["development", "test"] {
+            let config = nails::db::Config::from_yaml(root, &postgres, env).unwrap();
+            assert_eq!(config, nails::db::Config::Postgres(format!("dbname='blog_{env}' host='localhost'")));
+        }
+    }
 }

@@ -14,7 +14,7 @@ use std::process::{Command, exit};
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const USAGE: &str = "Usage:
-  nails new APP_PATH [--api]                 Create a new Nails application
+  nails new APP_PATH [--api] [-d DATABASE]   Create a new Nails application
 
 Inside an application:
   nails generate GENERATOR [args] (g)        scaffold, model, controller, migration, job, mailer
@@ -22,7 +22,7 @@ Inside an application:
                                              --no-reload to skip)
   nails console                    (c)       Evaluate Rust expressions against the app
   nails runner 'CODE' | script/X.rs  (r)     Run code or a script with the app booted
-  nails dbconsole                  (db)      Open sqlite3 on the database
+  nails dbconsole                  (db)      Open psql or sqlite3 on the database
   nails credentials:edit [-e ENV]            Edit encrypted credentials in $EDITOR
   nails credentials:show [-e ENV]            Print the decrypted credentials
   nails db:migrate                           Run pending migrations

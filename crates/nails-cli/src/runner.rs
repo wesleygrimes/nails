@@ -118,11 +118,15 @@ pub fn console(root: &Path) -> Result<(), String> {
     }
 }
 
-/// `nails dbconsole`: sqlite3 on the app's database.
+/// `nails dbconsole`: psql or sqlite3 on the app's database, found the same
+/// way the app finds it (`DATABASE_URL`, then config/database.yml).
 pub fn dbconsole(root: &Path) -> Result<(), String> {
     let env = std::env::var("NAILS_ENV").unwrap_or_else(|_| "development".into());
-    let db = std::env::var("DATABASE_PATH").unwrap_or_else(|_| root.join(format!("storage/{env}.sqlite3")).display().to_string());
-    let status =
-        Command::new("sqlite3").arg(&db).status().map_err(|_| "Couldn't find database client: sqlite3. Check your $PATH and try again.".to_string())?;
+    let (client, target) = match nails::db::Config::load(root, &env).map_err(|e| e.to_string())? {
+        nails::db::Config::Sqlite(path) => ("sqlite3", path.display().to_string()),
+        // psql takes a postgres:// URL or `key=value` pairs as its database name.
+        nails::db::Config::Postgres(conninfo) => ("psql", conninfo),
+    };
+    let status = Command::new(client).arg(&target).status().map_err(|_| format!("Couldn't find database client: {client}. Check your $PATH and try again."))?;
     std::process::exit(status.code().unwrap_or(0));
 }

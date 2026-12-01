@@ -24,10 +24,51 @@ path = "test/main.rs"
 
 A [Nails](https://github.com/) __VERSION__ application.
 
-    nails db:prepare     # create the database and run migrations
+    nails db:create      # create the database (config/database.yml)
+    nails db:migrate     # run migrations
+    nails db:prepare     # both of the above
     nails server         # http://localhost:3000
     nails routes         # list routes
     nails test           # cargo test
+"##;
+
+    pub const DATABASE_YML_SQLITE: &str = r##"# SQLite. The database files live in storage/.
+#
+# DATABASE_URL overrides this file, e.g. postgres://user:pass@host/db or
+# sqlite3:storage/other.sqlite3.
+default: &default
+  adapter: sqlite3
+
+development:
+  <<: *default
+  database: storage/development.sqlite3
+
+test:
+  <<: *default
+  database: storage/test.sqlite3
+
+production:
+  <<: *default
+  database: storage/production.sqlite3
+"##;
+
+    pub const DATABASE_YML_POSTGRES: &str = r##"# PostgreSQL. Create the databases with `nails db:create`.
+#
+# Add username, password and port here if your server needs them. In
+# production, set DATABASE_URL (postgres://user:pass@host/db); it overrides
+# this file.
+default: &default
+  adapter: postgresql
+  host: localhost
+
+development:
+  <<: *default
+  database: __APP___development
+
+# Dropped and recreated by `nails test`; its name must contain "test".
+test:
+  <<: *default
+  database: __APP___test
 "##;
 
     pub const GITIGNORE: &str = r##"/target
