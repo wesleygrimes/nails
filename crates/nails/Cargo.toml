@@ -21,7 +21,7 @@ futures-util = { version = "0.3.34", default-features = false, features = ["sink
 hex = "0.4"
 hmac = "0.13"
 http-body-util = "0.1.5"
-lettre = { version = "0.11.24", default-features = false, features = ["builder", "smtp-transport", "rustls-tls"] }
+lettre = { version = "0.11.24", default-features = false, features = ["builder", "pool", "smtp-transport", "rustls-tls"] }
 minijinja = { version = "2", features = ["loader", "json"] }
 nails-macros = { version = "0.1.0", path = "../nails-macros" }
 pbkdf2 = "0.13"

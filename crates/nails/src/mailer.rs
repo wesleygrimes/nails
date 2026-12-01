@@ -8,6 +8,7 @@
 //!
 //! Override with `NAILS_MAIL_DELIVERY=file|test|smtp`.
 
+use std::sync::Mutex;
 use std::time::Instant;
 
 use lettre::message::{MultiPart, header::ContentType};
@@ -103,7 +104,7 @@ impl Mail {
         let host = crate::app::current().map(|a| a.default_host.clone()).unwrap_or_else(|| "localhost".into());
         let now = chrono::Utc::now();
         Ok(Message {
-            id: format!("{}.{}@{}.mail", now.timestamp_micros(), std::process::id(), host.split(':').next().unwrap_or("localhost")),
+            id: message_id(now.timestamp_micros(), host.split(':').next().unwrap_or("localhost")),
             mailer: format!("{}#{action}", cruet::to_pascal_case(mailer)),
             from: self.from.clone().or_else(|| std::env::var("MAIL_FROM").ok()).unwrap_or_else(|| "from@example.com".into()),
             to: self.to.clone(),
@@ -130,6 +131,30 @@ impl Mail {
     pub fn deliver_later(self) -> Result<i64> {
         MailDeliveryJob { message: self.render()? }.perform_later()
     }
+}
+
+/// `<timestamp>.<random hex>@<host>.mail`: the timestamp keeps the dev inbox in
+/// order, the random part keeps ids unique across threads and processes.
+fn message_id(timestamp_micros: i64, host: &str) -> String {
+    let mut bytes = [0u8; 8];
+    rand::fill(&mut bytes);
+    format!("{timestamp_micros}.{}@{host}.mail", hex::encode(bytes))
+}
+
+/// One pooled transport per process, rebuilt if `SMTP_URL` changes. A bad
+/// URL is not cached, so each delivery reports it.
+fn smtp_transport() -> Result<lettre::SmtpTransport> {
+    static TRANSPORT: Mutex<Option<(String, lettre::SmtpTransport)>> = Mutex::new(None);
+    let url = std::env::var("SMTP_URL").map_err(|_| Error::Other("SMTP_URL is not set".into()))?;
+    let mut cached = TRANSPORT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((cached_url, transport)) = cached.as_ref()
+        && *cached_url == url
+    {
+        return Ok(transport.clone());
+    }
+    let transport = lettre::SmtpTransport::from_url(&url).map_err(|e| Error::Other(format!("SMTP_URL: {e}")))?.build();
+    *cached = Some((url, transport.clone()));
+    Ok(transport)
 }
 
 thread_local! {
@@ -167,9 +192,7 @@ impl Message {
             "test" => DELIVERIES.with(|d| d.borrow_mut().push(self.clone())),
             "smtp" => {
                 use lettre::Transport;
-                let url = std::env::var("SMTP_URL").map_err(|_| Error::Other("SMTP_URL is not set".into()))?;
-                let transport = lettre::SmtpTransport::from_url(&url).map_err(|e| Error::Other(format!("SMTP_URL: {e}")))?.build();
-                transport.send(&self.to_lettre()?).map_err(|e| Error::Other(format!("SMTP delivery failed: {e}")))?;
+                smtp_transport()?.send(&self.to_lettre()?).map_err(|e| Error::Other(format!("SMTP delivery failed: {e}")))?;
             }
             _ => {
                 let dir = crate::app::current().map(|a| a.root.clone()).unwrap_or_else(|| std::env::current_dir().unwrap_or_default()).join("tmp/mails");
@@ -197,7 +220,10 @@ impl Message {
     /// The RFC 5322 message, for SMTP or saving as `.eml`.
     pub fn to_lettre(&self) -> Result<lettre::Message> {
         let addr = |a: &str| a.parse().map_err(|e| Error::Other(format!("invalid address {a:?}: {e}")));
-        let mut b = lettre::Message::builder().from(addr(&self.from)?).subject(self.subject.clone());
+        let mut b = lettre::Message::builder().message_id(Some(format!("<{}>", self.id))).from(addr(&self.from)?).subject(self.subject.clone());
+        if let Ok(date) = chrono::DateTime::parse_from_rfc2822(&self.date) {
+            b = b.date(date.into());
+        }
         for a in &self.to {
             b = b.to(addr(a)?);
         }
@@ -297,4 +323,12 @@ pub(crate) fn inbox(root: &std::path::Path, path: &str) -> Option<Response> {
         body.push_str(&format!("<h2>Text</h2><pre>{}</pre>", h(text)));
     }
     Some(page(&m.subject, body))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn message_ids_are_unique_within_the_same_microsecond() {
+        assert_ne!(super::message_id(1, "localhost"), super::message_id(1, "localhost"));
+    }
 }
