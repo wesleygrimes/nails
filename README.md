@@ -1,13 +1,27 @@
 # Nails
 
-Nails brings Rails conventions to Rust. You get the same app layout, the same
-generators, the same REST routes and the same scaffold output. Under the hood
-it uses axum and tokio for HTTP, SQLite or Postgres for the database and minijinja for
-templates. Your own code stays synchronous, like Rails: models and controllers
-are plain functions with no `.await`. Views are `.html.jinja` files.
+Rails conventions, in Rust.
 
-If you know Rails, most of what you need is in the [Rails → Nails](#rails--nails)
-tables below.
+If you know Rails, you already know most of Nails. `nails new`, `nails g
+scaffold`, `db:migrate`, fixtures and system tests all work the way you
+expect, with the same names and the same app layout. Your models and
+controllers are plain synchronous Rust, with no `.await`. Under the hood
+it's axum and tokio for HTTP, SQLite or Postgres for data, and minijinja for
+views (`.html.jinja` files).
+
+> **Status:** Nails is young and built by one person. Try it out and build
+> side projects with it, but it isn't ready for production yet. Missing
+> pieces are tracked in the [Rails parity issues][parity].
+
+[parity]: https://github.com/wesleygrimes/nails/issues?q=is%3Aissue+is%3Aopen+label%3A%22rails+parity%22
+
+**Contents:** [Quick start](#quick-start) ·
+[What `nails new` makes](#what-nails-new-makes) ·
+[A short tour](#a-short-tour) ·
+[Rails → Nails](#rails--nails) ·
+[How Nails compares](#how-nails-compares) ·
+[What's missing](#whats-missing) ·
+[Contributing](#contributing)
 
 ## Quick start
 
@@ -400,57 +414,16 @@ typed SQL, migrations, deployment). It isn't a framework and has no
 generators or ORM. You assemble the pieces yourself. The two projects aren't
 related.
 
-## Workspace layout
+## What's missing
 
-```text
-nails/
-├── crates/
-│   ├── nails/                  # the framework
-│   │   ├── src/
-│   │   │   ├── app.rs          # Application, boot, the HTTP server, db:* commands
-│   │   │   ├── record.rs       # Active Record: Model, Relation, validations, transactions
-│   │   │   ├── assoc.rs        # associations and includes
-│   │   │   ├── db.rs           # Value, Row, Connection (SQLite and Postgres)
-│   │   │   ├── db/             # config/database.yml, the Postgres backend
-│   │   │   ├── migration.rs    # migration DSL, schema_migrations, schema dump
-│   │   │   ├── controller.rs   # Controller, Ctx, respond_to, filters
-│   │   │   ├── routing.rs      # resources and path helpers
-│   │   │   ├── view.rs         # minijinja views and helpers
-│   │   │   ├── session.rs  cookies.rs  credentials.rs  params.rs
-│   │   │   ├── jobs.rs  mailer.rs
-│   │   │   ├── testing.rs      # IntegrationTest, fixtures, assertions
-│   │   │   └── system_testing* # SystemTest and a small Chrome DevTools client
-│   │   └── tests/              # records, queries, jobs, postgres
-│   ├── nails-macros/           # #[derive(Model)]
-│   └── nails-cli/              # the `nails` command
-│       └── src/                # new, generate, dev server, runner, credentials, templates
-├── .github/                    # CI, issue and PR templates
-├── CONTRIBUTING.md
-└── README.md
-```
+Rails features Nails doesn't have yet are tracked as [Rails parity
+issues][parity]: Active Storage, Action Cable, MySQL, Kamal deploys and a few
+smaller gaps. Pick one up, or open an issue for anything else you miss.
 
-## Not built yet
+## Contributing
 
-- `includes` on a polymorphic `belongs_to`
-- Removing a reference column (SQLite needs a table rebuild)
-- Action Cable and Active Storage
-- A console that keeps variables between lines
-- Kamal deploys
-- MySQL
-
-## Working on Nails
-
-```sh
-cargo test --workspace                    # framework, macros and CLI
-cargo test -p nails --features system-tests   # adds the headless Chrome code
-
-# Against a real Postgres (the database is dropped and recreated):
-NAILS_TEST_DATABASE_URL=postgres://postgres@localhost/nails_test \
-  cargo test -p nails --features postgres --test postgres
-```
-
-System tests look for Chrome on the usual paths. Set `CHROME_PATH` to point at
-a different binary.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, running the tests and how
+the code is laid out.
 
 ## License
 

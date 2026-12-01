@@ -7,7 +7,8 @@ allows.
 ## Before you start
 
 For anything bigger than a small fix, open an issue first so we can agree on
-the shape of the API. The "Not built yet" list in the README is the backlog.
+the shape of the API. The [Rails parity issues](https://github.com/wesleygrimes/nails/issues?q=is%3Aissue+is%3Aopen+label%3A%22rails+parity%22)
+are the backlog.
 
 ## Setup
 
@@ -44,6 +45,35 @@ nails db:migrate && nails test && nails server
 
 System tests (`nails g system_test`, `nails test:system`) need Chrome. Set
 `CHROME_PATH` if it isn't in the usual place.
+
+## How the code is laid out
+
+```text
+nails/
+├── crates/
+│   ├── nails/                  # the framework
+│   │   ├── src/
+│   │   │   ├── app.rs          # Application, boot, the HTTP server, db:* commands
+│   │   │   ├── record.rs       # Active Record: Model, Relation, validations, transactions
+│   │   │   ├── assoc.rs        # associations and includes
+│   │   │   ├── db.rs           # Value, Row, Connection (SQLite and Postgres)
+│   │   │   ├── db/             # config/database.yml, the Postgres backend
+│   │   │   ├── migration.rs    # migration DSL, schema_migrations, schema dump
+│   │   │   ├── controller.rs   # Controller, Ctx, respond_to, filters
+│   │   │   ├── routing.rs      # resources and path helpers
+│   │   │   ├── view.rs         # minijinja views and helpers
+│   │   │   ├── session.rs  cookies.rs  credentials.rs  params.rs
+│   │   │   ├── jobs.rs  mailer.rs
+│   │   │   ├── testing.rs      # IntegrationTest, fixtures, assertions
+│   │   │   └── system_testing* # SystemTest and a small Chrome DevTools client
+│   │   └── tests/              # records, queries, jobs, postgres
+│   ├── nails-macros/           # #[derive(Model)]
+│   └── nails-cli/              # the `nails` command
+│       └── src/                # new, generate, dev server, runner, credentials, templates
+├── .github/                    # CI, issue and PR templates
+├── CONTRIBUTING.md
+└── README.md
+```
 
 ## Style
 
