@@ -10,10 +10,12 @@ use std::rc::Rc;
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use postgres::types::{FromSql, IsNull, ToSql, Type, to_sql_checked};
-use postgres::{Client, NoTls, Statement};
+use postgres::{Client, Statement};
 
 use super::{FromValue, Row, Value, quote_ident};
 use crate::error::{Error, Result};
+
+mod tls;
 
 type BoxError = Box<dyn std::error::Error + Sync + Send>;
 
@@ -63,7 +65,10 @@ pub(super) fn error(e: postgres::Error) -> Error {
             Some(detail) => format!("{}: {} ({detail})", db.severity(), db.message()),
             None => format!("{}: {}", db.severity(), db.message()),
         }),
-        None => Error::Database(e.to_string()),
+        None => Error::Database(match std::error::Error::source(&e) {
+            Some(cause) => format!("{e}: {cause}"),
+            None => e.to_string(),
+        }),
     }
 }
 
@@ -90,7 +95,8 @@ pub(super) fn number_placeholders(sql: &str) -> String {
 
 impl Postgres {
     pub(super) fn connect(conninfo: &str) -> Result<Self> {
-        let client = Client::connect(conninfo, NoTls).map_err(error)?;
+        let (config, tls) = tls::config(conninfo)?;
+        let client = config.connect(tls).map_err(error)?;
         Ok(Self { client: RefCell::new(Some(client)), statements: RefCell::default() })
     }
 
@@ -328,11 +334,10 @@ pub(super) fn dump_schema(conninfo: &str) -> Result<Vec<String>> {
 /// Connects to the server's `postgres` database to create or drop the one
 /// `conninfo` names. Returns that database's name and whether it existed.
 fn with_maintenance<T>(conninfo: &str, f: impl FnOnce(&mut Client, &str, bool) -> Result<T>) -> Result<T> {
-    let config: postgres::Config = conninfo.parse().map_err(error)?;
-    let name = config.get_dbname().ok_or_else(|| Error::Other("the database config has no database name".into()))?.to_string();
-    let mut admin = config.clone();
+    let (mut admin, tls) = tls::config(conninfo)?;
+    let name = admin.get_dbname().ok_or_else(|| Error::Other("the database config has no database name".into()))?.to_string();
     admin.dbname("postgres");
-    let mut client = admin.connect(NoTls).map_err(error)?;
+    let mut client = admin.connect(tls).map_err(error)?;
     let exists = !client.query("SELECT 1 FROM pg_database WHERE datname = $1", &[&name]).map_err(error)?.is_empty();
     f(&mut client, &name, exists)
 }

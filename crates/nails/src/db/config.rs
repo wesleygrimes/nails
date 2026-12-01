@@ -73,7 +73,9 @@ impl Config {
             "sqlite3" | "sqlite" => Ok(Config::Sqlite(if database == ":memory:" { database.into() } else { root.join(database) })),
             "postgresql" | "postgres" => {
                 let mut parts = vec![format!("dbname={}", quote(&database))];
-                for (key, name) in [("host", "host"), ("port", "port"), ("username", "user"), ("password", "password")] {
+                for (key, name) in
+                    [("host", "host"), ("port", "port"), ("username", "user"), ("password", "password"), ("sslmode", "sslmode"), ("sslrootcert", "sslrootcert")]
+                {
                     if let Some(v) = field(key) {
                         parts.push(format!("{name}={}", quote(&v)));
                     }

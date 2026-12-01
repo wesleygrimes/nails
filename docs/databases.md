@@ -34,6 +34,9 @@ app gets a `config/database.yml`; a SQLite app's says `adapter: sqlite3`.
 `nails dbconsole` opens `psql` or `sqlite3` on whichever database the app
 would use. `pool:` (default 5, or `NAILS_MAX_THREADS`) caps how many
 requests the server runs at once, and so how many connections it opens.
+`sslmode` and `sslrootcert` (in the URL or `database.yml`) work as in libpq:
+`prefer` by default, `require` to insist on TLS, `verify-ca` or `verify-full`
+to check the certificate (against `sslrootcert`, else the Mozilla roots).
 
 On Postgres, migrations create `bigserial` ids, `bigint` references,
 `timestamp(6)` and `numeric` columns, and `db/schema.sql` comes from
