@@ -998,6 +998,7 @@ dependencies = [
  "futures-util",
  "hex",
  "hmac",
+ "http-body-util",
  "lettre",
  "minijinja",
  "nails-macros",

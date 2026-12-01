@@ -8,6 +8,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use axum::extract::{ConnectInfo, State};
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
 
 use crate::controller::{Ctx, Request, Response};
 use crate::error::Error;
@@ -384,7 +386,15 @@ async fn handle(State(app): State<Arc<AppState>>, ConnectInfo(addr): ConnectInfo
         return resp;
     }
 
-    let body = axum::body::to_bytes(body, 16 * 1024 * 1024).await.unwrap_or_default();
+    let limit = std::env::var("NAILS_MAX_BODY_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(16 * 1024 * 1024);
+    let body = match axum::body::to_bytes(body, limit).await {
+        Ok(body) => body,
+        Err(e) => {
+            let status = body_error_status(&e);
+            crate::log(format!("\nRejected {} \"{}\" for {}: {status} ({e})", request.method, request.path, request.remote_ip));
+            return (status, axum::response::Html(format!("<h1>{status}</h1>"))).into_response();
+        }
+    };
 
     let response = tokio::task::spawn_blocking(move || dispatch(app, request, body.to_vec())).await.unwrap_or_else(|e| {
         crate::log(format!("Worker panicked: {e}"));
@@ -396,6 +406,17 @@ async fn handle(State(app): State<Arc<AppState>>, ConnectInfo(addr): ConnectInfo
         builder = builder.header(k, v);
     }
     builder.body(axum::body::Body::from(response.body)).unwrap()
+}
+
+fn body_error_status(e: &axum::Error) -> StatusCode {
+    let mut source = std::error::Error::source(e);
+    while let Some(err) = source {
+        if err.is::<http_body_util::LengthLimitError>() {
+            return StatusCode::PAYLOAD_TOO_LARGE;
+        }
+        source = err.source();
+    }
+    StatusCode::BAD_REQUEST
 }
 
 async fn serve_static(root: &Path, path: &str) -> Option<axum::response::Response> {
@@ -780,5 +801,12 @@ mod tests {
         let cookies: Vec<_> = https.headers.iter().filter(|(k, _)| k == "set-cookie").map(|(_, v)| v).collect();
         assert_eq!(cookies.len(), 2);
         assert!(cookies.iter().all(|c| c.ends_with("; secure")));
+    }
+
+    #[tokio::test]
+    async fn body_errors_are_413_over_the_limit_and_400_otherwise() {
+        let too_big = axum::body::to_bytes(axum::body::Body::from("hello"), 2).await.unwrap_err();
+        assert_eq!(body_error_status(&too_big), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(body_error_status(&axum::Error::new(std::io::Error::other("connection reset"))), StatusCode::BAD_REQUEST);
     }
 }
