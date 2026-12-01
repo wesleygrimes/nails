@@ -1090,6 +1090,7 @@ dependencies = [
  "hmac",
  "http-body-util",
  "lettre",
+ "mime_guess",
  "minijinja",
  "nails-macros",
  "pbkdf2",

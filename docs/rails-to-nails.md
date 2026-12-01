@@ -60,6 +60,9 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | `render :new, status: :unprocessable_entity` | `c.render_status("new", 422, context! { post, errors })` |
 | `respond_to { \|format\| format.json { } }` | `c.respond_to(\|c\| html..., \|c\| json...)` |
 | `render json: @post.errors, status: 422` | `c.render_json(422, &errors.as_json())` |
+| `send_data csv, filename: "posts.csv"`, `send_file path, disposition: :inline` | `c.send_data(csv, Some("posts.csv"), None, Disposition::Attachment)`, `c.send_file(path, None, Disposition::Inline)` (type guessed from the extension; the file is read into memory, not streamed) |
+| `fresh_when etag: @post, last_modified: @post.updated_at`, `stale?` | `if let Some(r) = c.fresh_when(Some(&key), Some(post.updated_at)) { return Ok(r); }` (304 for GET/HEAD; weak ETag), `c.is_stale(...)` |
+| `rescue_from ActiveRecord::RecordNotFound, with: :not_found` | `fn rescue_from(c, error)` on the controller: match the error and return a response, or `Err(error)` for the default page |
 | `cookies.signed[:user_id]`, `cookies.encrypted[:token]` | `c.cookies.signed("user_id")`, `c.cookies.encrypted("token")` |
 | `config.filter_parameters += [:pin]` | `NAILS_FILTER_PARAMETERS=pin` (comma-separated, added to Rails' default list) |
 | `config.force_ssl = true` (production default) | On in production; `NAILS_FORCE_SSL=0` turns it off, `NAILS_FORCE_SSL=1` turns it on elsewhere |
