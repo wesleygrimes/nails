@@ -84,6 +84,16 @@ impl Config {
         }
     }
 
+    /// How many requests may use the database at once, and so the most
+    /// connections the server opens: `NAILS_MAX_THREADS`, then `pool:` in
+    /// `config/database.yml`, then 5, as in Rails.
+    pub fn pool(root: &Path, env: &str) -> usize {
+        if let Some(n) = std::env::var("NAILS_MAX_THREADS").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0) {
+            return n;
+        }
+        std::fs::read_to_string(root.join("config/database.yml")).ok().and_then(|source| pool_from_yaml(&source, env)).unwrap_or(5)
+    }
+
     /// The database's name, for `db:create` / `db:drop` messages.
     pub fn name(&self) -> String {
         match self {
@@ -105,6 +115,12 @@ impl Config {
             Config::Postgres(conninfo) => redact(conninfo),
         }
     }
+}
+
+fn pool_from_yaml(source: &str, env: &str) -> Option<usize> {
+    let mut doc: serde_yaml::Value = serde_yaml::from_str(source).ok()?;
+    doc.apply_merge().ok()?;
+    doc.get(env)?.get("pool")?.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|&n| n > 0)
 }
 
 /// Quotes a libpq `key=value` value.
@@ -132,6 +148,7 @@ default: &default
   adapter: postgresql
   host: localhost
   username: wes
+  pool: 10
 
 development:
   <<: *default
@@ -156,6 +173,13 @@ production:
         assert_eq!(production.name(), "blog");
         assert_eq!(Config::from_yaml(root, YAML, "development").unwrap().name(), "blog_development");
         assert!(Config::from_yaml(root, YAML, "staging").is_err());
+    }
+
+    #[test]
+    fn reads_the_pool_size() {
+        assert_eq!(pool_from_yaml(YAML, "development"), Some(10));
+        assert_eq!(pool_from_yaml(YAML, "test"), None);
+        assert_eq!(pool_from_yaml("production:\n  pool: 0\n", "production"), None);
     }
 
     #[test]

@@ -63,11 +63,18 @@ pub fn polymorphic_record_exists(type_name: &str, id: i64) -> bool {
 }
 
 /// Runs `f` with this thread's connection, opening it on first use. Each
-/// worker thread keeps its own connection, so there is no pool to manage.
+/// worker thread keeps its own connection, so there is no pool to manage;
+/// the server caps its worker threads instead (see `Config::pool`).
+///
+/// A connection the server dropped is replaced on the next call, once no
+/// transaction is still unwinding on it. The query that found it dead
+/// fails rather than being retried.
 pub fn with_connection<T>(f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
     let (conn, fresh) = CONNECTION.with(|cell| -> Result<(Rc<Connection>, bool)> {
         let mut slot = cell.borrow_mut();
-        if let Some(conn) = slot.as_ref() {
+        if let Some(conn) = slot.as_ref()
+            && (conn.transaction_depth() > 0 || !conn.is_closed())
+        {
             return Ok((conn.clone(), false));
         }
         let config = DATABASE.get().ok_or_else(|| Error::Other("No database connection established".into()))?;

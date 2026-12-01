@@ -98,6 +98,10 @@ impl Postgres {
         std::cell::RefMut::map(self.client.borrow_mut(), |c| c.as_mut().expect("open Postgres client"))
     }
 
+    pub(super) fn is_closed(&self) -> bool {
+        self.client.borrow().as_ref().is_none_or(Client::is_closed)
+    }
+
     fn statement(&self, sql: &str) -> Result<Statement> {
         if let Some(statement) = self.statements.borrow().get(sql) {
             return Ok(statement.clone());

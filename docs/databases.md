@@ -32,7 +32,8 @@ Add `username`, `password` or `port` there if your server needs them. Every
 app gets a `config/database.yml`; a SQLite app's says `adapter: sqlite3`.
 `DATABASE_URL` overrides the file, for example in production, and
 `nails dbconsole` opens `psql` or `sqlite3` on whichever database the app
-would use.
+would use. `pool:` (default 5, or `NAILS_MAX_THREADS`) caps how many
+requests the server runs at once, and so how many connections it opens.
 
 On Postgres, migrations create `bigserial` ids, `bigint` references,
 `timestamp(6)` and `numeric` columns, and `db/schema.sql` comes from

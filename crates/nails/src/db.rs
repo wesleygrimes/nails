@@ -471,6 +471,15 @@ impl Connection {
         self.execute_batch(&sql)
     }
 
+    /// Whether the server dropped the connection, so it can't be used again.
+    pub fn is_closed(&self) -> bool {
+        match &self.backend {
+            Backend::Sqlite(_) => false,
+            #[cfg(feature = "postgres")]
+            Backend::Postgres(c) => c.is_closed(),
+        }
+    }
+
     /// How many transactions are open on this connection.
     pub fn transaction_depth(&self) -> usize {
         self.depth.get()

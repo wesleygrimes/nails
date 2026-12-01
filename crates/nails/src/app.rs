@@ -279,7 +279,11 @@ fn serve(state: Arc<AppState>, bind: &str, port: &str) {
         println!("* Job worker running in-process");
     }
 
-    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime");
+    // Each request runs on a blocking thread that keeps its own database
+    // connection, so capping those threads caps the connections.
+    let pool = crate::db::Config::pool(&state.root, &env);
+    println!("* Max threads: {pool}");
+    let runtime = tokio::runtime::Builder::new_multi_thread().max_blocking_threads(pool).enable_all().build().expect("tokio runtime");
     runtime.block_on(async move {
         let app = axum::Router::new().fallback(handle).with_state(state);
         let listener = match tokio::net::TcpListener::bind(addr).await {
