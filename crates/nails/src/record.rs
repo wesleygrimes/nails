@@ -799,8 +799,12 @@ pub struct Errors {
 }
 
 impl Errors {
+    /// Adds a message, unless the attribute already has the same one.
     pub fn add(&mut self, attribute: &str, message: impl Into<String>) {
-        self.entries.push((attribute.to_string(), message.into()));
+        let entry = (attribute.to_string(), message.into());
+        if !self.entries.contains(&entry) {
+            self.entries.push(entry);
+        }
     }
 
     pub fn is_empty(&self) -> bool {

@@ -225,6 +225,7 @@ fn validations() {
     errors.validates_numericality_of("age", &"1.5".to_string(), Numericality { only_integer: true, ..Default::default() });
     errors.validates_numericality_of("age", &0_i64, Numericality { greater_than: Some(0.0), less_than_or_equal_to: Some(-1.0), ..Default::default() });
     errors.validates_numericality_of("age", &Some(18_i64), Numericality { only_integer: true, greater_than_or_equal_to: Some(18.0), ..Default::default() });
+    errors.add("age", "is not a number");
     assert_eq!(errors.on("age"), vec!["is not a number", "must be an integer", "must be greater than 0", "must be less than or equal to -1"]);
 
     let mut errors = Errors::default();
