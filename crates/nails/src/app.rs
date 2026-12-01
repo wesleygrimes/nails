@@ -353,9 +353,8 @@ fn secret_key_base(root: &Path, env: &str) -> Vec<u8> {
     if let Ok(s) = std::fs::read_to_string(&path) {
         return s.trim().as_bytes().to_vec();
     }
-    use rand::RngCore;
     let mut bytes = [0u8; 64];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::fill(&mut bytes);
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
     let _ = std::fs::create_dir_all(root.join("tmp"));
     let _ = std::fs::write(&path, &hex);

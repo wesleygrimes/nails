@@ -12,7 +12,7 @@ categories = ["development-tools::procedural-macro-helpers"]
 cruet = "1.0.0"
 proc-macro2 = "1.0.107"
 quote = "1.0.47"
-syn = { version = "2", features = ["full"] }
+syn = { version = "3", features = ["full"] }
 
 [lib]
 proc-macro = true
