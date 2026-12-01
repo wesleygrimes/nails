@@ -12,7 +12,7 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | `validates :ends_at, comparison: { greater_than: :starts_at }` | `errors.validates_comparison_of("ends_at", &self.ends_at, Comparison { greater_than: Some(self.starts_at), ..Default::default() })` |
 | `inclusion:`, `exclusion:`, `confirmation:`, `acceptance:` | `validates_inclusion_of("status", &self.status, &["draft", "published"])`, `validates_exclusion_of`, `validates_confirmation_of("password", &self.password, self.password_confirmation.as_deref())`, `validates_acceptance_of("terms", self.terms)` |
 | `Post.find(params.expect(:id))` | `Post::find(c.params().id()?)` |
-| `Post.where(title: "x").order(...)` | `Post::where_eq("title", "x").order("...").load()` |
+| `Post.where(title: "x").order(created_at: :desc)`, `order(Arel.sql("..."))` | `Post::where_eq("title", "x").order("created_at DESC").load()` (column names only, else `UnknownAttributeReference`), `.order_sql("...")` |
 | `Post.where(id: [1, 2])`, `joins(...)` | `.where_in("id", &[1, 2])`, `.joins("INNER JOIN ...")` |
 | `Post.where(...).ids`, `delete_all`, `destroy_all` | same names on `Relation` |
 | `has_secure_password` | `#[nails(has_secure_password)]` with `password_digest` and `#[nails(skip)]` `password`/`password_confirmation` fields → `user.authenticate(pw)`, `User::authenticate_by("email_address", email, pw)?` |

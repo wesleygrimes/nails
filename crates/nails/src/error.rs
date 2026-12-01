@@ -16,6 +16,9 @@ pub enum Error {
     InvalidAuthenticityToken,
     /// `AbstractController::ActionNotFound` -> 404
     ActionNotFound(String),
+    /// `ActiveRecord::UnknownAttributeReference` -> 500: `order` given
+    /// something other than column names.
+    UnknownAttributeReference(String),
     /// A database error (`ActiveRecord::StatementInvalid`), as the driver reported it.
     Database(String),
     Template(minijinja::Error),
@@ -42,6 +45,7 @@ impl Error {
             Error::ParameterMissing(_) => "ActionController::ParameterMissing",
             Error::InvalidAuthenticityToken => "ActionController::InvalidAuthenticityToken",
             Error::ActionNotFound(_) => "AbstractController::ActionNotFound",
+            Error::UnknownAttributeReference(_) => "ActiveRecord::UnknownAttributeReference",
             Error::Database(_) => "ActiveRecord::StatementInvalid",
             Error::Template(_) => "ActionView::Template::Error",
             Error::Other(_) => "RuntimeError",
@@ -52,7 +56,9 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::RecordNotFound(m) | Error::ParameterMissing(m) | Error::ActionNotFound(m) | Error::Other(m) => f.write_str(m),
+            Error::RecordNotFound(m) | Error::ParameterMissing(m) | Error::ActionNotFound(m) | Error::UnknownAttributeReference(m) | Error::Other(m) => {
+                f.write_str(m)
+            }
             Error::RecordInvalid(e) => write!(f, "Validation failed: {}", e.full_messages().join(", ")),
             Error::InvalidAuthenticityToken => f.write_str("Can't verify CSRF token authenticity."),
             Error::Database(e) => write!(f, "{e}"),

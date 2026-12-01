@@ -296,6 +296,11 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks {
         Self::query().order(order)
     }
 
+    /// `Post.order(Arel.sql("..."))`
+    fn order_sql(sql: &str) -> Relation<Self> {
+        Self::query().order_sql(sql)
+    }
+
     fn limit(n: i64) -> Relation<Self> {
         Self::query().limit(n)
     }
@@ -463,6 +468,7 @@ pub struct Relation<M> {
     wheres: Vec<String>,
     binds: Vec<(String, Value)>,
     order: Option<String>,
+    unsafe_order: Option<String>,
     limit: Option<i64>,
     offset: Option<i64>,
     /// Attributes new records built through this relation get (`post.comments.build`).
@@ -474,7 +480,18 @@ pub struct Relation<M> {
 
 impl<M: Model> Relation<M> {
     pub fn new() -> Self {
-        Self { wheres: vec![], binds: vec![], order: None, limit: None, offset: None, scope: vec![], joins: vec![], includes: vec![], _model: PhantomData }
+        Self {
+            wheres: vec![],
+            binds: vec![],
+            order: None,
+            unsafe_order: None,
+            limit: None,
+            offset: None,
+            scope: vec![],
+            joins: vec![],
+            includes: vec![],
+            _model: PhantomData,
+        }
     }
 
     pub fn where_(mut self, condition: &str, binds: &[&dyn ToValue]) -> Self {
@@ -521,8 +538,21 @@ impl<M: Model> Relation<M> {
         Ok(record)
     }
 
+    /// Column names, each with optional `ASC`/`DESC` and `NULLS FIRST`/`LAST`:
+    /// `"posts.created_at DESC, id"`. Anything else fails when the query runs,
+    /// so a request param can't inject SQL; use [`order_sql`](Self::order_sql)
+    /// for expressions.
     pub fn order(mut self, order: &str) -> Self {
-        self.order = Some(order.to_string());
+        match safe_order(order) {
+            Some(sql) => self.order = Some(sql),
+            None => self.unsafe_order = Some(order.to_string()),
+        }
+        self
+    }
+
+    /// `order(Arel.sql("..."))`: raw SQL, never from user input.
+    pub fn order_sql(mut self, sql: &str) -> Self {
+        self.order = Some(sql.to_string());
         self
     }
 
@@ -573,6 +603,15 @@ impl<M: Model> Relation<M> {
         crate::assoc::attach(records, &preloads)
     }
 
+    fn check(&self) -> Result<()> {
+        match &self.unsafe_order {
+            Some(o) => Err(Error::UnknownAttributeReference(format!(
+                "Dangerous query method called with non-attribute argument: {o:?}. Use order_sql for known-safe SQL."
+            ))),
+            None => Ok(()),
+        }
+    }
+
     fn where_sql(&self) -> String {
         if self.wheres.is_empty() { String::new() } else { format!(" WHERE {}", self.wheres.join(" AND ")) }
     }
@@ -601,6 +640,7 @@ impl<M: Model> Relation<M> {
     }
 
     pub fn load(self) -> Result<Vec<M>> {
+        self.check()?;
         let sql = self.to_sql();
         let started = Instant::now();
         let values: Vec<Value> = self.binds.iter().map(|(_, v)| v.clone()).collect();
@@ -612,6 +652,7 @@ impl<M: Model> Relation<M> {
     /// Loads records with the value of `owner_expr` alongside each, for
     /// grouping preloaded associations by owner.
     pub(crate) fn load_pairs(self, owner_expr: &str) -> Result<Vec<(i64, M)>> {
+        self.check()?;
         let sql = self.select_sql(&format!("\"{}\".*, {owner_expr} AS \"__nails_owner\"", M::TABLE));
         let started = Instant::now();
         let values: Vec<Value> = self.binds.iter().map(|(_, v)| v.clone()).collect();
@@ -622,6 +663,7 @@ impl<M: Model> Relation<M> {
 
     /// `Post.where(...).ids`
     pub fn ids(self) -> Result<Vec<i64>> {
+        self.check()?;
         let sql = self.select_sql(&format!("\"{}\".\"id\"", M::TABLE));
         let started = Instant::now();
         let values: Vec<Value> = self.binds.iter().map(|(_, v)| v.clone()).collect();
@@ -633,6 +675,7 @@ impl<M: Model> Relation<M> {
     /// `delete_all`: one DELETE, skipping callbacks and dependents. Returns
     /// the number of rows deleted.
     pub fn delete_all(self) -> Result<usize> {
+        self.check()?;
         let sql = format!("DELETE FROM \"{0}\" WHERE \"id\" IN ({1})", M::TABLE, self.select_sql(&format!("\"{}\".\"id\"", M::TABLE)));
         let started = Instant::now();
         let values: Vec<Value> = self.binds.iter().map(|(_, v)| v.clone()).collect();
@@ -656,6 +699,7 @@ impl<M: Model> Relation<M> {
     }
 
     pub fn count(self) -> Result<i64> {
+        self.check()?;
         let sql = format!("SELECT COUNT(*){}", self.sql_from());
         let started = Instant::now();
         let values: Vec<Value> = self.binds.iter().map(|(_, v)| v.clone()).collect();
@@ -667,6 +711,34 @@ impl<M: Model> Relation<M> {
     pub fn exists(self) -> Result<bool> {
         Ok(self.limit(1).count()? > 0)
     }
+}
+
+fn safe_order(order: &str) -> Option<String> {
+    let terms = order
+        .split(',')
+        .map(|term| {
+            let mut words = term.split_whitespace();
+            let parts: Vec<&str> = words.next()?.split('.').collect();
+            if parts.len() > 2 {
+                return None;
+            }
+            let column = parts.iter().map(|p| order_ident(p)).collect::<Option<Vec<_>>>()?.join(".");
+            let rest: Vec<String> = words.map(str::to_ascii_uppercase).collect();
+            match rest.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+                [] => Some(column),
+                ["ASC" | "DESC"] | ["NULLS", "FIRST" | "LAST"] | ["ASC" | "DESC", "NULLS", "FIRST" | "LAST"] => Some(format!("{column} {}", rest.join(" "))),
+                _ => None,
+            }
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(terms.join(", "))
+}
+
+fn order_ident(part: &str) -> Option<String> {
+    let name = part.strip_prefix('"').and_then(|p| p.strip_suffix('"')).unwrap_or(part);
+    let mut chars = name.chars();
+    let valid = chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    valid.then(|| quote_ident(name))
 }
 
 impl<M: Model> Default for Relation<M> {

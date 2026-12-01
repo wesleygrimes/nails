@@ -138,6 +138,19 @@ fn associations_and_includes() {
     // a column name can't break out of its quotes
     assert!(User::where_eq("name\" = \"name\" OR \"name", "nobody").count().is_err());
 
+    // order takes column names only; order_sql is the raw escape hatch
+    let titles = |rel: Relation<Post>| rel.load().unwrap().into_iter().map(|p| p.title).collect::<Vec<_>>();
+    assert_eq!(titles(Post::order("title")), ["One", "Three", "Two"]);
+    assert_eq!(titles(Post::order("title DESC, id")), ["Two", "Three", "One"]);
+    assert_eq!(titles(Post::order("posts.id desc nulls last")), ["Three", "Two", "One"]);
+    assert_eq!(titles(Post::order("\"posts\".\"id\" ASC")), ["One", "Two", "Three"]);
+    assert_eq!(titles(Post::order_sql("LENGTH(title), id")), ["One", "Two", "Three"]);
+    for bad in ["id; DROP TABLE posts", "(SELECT 1)", "id--", "LENGTH(title)", "a.b.c", "id DESC DESC", ""] {
+        assert!(matches!(Post::order(bad).load(), Err(Error::UnknownAttributeReference(_))), "{bad}");
+        assert!(Post::order(bad).count().is_err(), "{bad}");
+    }
+    assert_eq!(Post::count().unwrap(), 3);
+
     // includes: 1 query for posts + 1 per association, however many posts
     let loaded =
         assert_queries_count(4, || Post::query().order("id").includes(Post::COMMENTS).includes(Post::TAGS).includes(Post::USER).load_included().unwrap());
