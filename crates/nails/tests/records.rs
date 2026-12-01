@@ -6,6 +6,11 @@ use nails::db::ToValue;
 use nails::migration::{self, Migration, Schema};
 use nails::prelude::*;
 use nails::record::with_connection;
+use nails::testing::assert_queries_count;
+
+thread_local! {
+    static TITLE_CHANGES: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+}
 
 #[nails::model]
 #[derive(Debug, Clone, Default)]
@@ -27,7 +32,13 @@ impl Validations for Post {
 
 impl Callbacks for Post {
     fn before_save(&mut self) -> Result<()> {
+        TITLE_CHANGES.set((self.will_save_change_to("title"), false));
         self.slug = self.title.to_lowercase().replace(' ', "-");
+        Ok(())
+    }
+
+    fn after_save(&self) -> Result<()> {
+        TITLE_CHANGES.set((TITLE_CHANGES.get().0, self.saved_change_to("title")));
         Ok(())
     }
 
@@ -62,6 +73,16 @@ pub struct Event {
 }
 
 impl Validations for Event {}
+
+#[nails::model]
+#[derive(Debug, Clone, Default)]
+pub struct Account {
+    pub id: i64,
+    pub balance: i64,
+    pub lock_version: i64,
+}
+
+impl Validations for Account {}
 
 fn create_posts(m: &mut Schema) {
     m.create_table("posts", |t| {
@@ -127,6 +148,45 @@ fn active_record() {
     assert_eq!((event.seats, event.starts_on.to_string(), event.capacity), (12, "2026-12-01".into(), Some(40)));
     event.update(&params(&[("capacity", " ")])).unwrap();
     assert_eq!(event.reload().unwrap().capacity, None);
+
+    // partial writes: a no-op save runs no UPDATE, and each copy writes only its own change
+    let mut copy = Event::find(event.id).unwrap();
+    assert!(!copy.changed());
+    assert_queries_count(0, || copy.save().unwrap());
+    copy.seats = 20;
+    event.capacity = Some(50);
+    assert_eq!((copy.changed_attributes(), event.changed_attributes()), (vec!["seats"], vec!["capacity"]));
+    copy.save().unwrap();
+    event.save().unwrap();
+    assert!(!event.changed() && event.saved_changes() == ["capacity"]);
+    let reloaded = event.reload().unwrap();
+    assert_eq!((reloaded.seats, reloaded.capacity), (20, Some(50)));
+
+    // updated_at only moves when something changed; callbacks see the changes
+    let mut post = post.reload().unwrap();
+    let stamp = post.updated_at;
+    assert_queries_count(0, || post.save().unwrap());
+    assert_eq!((post.updated_at, TITLE_CHANGES.get()), (stamp, (false, false)));
+    post.title = "Hello Again".into();
+    post.save().unwrap();
+    assert!(post.updated_at > stamp);
+    assert_eq!((TITLE_CHANGES.get(), post.saved_changes()), ((true, true), &["title", "slug", "updated_at"][..]));
+    post.title = "Hello World".into();
+    post.save().unwrap();
+
+    // optimistic locking: the second of two edits to one version fails
+    with_connection(|c| c.execute("CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance INTEGER, lock_version INTEGER NOT NULL DEFAULT 0)", &[])).unwrap();
+    let mut first = Account::create(&params(&[("balance", "10")])).unwrap();
+    let mut second = Account::find(first.id).unwrap();
+    first.balance = 20;
+    first.save().unwrap();
+    second.balance = 30;
+    assert!(matches!(second.save(), Err(Error::StaleObject(_))));
+    assert_eq!((first.lock_version, second.lock_version, second.reload().unwrap().balance), (1, 0, 20));
+    assert!(matches!(second.destroy(), Err(Error::StaleObject(_))));
+    first.with_lock(|a| a.update(&params(&[("balance", "25")]))).unwrap();
+    assert_eq!(first.lock_version, 2);
+    first.destroy().unwrap();
 
     // has_many build/create stamps the foreign key; belongs_to reads back
     let comment = post.comments().create(&params(&[("body", "First!")])).unwrap();

@@ -72,11 +72,11 @@ pub fn restore_record<M: Model>(_: impl FnOnce() -> Result<M>, json: &str) -> Re
 }
 
 pub fn restore_records<M: Model>(_: impl FnOnce() -> Result<Vec<M>>, json: &str) -> Result<Vec<M>> {
-    parse::<Vec<Vec<Value>>>(json)?.into_iter().map(record_from_values).collect()
+    parse::<Vec<Saved>>(json)?.into_iter().map(record_from_values).collect()
 }
 
 pub fn restore_optional_record<M: Model>(_: impl FnOnce() -> Result<Option<M>>, json: &str) -> Result<Option<M>> {
-    parse::<Option<Vec<Value>>>(json)?.map(record_from_values).transpose()
+    parse::<Option<Saved>>(json)?.map(record_from_values).transpose()
 }
 
 pub fn restore_value<T: DeserializeOwned>(_: impl FnOnce() -> Result<T>, json: &str) -> Result<T> {
@@ -87,11 +87,17 @@ fn parse<T: DeserializeOwned>(json: &str) -> Result<T> {
     serde_json::from_str(json).map_err(|e| Error::Other(format!("couldn't restore a console variable: {e}")))
 }
 
-fn record_values<M: Model>(record: &M) -> Vec<Value> {
-    [vec![Value::Integer(record.id())], record.values()].concat()
+/// A record's id and column values, plus the values it was loaded with, so
+/// unsaved edits are still unsaved on the next line.
+type Saved = (Vec<Value>, Option<Vec<Value>>);
+
+fn record_values<M: Model>(record: &M) -> Saved {
+    ([vec![Value::Integer(record.id())], record.values()].concat(), record.dirty().original.clone())
 }
 
-fn record_from_values<M: Model>(values: Vec<Value>) -> Result<M> {
+fn record_from_values<M: Model>((values, original): Saved) -> Result<M> {
     let columns = std::iter::once("id").chain(M::COLUMNS.iter().copied()).map(String::from).collect();
-    M::from_row(&Row::new(columns, values))
+    let mut record = M::from_row(&Row::new(columns, values))?;
+    record.dirty_mut().original = original;
+    Ok(record)
 }

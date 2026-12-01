@@ -8,6 +8,8 @@ use syn::{Data, DeriveInput, Fields, Ident, LitStr, Path, parse_macro_input};
 
 /// The field `#[nails::model]` adds to hold input that failed to type-cast.
 const RAW_FIELD: &str = "__nails_raw";
+/// The field `#[nails::model]` adds to hold column values as last loaded or saved.
+const DIRTY_FIELD: &str = "__nails_dirty";
 
 /// Implements `nails::Model`, `nails::ToParam` and `serde::Serialize` for a struct.
 ///
@@ -72,9 +74,15 @@ pub fn model(args: TokenStream, input: TokenStream) -> TokenStream {
         && let Fields::Named(fields) = &mut data.fields
     {
         let raw = format_ident!("{}", RAW_FIELD);
-        match syn::Field::parse_named.parse2(quote! { #[nails(skip)] #[doc(hidden)] pub #raw: ::nails::record::RawAttributes }) {
-            Ok(field) => fields.named.push(field),
-            Err(err) => return err.to_compile_error().into(),
+        let dirty = format_ident!("{}", DIRTY_FIELD);
+        for field in [
+            quote! { #[nails(skip)] #[doc(hidden)] pub #raw: ::nails::record::RawAttributes },
+            quote! { #[nails(skip)] #[doc(hidden)] pub #dirty: ::nails::record::Dirty },
+        ] {
+            match syn::Field::parse_named.parse2(field) {
+                Ok(field) => fields.named.push(field),
+                Err(err) => return err.to_compile_error().into(),
+            }
         }
     }
     input.attrs.insert(0, syn::parse_quote!(#[derive(::nails::Model)]));
@@ -221,7 +229,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             return Err(syn::Error::new_spanned(&a.field, format!("a polymorphic belongs_to needs a `{base}_type: String` field")));
         }
     }
-    if !all.iter().any(|f| f == RAW_FIELD) {
+    if !all.iter().any(|f| f == RAW_FIELD) || !all.iter().any(|f| f == DIRTY_FIELD) {
         return Err(syn::Error::new_spanned(ident, "use `#[nails::model]` on the struct instead of `#[derive(Model)]`"));
     }
     if !all.iter().any(|f| f == "id") {
@@ -232,7 +240,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let columns: Vec<_> = stored.iter().copied().filter(|f| *f != "id").collect();
     let column_names: Vec<String> = columns.iter().map(|f| f.to_string()).collect();
     // With has_secure_password, `password` is assigned through `set_password`.
-    let assignable: Vec<_> = skipped.iter().filter(|f| *f != RAW_FIELD && !(has_secure_password && *f == "password")).collect();
+    let assignable: Vec<_> = skipped.iter().filter(|f| *f != RAW_FIELD && *f != DIRTY_FIELD && !(has_secure_password && *f == "password")).collect();
     let assignable_names: Vec<String> = assignable.iter().map(|f| f.to_string()).collect();
     let serialized: Vec<_> = stored.iter().copied().filter(|f| !(has_secure_password && *f == "password_digest")).collect();
     let serialized_names: Vec<String> = serialized.iter().map(|f| f.to_string()).collect();
@@ -565,8 +573,13 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             fn set_id(&mut self, id: i64) { self.id = id; }
 
             fn from_row(row: &::nails::db::Row) -> ::nails::Result<Self> {
-                Ok(Self { #( #stored: row.get(#stored_names)?, )* #( #skipped: ::std::default::Default::default(), )* })
+                let mut record = Self { #( #stored: row.get(#stored_names)?, )* #( #skipped: ::std::default::Default::default(), )* };
+                record.__nails_dirty = ::nails::record::Dirty::loaded(::nails::Model::values(&record));
+                Ok(record)
             }
+
+            fn dirty(&self) -> &::nails::record::Dirty { &self.__nails_dirty }
+            fn dirty_mut(&mut self) -> &mut ::nails::record::Dirty { &mut self.__nails_dirty }
 
             fn values(&self) -> Vec<::nails::db::Value> {
                 vec![ #( ::nails::record::to_value(&self.#columns) ),* ]

@@ -191,6 +191,18 @@ fn postgres() {
     assert_eq!(Post::query().last().unwrap().unwrap().title, "Outer");
     assert_eq!((Post::count().unwrap(), Post::limit(1).count().unwrap(), Post::query().offset(1).count().unwrap()), (2, 1, 1));
 
+    // with_lock holds a row lock: another connection can't take it.
+    let mut outer = Post::find_by("title", "Outer").unwrap().unwrap();
+    outer
+        .with_lock(|p| {
+            let sql = "SELECT id FROM posts WHERE id = ? FOR UPDATE NOWAIT";
+            let id = p.id;
+            let blocked = std::thread::scope(|s| s.spawn(|| with_connection(|c| c.query(sql, &[id.to_value()])).is_err()).join().unwrap());
+            assert!(blocked);
+            p.update(&params(&[("views", "9")]))
+        })
+        .unwrap();
+
     // Foreign keys are enforced, but deferrable for fixtures.
     let orphan = with_connection(|c| {
         c.execute(

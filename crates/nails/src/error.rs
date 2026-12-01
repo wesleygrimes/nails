@@ -10,6 +10,9 @@ pub enum Error {
     RecordNotFound(String),
     /// `ActiveRecord::RecordInvalid` -> 422
     RecordInvalid(Errors),
+    /// `ActiveRecord::StaleObjectError` -> 409: another save changed the
+    /// record's `lock_version` since it was loaded.
+    StaleObject(String),
     /// `ActionController::ParameterMissing` -> 400
     ParameterMissing(String),
     /// `ActionController::InvalidAuthenticityToken` -> 422
@@ -38,6 +41,7 @@ impl Error {
             Error::RecordNotFound(_) | Error::ActionNotFound(_) => 404,
             Error::ParameterMissing(_) => 400,
             Error::RecordInvalid(_) | Error::InvalidAuthenticityToken => 422,
+            Error::StaleObject(_) => 409,
             _ => 500,
         }
     }
@@ -47,6 +51,7 @@ impl Error {
         match self {
             Error::RecordNotFound(_) => "ActiveRecord::RecordNotFound",
             Error::RecordInvalid(_) => "ActiveRecord::RecordInvalid",
+            Error::StaleObject(_) => "ActiveRecord::StaleObjectError",
             Error::ParameterMissing(_) => "ActionController::ParameterMissing",
             Error::InvalidAuthenticityToken => "ActionController::InvalidAuthenticityToken",
             Error::ActionNotFound(_) => "AbstractController::ActionNotFound",
@@ -64,6 +69,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::RecordNotFound(m)
+            | Error::StaleObject(m)
             | Error::ParameterMissing(m)
             | Error::ActionNotFound(m)
             | Error::UnknownAttributeReference(m)

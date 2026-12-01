@@ -19,6 +19,9 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | `user.password_reset_token`, `User.find_by_password_reset_token(token)` | `user.password_reset_token()`, `User::find_by_password_reset_token(&token)?` (15 minutes, void once the password changes) |
 | `generates_token_for :purpose, expires_in: ... { value }` | `impl GeneratesTokenFor for User { fn token_definition(&self, purpose) -> Option<(Duration, String)> }` → `user.generate_token_for("purpose")`, `User::find_by_token_for("purpose", &token)?` |
 | `before_save :set_slug` | `#[nails(callbacks)]` + `impl Callbacks { fn before_save }` |
+| `post.changed?`, `changed`, `will_save_change_to_title?`, `saved_change_to_title?` | `post.changed()`, `changed_attributes()`, `will_save_change_to("title")`, `saved_change_to("title")` (saves write only changed columns, and skip the UPDATE when nothing changed) |
+| `lock_version` column → `ActiveRecord::StaleObjectError` | same column → `Error::StaleObject` (409) from `save` and `destroy` |
+| `Post.lock`, `post.with_lock { }` | `Post::query().lock()` (`FOR UPDATE` on Postgres), `post.with_lock(\|p\| ...)` |
 | `ActiveRecord::Base.transaction { }` | `nails::transaction(\|\| { ... })` (nests via savepoints) |
 | `ActiveRecord::Base.connection.select_all(sql)` | `nails::record::with_connection(\|c\| c.query(sql, &[id.to_value()]))` |
 
