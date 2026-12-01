@@ -48,6 +48,12 @@ fn cookie_keys(secret: &[u8]) -> ([u8; 32], [u8; 32]) {
 
 static CURRENT: OnceLock<Arc<AppState>> = OnceLock::new();
 
+/// Runs requests on at most `pool` threads, each keeping its own database
+/// connection, so the pool size caps the connections. It's separate from
+/// the server's runtime so static files and other blocking I/O don't queue
+/// behind slow requests.
+static REQUEST_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
 /// `Rails.application`, once booted.
 pub fn current() -> Option<&'static Arc<AppState>> {
     CURRENT.get()
@@ -279,11 +285,12 @@ fn serve(state: Arc<AppState>, bind: &str, port: &str) {
         println!("* Job worker running in-process");
     }
 
-    // Each request runs on a blocking thread that keeps its own database
-    // connection, so capping those threads caps the connections.
     let pool = crate::db::Config::pool(&state.root, &env);
     println!("* Max threads: {pool}");
-    let runtime = tokio::runtime::Builder::new_multi_thread().max_blocking_threads(pool).enable_all().build().expect("tokio runtime");
+    let requests = tokio::runtime::Builder::new_multi_thread().worker_threads(1).max_blocking_threads(pool).enable_all().build().expect("tokio runtime");
+    let _ = REQUEST_RUNTIME.set(requests);
+
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime");
     runtime.block_on(async move {
         let app = axum::Router::new().fallback(handle).with_state(state);
         let listener = match tokio::net::TcpListener::bind(addr).await {
@@ -400,7 +407,12 @@ async fn handle(State(app): State<Arc<AppState>>, ConnectInfo(addr): ConnectInfo
         }
     };
 
-    let response = tokio::task::spawn_blocking(move || dispatch(app, request, body.to_vec())).await.unwrap_or_else(|e| {
+    let work = move || dispatch(app, request, body.to_vec());
+    let worker = match REQUEST_RUNTIME.get() {
+        Some(requests) => requests.spawn_blocking(work),
+        None => tokio::task::spawn_blocking(work),
+    };
+    let response = worker.await.unwrap_or_else(|e| {
         crate::log(format!("Worker panicked: {e}"));
         Response::html(500, "<h1>500 Internal Server Error</h1>")
     });
