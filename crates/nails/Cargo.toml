@@ -12,6 +12,7 @@ categories = ["web-programming::http-server", "database"]
 aes-gcm = "0.11"
 axum = "0.8.9"
 base64 = "0.23"
+bcrypt = "0.19.3"
 bytes = { version = "1.12.2", optional = true }
 chrono = { version = "0.4.45", features = ["serde"] }
 cruet = "1.0.0"

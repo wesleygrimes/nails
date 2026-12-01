@@ -248,6 +248,42 @@ impl Routes {
         }
     }
 
+    /// `resource :session`: a singular resource with no index and no id in
+    /// its paths (`/session`, `/session/new`, `/session/edit`).
+    pub fn resource<C: Controller>(&mut self, name: &str) {
+        self.resource_only::<C>(name, &["create", "new", "edit", "show", "update", "destroy"]);
+    }
+
+    /// `resource :session, only: [:new, :create, :destroy]`
+    pub fn resource_only<C: Controller>(&mut self, name: &str, only: &[&str]) {
+        self.controller::<C>(|r| r.add_resource::<C>(name, only));
+    }
+
+    fn add_resource<C: Controller>(&mut self, name: &str, only: &[&str]) {
+        let class = type_name::<C>().rsplit("::").next().unwrap_or("").to_string();
+        let base = format!("/{name}");
+        let table: [(&str, &'static str, String, Option<String>, Handler); 7] = [
+            ("create", "POST", base.clone(), None, Arc::new(|c: &mut Ctx| C::create(c))),
+            ("new", "GET", format!("{base}/new"), Some(format!("new_{name}")), Arc::new(|c: &mut Ctx| C::new(c))),
+            ("edit", "GET", format!("{base}/edit"), Some(format!("edit_{name}")), Arc::new(|c: &mut Ctx| C::edit(c))),
+            ("show", "GET", base.clone(), Some(name.to_string()), Arc::new(|c: &mut Ctx| C::show(c))),
+            ("update", "PATCH", base.clone(), None, Arc::new(|c: &mut Ctx| C::update(c))),
+            ("update", "PUT", base.clone(), None, Arc::new(|c: &mut Ctx| C::update(c))),
+            ("destroy", "DELETE", base.clone(), None, Arc::new(|c: &mut Ctx| C::destroy(c))),
+        ];
+        for (action, verb, pattern, route_name, handler) in table {
+            if only.contains(&action) {
+                self.add(verb, &pattern, class.clone(), action.to_string(), route_name, handler);
+            }
+        }
+        // `session_path` must exist even without `show`.
+        if !self.routes.iter().any(|r| r.name.as_deref() == Some(name))
+            && let Some(r) = self.routes.iter_mut().find(|r| r.pattern == base)
+        {
+            r.name = Some(name.to_string());
+        }
+    }
+
     pub fn all(&self) -> &[Route] {
         &self.routes
     }
@@ -317,6 +353,22 @@ mod tests {
         assert_eq!(r.path("posts", &[]).as_deref(), Some("/posts"));
         assert_eq!(r.path("new_post", &[]).as_deref(), Some("/posts/new"));
         assert!(r.recognize("GET", "/nope").is_none());
+    }
+
+    #[test]
+    fn singular_resource_routes() {
+        struct SessionsController;
+        impl Controller for SessionsController {}
+
+        let mut r = Routes::new();
+        r.resource_only::<SessionsController>("session", &["new", "create", "destroy"]);
+        let (route, params) = r.recognize("DELETE", "/session").unwrap();
+        assert_eq!((route.action.as_str(), route.controller.as_str()), ("destroy", "sessions"));
+        assert!(params.is_empty());
+        assert_eq!(r.recognize("GET", "/session/new").unwrap().0.action, "new");
+        assert!(r.recognize("GET", "/session").is_none());
+        assert_eq!(r.path("session", &[]).as_deref(), Some("/session"));
+        assert_eq!(r.path("new_session", &[]).as_deref(), Some("/session/new"));
     }
 
     #[test]

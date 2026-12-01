@@ -1,7 +1,7 @@
 //! `Rails.application`: boot, the HTTP server, the request lifecycle and the
 //! `bin/rails` commands an app's `main` dispatches to.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -639,6 +639,7 @@ fn process(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
         format,
         app: app.clone(),
         log_lines: vec![],
+        current: HashMap::new(),
     };
 
     // protect_from_forgery with: :exception

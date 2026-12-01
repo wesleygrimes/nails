@@ -22,6 +22,7 @@ pub mod migration;
 pub mod params;
 pub mod record;
 pub mod routing;
+pub mod secure_password;
 pub mod session;
 #[cfg(feature = "system-tests")]
 pub mod system_testing;

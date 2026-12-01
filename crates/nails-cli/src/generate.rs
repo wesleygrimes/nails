@@ -1,4 +1,4 @@
-//! `nails generate scaffold|model|migration|controller`
+//! `nails generate scaffold|model|migration|controller|authentication|...`
 
 use std::path::Path;
 
@@ -16,10 +16,14 @@ Generators:
   mailer     NAME [action ...]       Mailer with HTML and text views
   script     NAME                    One-off script in script/ (nails runner script/NAME.rs)
   system_test NAME                   Browser test in test/system (nails test:system)
+  authentication                     User and Session models, sign-in and sign-out
 
 Field types: string text integer float decimal boolean date datetime references";
 
 pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
+    if args.first().is_some_and(|kind| kind == "authentication") {
+        return authentication(root);
+    }
     let (Some(kind), Some(name)) = (args.first(), args.get(1)) else {
         return Err(USAGE.into());
     };
@@ -561,4 +565,41 @@ fn system_test(root: &Path, name: &str) -> Result<(), String> {
     let file = format!("{}_test", cruet::to_snake_case(name));
     create_file(root, &format!("test/system/{file}.rs"), &n.fill(t::SYSTEM_TEST))?;
     append_line(root, "test/system/main.rs", &format!("mod {file};"))
+}
+
+/// `rails generate authentication`: users with `has_secure_password`,
+/// database-backed sessions, a sign-in page and the functions controllers
+/// call to require sign-in.
+fn authentication(root: &Path) -> Result<(), String> {
+    use crate::templates::authentication as a;
+    if is_api(root) {
+        return Err("The authentication generator needs cookies and views, which API apps don't have.".into());
+    }
+    write_migration(root, "create_users", a::CREATE_USERS)?;
+    write_migration(root, "create_sessions", a::CREATE_SESSIONS)?;
+
+    for (name, class, template) in [("user", "User", a::USER), ("session", "Session", a::SESSION), ("current", "Current", a::CURRENT)] {
+        create_file(root, &format!("app/models/{name}.rs"), template)?;
+        append_line(root, "app/models/mod.rs", &format!("pub mod {name};"))?;
+        append_line(root, "app/models/mod.rs", &format!("pub use {name}::{class};"))?;
+    }
+
+    create_file(root, "app/controllers/authentication.rs", a::CONCERN)?;
+    append_line(root, "app/controllers/mod.rs", "pub mod authentication;")?;
+    create_file(root, "app/controllers/sessions_controller.rs", a::SESSIONS_CONTROLLER)?;
+    append_line(root, "app/controllers/mod.rs", "pub mod sessions_controller;")?;
+    append_line(root, "app/controllers/mod.rs", "pub use sessions_controller::SessionsController;")?;
+    create_file(root, "app/views/sessions/new.html.jinja", a::NEW_SESSION)?;
+    add_route(root, "    r.resource_only::<SessionsController>(\"session\", &[\"new\", \"create\", \"destroy\"]);")?;
+
+    ensure_test_setup(root)?;
+    create_file(root, "test/fixtures/users.yml", a::USERS_FIXTURE)?;
+    create_file(root, "test/models/user_test.rs", a::USER_TEST)?;
+    append_line(root, "test/models/mod.rs", "mod user_test;")?;
+    create_file(root, "test/controllers/sessions_controller_test.rs", a::SESSIONS_CONTROLLER_TEST)?;
+    append_line(root, "test/controllers/mod.rs", "mod sessions_controller_test;")?;
+
+    println!("\nRequire sign-in in a controller with `fn before_action(c: &mut Ctx) -> Result<Option<Response>> {{ require_authentication(c) }}`");
+    println!("(from `crate::app::controllers::authentication`), and read the signed-in user with `Current::user(c)`.");
+    Ok(())
 }

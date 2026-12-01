@@ -38,6 +38,17 @@ use syn::{Data, DeriveInput, Fields, Ident, LitStr, Path, parse_macro_input};
 /// eager loading with `.includes(...)`.
 ///
 /// Callbacks: add `#[nails(callbacks)]` and implement `nails::Callbacks`.
+///
+/// `#[nails(skip)]` on a field keeps it out of the table, like Rails'
+/// `attr_accessor`: it can be assigned from params but isn't loaded, saved or
+/// serialized.
+///
+/// `#[nails(has_secure_password)]` is Rails' `has_secure_password`. It needs a
+/// `password_digest: String` column and two skipped `Option<String>` fields,
+/// `password` and `password_confirmation`, and adds `set_password`,
+/// `authenticate` and `authenticate_by`. Assigning `password` stores its
+/// bcrypt digest; validations check it is present, at most 72 bytes and
+/// matches its confirmation. The digest is never serialized.
 #[proc_macro_derive(Model, attributes(nails, has_many, has_one, belongs_to))]
 pub fn derive_model(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -74,6 +85,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
 
     let mut table = cruet::to_plural(&cruet::to_snake_case(&model_name));
     let mut has_callbacks = false;
+    let mut has_secure_password = false;
     let mut has_many = vec![];
     for attr in &input.attrs {
         if attr.path().is_ident("nails") {
@@ -82,8 +94,10 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                     table = meta.value()?.parse::<LitStr>()?.value();
                 } else if meta.path.is_ident("callbacks") {
                     has_callbacks = true;
+                } else if meta.path.is_ident("has_secure_password") {
+                    has_secure_password = true;
                 } else {
-                    return Err(meta.error("expected `table = \"...\"` or `callbacks`"));
+                    return Err(meta.error("expected `table = \"...\"`, `callbacks` or `has_secure_password`"));
                 }
                 Ok(())
             })?;
@@ -133,7 +147,17 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     };
 
     let mut belongs_to = vec![];
+    let mut skipped = vec![];
     for f in &fields.named {
+        for attr in f.attrs.iter().filter(|a| a.path().is_ident("nails")) {
+            attr.parse_nested_meta(|meta| {
+                if !meta.path.is_ident("skip") {
+                    return Err(meta.error("expected `skip`"));
+                }
+                skipped.push(f.ident.clone().unwrap());
+                Ok(())
+            })?;
+        }
         for attr in f.attrs.iter().filter(|a| a.path().is_ident("belongs_to")) {
             let mut assoc: Option<BelongsTo> = None;
             attr.parse_nested_meta(|meta| {
@@ -167,10 +191,27 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     if !all.iter().any(|f| f == "id") {
         return Err(syn::Error::new_spanned(ident, "Model requires an `id: i64` field"));
     }
-    let columns: Vec<_> = all.iter().filter(|f| *f != "id").collect();
+    let stored: Vec<_> = all.iter().filter(|f| !skipped.contains(f)).collect();
+    let stored_names: Vec<String> = stored.iter().map(|f| f.to_string()).collect();
+    let columns: Vec<_> = stored.iter().copied().filter(|f| *f != "id").collect();
     let column_names: Vec<String> = columns.iter().map(|f| f.to_string()).collect();
-    let all_names: Vec<String> = all.iter().map(|f| f.to_string()).collect();
-    let field_count = all.len();
+    // With has_secure_password, `password` is assigned through `set_password`.
+    let assignable: Vec<_> = skipped.iter().filter(|f| !(has_secure_password && *f == "password")).collect();
+    let assignable_names: Vec<String> = assignable.iter().map(|f| f.to_string()).collect();
+    let serialized: Vec<_> = stored.iter().copied().filter(|f| !(has_secure_password && *f == "password_digest")).collect();
+    let serialized_names: Vec<String> = serialized.iter().map(|f| f.to_string()).collect();
+    let field_count = serialized.len();
+
+    if has_secure_password {
+        let has = |list: &[&Ident], name: &str| list.iter().any(|f| *f == name);
+        let skipped: Vec<_> = skipped.iter().collect();
+        if !has(&columns, "password_digest") || !has(&skipped, "password") || !has(&skipped, "password_confirmation") {
+            return Err(syn::Error::new_spanned(
+                ident,
+                "has_secure_password needs a `password_digest: String` field and `#[nails(skip)]` `password` and `password_confirmation: Option<String>` fields",
+            ));
+        }
+    }
 
     let has_created = all.iter().any(|f| f == "created_at");
     let has_updated = all.iter().any(|f| f == "updated_at");
@@ -403,6 +444,62 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         }
     });
 
+    let set_password_arm = has_secure_password.then(|| {
+        quote! {
+            "password" => {
+                self.set_password(value);
+                true
+            }
+        }
+    });
+    let secure_password_checks = has_secure_password.then(|| {
+        quote! {
+            if self.password_digest.is_empty() {
+                errors.add("password", "can't be blank");
+            }
+            if let Some(password) = &self.password {
+                if password.len() > ::nails::secure_password::MAX_PASSWORD_BYTES {
+                    errors.add("password", format!("is too long (maximum is {} bytes)", ::nails::secure_password::MAX_PASSWORD_BYTES));
+                }
+                errors.validates_confirmation_of("password", password, self.password_confirmation.as_deref());
+            }
+        }
+    });
+    let secure_password_methods = has_secure_password.then(|| {
+        quote! {
+            /// `user.password = "..."`: keeps the password for validation and
+            /// stores its bcrypt digest. A blank password is ignored, so an
+            /// edit form left empty keeps the current one.
+            pub fn set_password(&mut self, password: &str) {
+                if password.is_empty() {
+                    return;
+                }
+                self.password_digest = ::nails::secure_password::digest(password);
+                self.password = Some(password.to_string());
+            }
+
+            /// `user.authenticate(password)`: whether `password` matches the
+            /// stored digest, compared in constant time.
+            pub fn authenticate(&self, password: &str) -> bool {
+                ::nails::secure_password::verify(password, &self.password_digest)
+            }
+
+            /// `User.authenticate_by(email_address:, password:)`: the record
+            /// whose `column` is `value`, if `password` matches it. When no
+            /// record matches it still hashes `password`, so response times
+            /// don't reveal which values exist.
+            pub fn authenticate_by(column: &str, value: impl ::nails::db::ToValue, password: &str) -> ::nails::Result<Option<Self>> {
+                match <Self as ::nails::Model>::find_by(column, value)? {
+                    Some(record) => Ok(record.authenticate(password).then_some(record)),
+                    None => {
+                        ::nails::secure_password::digest(password);
+                        Ok(None)
+                    }
+                }
+            }
+        }
+    });
+
     let callbacks_impl = (!has_callbacks).then(|| quote! { impl ::nails::Callbacks for #ident {} });
 
     Ok(quote! {
@@ -416,7 +513,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             fn set_id(&mut self, id: i64) { self.id = id; }
 
             fn from_row(row: &::nails::db::Row) -> ::nails::Result<Self> {
-                Ok(Self { #( #all: row.get(#all_names)?, )* })
+                Ok(Self { #( #stored: row.get(#stored_names)?, )* #( #skipped: ::std::default::Default::default(), )* })
             }
 
             fn values(&self) -> Vec<::nails::db::Value> {
@@ -425,8 +522,13 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
 
             fn assign_attribute(&mut self, name: &str, value: &str) -> bool {
                 match name {
+                    #set_password_arm
                     #( #column_names => {
                         self.#columns = ::nails::params::FromParam::from_param(value).unwrap_or_default();
+                        true
+                    } )*
+                    #( #assignable_names => {
+                        self.#assignable = ::nails::params::FromParam::from_param(value).unwrap_or_default();
                         true
                     } )*
                     _ => false,
@@ -440,8 +542,9 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             }
 
             #[allow(unused_variables)]
-            fn validate_associations(&self, errors: &mut ::nails::Errors) {
+            fn validate_derived(&self, errors: &mut ::nails::Errors) {
                 #( #belongs_to_checks )*
+                #secure_password_checks
             }
 
             fn destroy_dependents(&self) -> ::nails::Result<()> {
@@ -453,6 +556,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         impl #ident {
             #( #has_many_methods )*
             #( #belongs_to_methods )*
+            #secure_password_methods
         }
 
         #callbacks_impl
@@ -465,7 +569,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             fn serialize<S: ::nails::__private::serde::Serializer>(&self, serializer: S) -> ::std::result::Result<S::Ok, S::Error> {
                 use ::nails::__private::serde::ser::SerializeStruct;
                 let mut state = serializer.serialize_struct(#model_name, #field_count)?;
-                #( state.serialize_field(#all_names, &self.#all)?; )*
+                #( state.serialize_field(#serialized_names, &self.#serialized)?; )*
                 state.end()
             }
         }

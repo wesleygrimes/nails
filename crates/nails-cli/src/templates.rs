@@ -747,3 +747,346 @@ impl __PLURAL_CLASS__Controller {
 __ACTIONS__}
 "##;
 }
+
+pub mod authentication {
+    pub const CREATE_USERS: &str = r##"    m.create_table("users", |t| {
+        t.string("email_address").not_null();
+        t.string("password_digest").not_null();
+        t.timestamps();
+    });
+    m.add_index("users", &["email_address"], true);
+"##;
+
+    pub const CREATE_SESSIONS: &str = r##"    m.create_table("sessions", |t| {
+        t.references("user");
+        t.string("ip_address");
+        t.string("user_agent");
+        t.timestamps();
+    });
+"##;
+
+    pub const USER: &str = r##"use nails::prelude::*;
+
+// Every model is in scope, like Rails autoloading.
+#[allow(unused_imports)]
+use super::*;
+
+#[derive(Model, Debug, Clone, Default)]
+#[nails(has_secure_password, callbacks)]
+#[has_many(Session, dependent = destroy)]
+pub struct User {
+    pub id: i64,
+    pub email_address: String,
+    pub password_digest: String,
+    #[nails(skip)]
+    pub password: Option<String>,
+    #[nails(skip)]
+    pub password_confirmation: Option<String>,
+    pub created_at: DateTime,
+    pub updated_at: DateTime,
+}
+
+impl User {
+    // normalizes :email_address, with: ->(e) { e.strip.downcase }
+    pub fn normalize_email_address(email_address: &str) -> String {
+        email_address.trim().to_lowercase()
+    }
+}
+
+impl Validations for User {
+    fn validate(&self, errors: &mut Errors) {
+        errors.validates_presence_of("email_address", &self.email_address);
+        errors.validates_uniqueness_of(self, "email_address", self.email_address.as_str());
+    }
+}
+
+impl Callbacks for User {
+    fn before_validation(&mut self) -> Result<()> {
+        self.email_address = User::normalize_email_address(&self.email_address);
+        Ok(())
+    }
+}
+"##;
+
+    pub const SESSION: &str = r##"use nails::prelude::*;
+
+// Every model is in scope, like Rails autoloading.
+#[allow(unused_imports)]
+use super::*;
+
+#[derive(Model, Debug, Clone, Default)]
+pub struct Session {
+    pub id: i64,
+    #[belongs_to(User)]
+    pub user_id: i64,
+    pub ip_address: String,
+    pub user_agent: String,
+    pub created_at: DateTime,
+    pub updated_at: DateTime,
+}
+
+impl Validations for Session {}
+"##;
+
+    pub const CURRENT: &str = r##"use nails::prelude::*;
+
+// Every model is in scope, like Rails autoloading.
+#[allow(unused_imports)]
+use super::*;
+
+/// Who is signed in for this request, like Rails' `Current`. Set by the
+/// functions in app/controllers/authentication.rs.
+#[derive(Debug, Clone)]
+pub struct Current {
+    pub session: Session,
+    pub user: User,
+}
+
+impl Current {
+    /// `Current.session`
+    pub fn session(c: &Ctx) -> Option<&Session> {
+        c.current::<Current>().map(|current| &current.session)
+    }
+
+    /// `Current.user`
+    pub fn user(c: &Ctx) -> Option<&User> {
+        c.current::<Current>().map(|current| &current.user)
+    }
+}
+"##;
+
+    pub const CONCERN: &str = r##"// Sign-in for controllers, like Rails' Authentication concern. Protect a
+// controller by calling `require_authentication` from its `before_action`:
+//
+//     fn before_action(c: &mut Ctx) -> Result<Option<Response>> {
+//         require_authentication(c)
+//     }
+//
+// and use `allow_unauthenticated_access` for actions anyone may see.
+use nails::prelude::*;
+
+use crate::app::models::{Current, Session, User};
+
+/// `before_action :require_authentication`: redirects to the sign-in page
+/// unless the request carries a valid session cookie.
+pub fn require_authentication(c: &mut Ctx) -> Result<Option<Response>> {
+    if resume_session(c)? {
+        return Ok(None);
+    }
+    request_authentication(c).map(Some)
+}
+
+/// `allow_unauthenticated_access`: loads the session if there is one, but
+/// never redirects.
+pub fn allow_unauthenticated_access(c: &mut Ctx) -> Result<Option<Response>> {
+    resume_session(c)?;
+    Ok(None)
+}
+
+/// `authenticated?`
+pub fn authenticated(c: &mut Ctx) -> Result<bool> {
+    resume_session(c)
+}
+
+fn resume_session(c: &mut Ctx) -> Result<bool> {
+    if c.current::<Current>().is_some() {
+        return Ok(true);
+    }
+    let Some(session) = find_session_by_cookie(c)? else {
+        return Ok(false);
+    };
+    let user = session.user()?;
+    c.set_current(Current { session, user });
+    Ok(true)
+}
+
+fn find_session_by_cookie(c: &Ctx) -> Result<Option<Session>> {
+    match c.cookies.signed("session_id").and_then(|id| id.parse::<i64>().ok()) {
+        Some(id) => Session::find_by("id", id),
+        None => Ok(None),
+    }
+}
+
+// Only GETs are remembered: a form post can't be replayed after sign-in.
+fn request_authentication(c: &mut Ctx) -> Result<Response> {
+    if c.request.is_get() {
+        let return_to = match c.request.query_string.as_str() {
+            "" => c.request.path.clone(),
+            query => format!("{}?{query}", c.request.path),
+        };
+        c.session.insert("return_to_after_authenticating", return_to);
+    }
+    c.redirect_to(c.path("new_session"))
+}
+
+/// Where to send someone who just signed in: the page that sent them to
+/// sign in, or the root.
+pub fn after_authentication_url(c: &mut Ctx) -> String {
+    c.session.remove("return_to_after_authenticating").unwrap_or_else(|| "/".into())
+}
+
+/// Signs `user` in with a new `Session` record and a signed, permanent,
+/// httponly `session_id` cookie. The cookie session is reset first, so
+/// nothing set before sign-in (such as a planted CSRF token) carries over.
+pub fn start_new_session_for(c: &mut Ctx, user: &User) -> Result<()> {
+    c.session.reset();
+    let user_agent = c.request.header("user-agent").unwrap_or_default().to_string();
+    let session = user.sessions().create(&Params::from_pairs(&[("user_agent", user_agent.as_str()), ("ip_address", c.request.remote_ip.as_str())]))?;
+    c.cookies.set_signed_permanent("session_id", &session.id.to_string());
+    c.set_current(Current { session, user: user.clone() });
+    Ok(())
+}
+
+/// Signs out: deletes the `Session` record and the cookie.
+pub fn terminate_session(c: &mut Ctx) -> Result<()> {
+    if let Some(session) = Current::session(c) {
+        session.destroy()?;
+    }
+    c.cookies.delete("session_id");
+    Ok(())
+}
+"##;
+
+    pub const SESSIONS_CONTROLLER: &str = r##"use nails::prelude::*;
+
+use crate::app::controllers::authentication::*;
+use crate::app::models::User;
+
+pub struct SessionsController;
+
+impl Controller for SessionsController {
+    fn before_action(c: &mut Ctx) -> Result<Option<Response>> {
+        if c.action_in(&["new", "create"]) { allow_unauthenticated_access(c) } else { require_authentication(c) }
+    }
+
+    // GET /session/new
+    fn new(c: &mut Ctx) -> Result<Response> {
+        c.render(context! {})
+    }
+
+    // POST /session
+    fn create(c: &mut Ctx) -> Result<Response> {
+        let email_address = User::normalize_email_address(c.params().get("email_address").unwrap_or_default());
+        let password = c.params().get("password").unwrap_or_default().to_string();
+
+        match User::authenticate_by("email_address", email_address, &password)? {
+            Some(user) => {
+                let return_to = after_authentication_url(c);
+                start_new_session_for(c, &user)?;
+                c.redirect_to(return_to)
+            }
+            None => {
+                c.flash("alert", "Try another email address or password.");
+                c.redirect_to(c.path("new_session"))
+            }
+        }
+    }
+
+    // DELETE /session
+    fn destroy(c: &mut Ctx) -> Result<Response> {
+        terminate_session(c)?;
+        c.redirect_to_status(c.path("new_session"), 303)
+    }
+}
+"##;
+
+    pub const NEW_SESSION: &str = r##"{{ content_for("title", "Sign in") }}
+
+{% if alert %}<div style="color: red">{{ alert }}</div>{% endif %}
+{% if notice %}<div style="color: green">{{ notice }}</div>{% endif %}
+
+<h1>Sign in</h1>
+
+{{ form_with(url=session_path()) }}
+  <div>
+    {{ email_field("email_address", required=true, autofocus=true, autocomplete="username", placeholder="Enter your email address", value=params.email_address) }}
+  </div>
+
+  <div>
+    {{ password_field("password", required=true, autocomplete="current-password", placeholder="Enter your password", maxlength=72) }}
+  </div>
+
+  <div>
+    {{ submit("Sign in") }}
+  </div>
+{{ end_form() }}
+"##;
+
+    pub const USERS_FIXTURE: &str = r##"# Every fixture user signs in with the password "password".
+
+one:
+  email_address: one@example.com
+  password_digest: "$2b$04$XTANtVk4r5SKVAwkxazb0ugwj.g32haAwNITSXOaLpPM/mnf9zRTC"
+
+two:
+  email_address: two@example.com
+  password_digest: "$2b$04$XTANtVk4r5SKVAwkxazb0ugwj.g32haAwNITSXOaLpPM/mnf9zRTC"
+"##;
+
+    pub const USER_TEST: &str = r##"use crate::test_helper::*;
+
+#[test]
+fn downcases_and_strips_email_address() {
+    let _db = setup();
+    let mut user = User::new(&Params::from_pairs(&[("email_address", " DOWNCASED@EXAMPLE.COM "), ("password", "secret")]));
+    user.save().unwrap();
+    assert_eq!(user.email_address, "downcased@example.com");
+}
+
+#[test]
+fn authenticates_with_the_right_password() {
+    let _db = setup();
+    let user = fixture::<User>("one");
+    assert!(user.authenticate("password"));
+    assert!(!user.authenticate("wrong"));
+}
+"##;
+
+    pub const SESSIONS_CONTROLLER_TEST: &str = r##"use crate::test_helper::*;
+
+fn sign_in(t: &mut IntegrationTest, user: &User, password: &str) {
+    t.post(&t.path("session"), &[("email_address", user.email_address.clone()), ("password", password.to_string())]);
+}
+
+#[test]
+fn should_get_new() {
+    let mut t = app();
+    t.get(&t.path("new_session"));
+    t.assert_response("success");
+}
+
+#[test]
+fn should_sign_in_with_valid_credentials() {
+    let mut t = app();
+    let user = fixture::<User>("one");
+    assert_difference(|| Session::count().unwrap(), 1, || sign_in(&mut t, &user, "password"));
+    t.assert_redirected_to("/");
+}
+
+#[test]
+fn should_not_sign_in_with_a_wrong_password() {
+    let mut t = app();
+    let user = fixture::<User>("one");
+    assert_no_difference(|| Session::count().unwrap(), || sign_in(&mut t, &user, "wrong"));
+    t.assert_redirected_to(&t.path("new_session"));
+}
+
+#[test]
+fn should_sign_out() {
+    let mut t = app();
+    let user = fixture::<User>("one");
+    sign_in(&mut t, &user, "password");
+    assert_difference(|| Session::count().unwrap(), -1, || {
+        t.delete(&t.path("session"));
+    });
+    t.assert_redirected_to(&t.path("new_session"));
+}
+
+#[test]
+fn should_require_sign_in_to_sign_out() {
+    let mut t = app();
+    t.delete(&t.path("session"));
+    t.assert_redirected_to(&t.path("new_session"));
+}
+"##;
+}

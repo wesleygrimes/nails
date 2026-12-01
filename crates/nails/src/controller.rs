@@ -1,7 +1,8 @@
 //! ActionController: the `Controller` trait for RESTful actions, the per-request
 //! `Ctx` (params, session, flash, rendering, redirects), and `Response`.
 
-use std::collections::BTreeMap;
+use std::any::{Any, TypeId};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -155,6 +156,7 @@ pub struct Ctx {
     pub format: String,
     pub(crate) app: Arc<AppState>,
     pub(crate) log_lines: Vec<String>,
+    pub(crate) current: HashMap<TypeId, Box<dyn Any>>,
 }
 
 impl Ctx {
@@ -183,6 +185,17 @@ impl Ctx {
 
     pub fn env(&self) -> &str {
         &self.app.env
+    }
+
+    /// Rails' `Current` attributes: a value kept for the rest of this
+    /// request, one per type, such as the signed-in user.
+    pub fn set_current<T: Any>(&mut self, value: T) {
+        self.current.insert(TypeId::of::<T>(), Box::new(value));
+    }
+
+    /// The value of type `T` set earlier in this request.
+    pub fn current<T: Any>(&self) -> Option<&T> {
+        self.current.get(&TypeId::of::<T>()).and_then(|v| v.downcast_ref())
     }
 
     /// `flash[:notice] = "..."` for the next request.

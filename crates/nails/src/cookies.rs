@@ -77,9 +77,18 @@ impl Cookies {
     }
 
     pub fn set_signed(&mut self, name: &str, value: &str) {
+        self.write_signed(name, value, "; httponly");
+    }
+
+    /// `cookies.signed.permanent[:name] = value` (20 years)
+    pub fn set_signed_permanent(&mut self, name: &str, value: &str) {
+        self.write_signed(name, value, "; httponly; max-age=630720000");
+    }
+
+    fn write_signed(&mut self, name: &str, value: &str, extra: &str) {
         let escaped = escape(value);
         let raw = format!("{escaped}--{}", self.signature(name, &escaped));
-        self.write(name, &raw, "; httponly");
+        self.write(name, &raw, extra);
     }
 
     /// An escaped value never contains `=`, so purpose and value can't run together.

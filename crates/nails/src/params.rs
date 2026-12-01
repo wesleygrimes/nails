@@ -99,8 +99,7 @@ impl Params {
     /// and `post[title]` keys nested: `{"post" => {"title" => "Hi"}}`.
     pub fn inspect(&self) -> String {
         fn shown(k: &str, v: &str) -> String {
-            let secret = ["password", "secret", "token"].iter().any(|s| k.contains(s));
-            if secret { "\"[FILTERED]\"".into() } else { format!("{v:?}") }
+            if is_filtered(k) { "\"[FILTERED]\"".into() } else { format!("{v:?}") }
         }
         let mut top: Vec<(String, String)> = vec![];
         let mut nested: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -117,6 +116,11 @@ impl Params {
         parts.extend(nested.into_iter().map(|(k, inner)| format!("{k:?} => {{{}}}", inner.join(", "))));
         format!("{{{}}}", parts.join(", "))
     }
+}
+
+/// Rails' `filter_parameters`: values never written to the log, in params or SQL.
+pub(crate) fn is_filtered(name: &str) -> bool {
+    ["password", "secret", "token"].iter().any(|s| name.contains(s))
 }
 
 /// Type casting from a form string into a model attribute, the job
