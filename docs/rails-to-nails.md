@@ -74,6 +74,7 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | `set(wait: 1.hour).perform_later` | `.perform_later_in(Duration::from_secs(3600))` |
 | Solid Queue / `bin/jobs` | `nails_jobs` SQLite table / `nails jobs` (in-server in development) |
 | `UserMailer.with(user:).welcome.deliver_later` | `UserMailer::welcome(&user).deliver_later()?` |
+| `config.action_mailer.default_url_options = { host:, protocol: }` | `APP_HOST` and `APP_PROTOCOL` env vars (protocol defaults to `https` when force_ssl is on) |
 | letter_opener / `ActionMailer::Base.deliveries` | `/nails/mails` in development / `nails::mailer::deliveries()` in test |
 
 ## Testing

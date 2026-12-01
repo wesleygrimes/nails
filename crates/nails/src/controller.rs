@@ -156,12 +156,22 @@ impl Request {
 
     /// `request.host`: `X-Forwarded-Host` or `Host`, without the port.
     pub fn host(&self) -> Option<&str> {
-        self.header("x-forwarded-host").or(self.header("host")).map(without_port)
+        self.host_with_port().map(without_port)
+    }
+
+    fn host_with_port(&self) -> Option<&str> {
+        self.header("x-forwarded-host").or(self.header("host"))
     }
 
     /// `request.ssl?`: the server speaks plain HTTP, so this trusts the proxy's `X-Forwarded-Proto`.
     pub fn is_ssl(&self) -> bool {
         self.header("x-forwarded-proto").and_then(|p| p.split(',').next()).is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
+    }
+
+    /// `request.base_url`: protocol, host and port, as the client saw them through the proxy.
+    pub fn base_url(&self) -> String {
+        let protocol = if self.is_ssl() { "https" } else { "http" };
+        format!("{protocol}://{}", self.host_with_port().unwrap_or("localhost"))
     }
 }
 
@@ -227,7 +237,7 @@ impl Ctx {
 
     /// `post_url(@post)`: an absolute URL for the `Location` header.
     pub fn url_for(&self, name: &str, record: &impl ToParam) -> String {
-        format!("http://{}{}", self.request.header("host").unwrap_or("localhost"), self.path_for(name, record))
+        format!("{}{}", self.request.base_url(), self.path_for(name, record))
     }
 
     /// `only: [:edit, :update]` for filters: `c.action_in(&["edit", "update"])`.
@@ -366,7 +376,7 @@ impl Ctx {
     }
 
     fn redirect(&mut self, location: &str, status: u16) -> Response {
-        let origin = if location.starts_with('/') { format!("http://{}", self.request.header("host").unwrap_or("localhost")) } else { String::new() };
+        let origin = if location.starts_with('/') { self.request.base_url() } else { String::new() };
         self.log_lines.push(format!("Redirected to {origin}{location}"));
         Response::redirect(location, status)
     }

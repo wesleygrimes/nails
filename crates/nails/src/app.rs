@@ -29,6 +29,8 @@ pub struct AppState {
     pub api_only: bool,
     /// `default_url_options[:host]` for mailers: `APP_HOST`, else `localhost:3000`.
     pub default_host: String,
+    /// `default_url_options[:protocol]` for mailers: `APP_PROTOCOL`, else `https` under force_ssl.
+    pub default_protocol: String,
     /// `config.force_ssl`: on in production unless `NAILS_FORCE_SSL=0`.
     pub force_ssl: bool,
     /// Derived from `secret_key_base`, like Rails' key generator.
@@ -179,6 +181,7 @@ impl Application {
             routes: self.routes,
             api_only: self.api_only,
             default_host: "www.example.com".into(),
+            default_protocol: "http".into(),
             force_ssl: false,
         });
         let _ = CURRENT.set(state.clone());
@@ -214,6 +217,7 @@ impl Application {
             routes: std::mem::take(&mut self.routes),
             api_only: self.api_only,
             default_host: std::env::var("APP_HOST").unwrap_or_else(|_| format!("localhost:{port}")),
+            default_protocol: default_protocol(std::env::var("APP_PROTOCOL").ok(), force_ssl),
             force_ssl,
         });
         let _ = CURRENT.set(state.clone());
@@ -541,6 +545,10 @@ fn is_health_check(app: &AppState, request: &Request) -> bool {
     request.is_get() && app.routes.recognize("GET", &request.path).is_some_and(|(route, _)| route.controller_class == "Nails::HealthController")
 }
 
+fn default_protocol(configured: Option<String>, force_ssl: bool) -> String {
+    configured.unwrap_or_else(|| if force_ssl { "https" } else { "http" }.into())
+}
+
 /// `ActionDispatch::SSL`: 301 for GET and HEAD, 308 otherwise so the method and body survive.
 fn redirect_to_https(app: &AppState, request: &Request) -> Response {
     let host = request.host().unwrap_or_else(|| crate::controller::without_port(&app.default_host));
@@ -855,6 +863,7 @@ mod tests {
             routes,
             api_only: false,
             default_host: "localhost:3000".into(),
+            default_protocol: "http".into(),
             force_ssl: false,
             cookie_encryption_key,
             cookie_signing_key,
@@ -1033,6 +1042,20 @@ mod tests {
         let cookies: Vec<_> = https.headers.iter().filter(|(k, _)| k == "set-cookie").map(|(_, v)| v).collect();
         assert_eq!(cookies.len(), 2);
         assert!(cookies.iter().all(|c| c.ends_with("; secure")));
+    }
+
+    #[test]
+    fn urls_use_the_forwarded_protocol_and_mailers_follow_force_ssl() {
+        let mut routes = Routes::new();
+        routes.get("/posts/:id", |c: &mut Ctx| Ok(Response::text(200, c.url_for("post", &1)))).as_("post");
+        let app = Arc::new(app("production", routes));
+        let url = |headers: &[(&str, &str)]| body(&dispatch(app.clone(), Request { path: "/posts/1".into(), ..request("GET", headers) }, vec![]));
+        assert_eq!(url(&[("host", "example.com:8080")]), "http://example.com:8080/posts/1");
+        assert_eq!(url(&[("host", "10.0.0.2"), ("x-forwarded-host", "example.com"), ("x-forwarded-proto", "https")]), "https://example.com/posts/1");
+
+        assert_eq!(default_protocol(None, true), "https");
+        assert_eq!(default_protocol(None, false), "http");
+        assert_eq!(default_protocol(Some("http".into()), true), "http");
     }
 
     #[tokio::test]

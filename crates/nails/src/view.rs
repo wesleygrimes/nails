@@ -330,7 +330,7 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
 /// the "Rendered ..." log lines for partials.
 pub(crate) fn render_page(ctx: &mut Ctx, template: &str, locals: Value) -> Result<(String, Vec<String>)> {
     let token = if ctx.app.api_only { String::new() } else { ctx.csrf_token() };
-    let host = format!("http://{}", ctx.request.header("host").unwrap_or("localhost"));
+    let host = ctx.request.base_url();
     let env = environment(&ctx.app);
 
     let mut vars: BTreeMap<String, Value> = BTreeMap::new();
@@ -370,7 +370,7 @@ pub(crate) fn render_mail(template: &str, format: &str, locals: &Value) -> Resul
     if !app.root.join("app/views").join(&name).exists() {
         return Ok(None);
     }
-    let host = format!("http://{}", app.default_host);
+    let host = format!("{}://{}", app.default_protocol, app.default_host);
     let env = environment(&app);
     let mut vars: BTreeMap<String, Value> = BTreeMap::new();
     vars.insert(VIEW_REQUEST.into(), ViewRequest::value(host, String::new()));
