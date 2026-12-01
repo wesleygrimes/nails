@@ -2,8 +2,10 @@
 //! callbacks, validations and transactions. One test fn because the
 //! connection is process-global.
 
+use nails::db::ToValue;
 use nails::migration::{self, Migration, Schema};
 use nails::prelude::*;
+use nails::record::with_connection;
 
 #[derive(Model, Debug, Clone, Default)]
 #[nails(callbacks)]
@@ -62,6 +64,20 @@ fn create_comments(m: &mut Schema) {
         t.text("body");
         t.timestamps();
     });
+}
+
+fn add_replies(m: &mut Schema) {
+    m.add_column("comments", "rating", "integer");
+    m.add_index("comments", &["body"], false);
+    m.create_table("replies", |t| {
+        t.references("comment");
+    });
+}
+
+fn remove_from_comments(m: &mut Schema) {
+    m.remove_column("comments", "rating", Some("integer"));
+    m.remove_column("comments", "body", Some("text"));
+    m.remove_column("comments", "post_id", Some("references"));
 }
 
 fn params(pairs: &[(&str, &str)]) -> Params {
@@ -140,6 +156,31 @@ fn active_record() {
     assert!(Post::find_by("title", "panicked").unwrap().is_none());
     Post::create(&params(&[("title", "after panic")])).unwrap();
     assert!(Post::find_by("title", "after panic").unwrap().is_some());
+
+    // remove_column on SQLite: plain, indexed, and a reference whose table
+    // another table points at; the rest of the row survives.
+    let migrations = [
+        Migration::new("1", "CreatePosts", create_posts),
+        Migration::new("2", "CreateComments", create_comments),
+        Migration::new("3", "AddReplies", add_replies),
+        Migration::new("4", "RemoveFromComments", remove_from_comments),
+    ];
+    migration::migrate(&migrations[..3]).unwrap();
+    let kept = Comment::all().unwrap().remove(0);
+    with_connection(|c| c.execute("INSERT INTO replies (comment_id) VALUES (?)", &[kept.id.to_value()])).unwrap();
+    migration::migrate(&migrations).unwrap();
+    let schema = |sql: &str| with_connection(|c| c.query(sql, &[])).unwrap().len();
+    assert_eq!(with_connection(|c| c.columns("comments")).unwrap(), ["id", "created_at", "updated_at"]);
+    assert_eq!(schema("PRAGMA index_list(comments)"), 0);
+    assert_eq!(schema("PRAGMA foreign_key_list(comments)"), 0);
+    let row = with_connection(|c| c.query("SELECT id, created_at FROM comments", &[])).unwrap().remove(0);
+    assert_eq!((row.get::<i64>("id").unwrap(), row.get::<DateTime>("created_at").unwrap()), (kept.id, kept.created_at));
+    assert_eq!(with_connection(|c| c.query_row::<i64>("SELECT COUNT(*) FROM replies", &[])).unwrap(), 1);
+
+    migration::rollback(&migrations, 1).unwrap();
+    assert_eq!(with_connection(|c| c.columns("comments")).unwrap(), ["id", "created_at", "updated_at", "post_id", "body", "rating"]);
+    assert_eq!(schema("PRAGMA index_list(comments)"), 1);
+    assert_eq!(schema("PRAGMA foreign_key_list(comments)"), 1);
 
     let _ = std::fs::remove_file(&db);
 }

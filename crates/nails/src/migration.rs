@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use crate::db::{Dialect, ToValue};
+use crate::db::{Connection, Dialect, Row, ToValue};
 use crate::error::{Error, Result};
 use crate::record::with_connection;
 
@@ -184,15 +184,12 @@ impl Schema {
     /// (`"author_id"` or `"author"`) is `add_reference`: indexed, and
     /// nullable, since SQLite can't add a NOT NULL column without a default.
     pub fn add_column(&mut self, table: &str, name: &str, kind: &str) {
-        let column = typed_column(name, kind);
-        let indexed = column.references.is_some().then(|| column.name.clone());
-        self.ops.push(Op::AddColumn { table: table.into(), column });
-        if let Some(column) = indexed {
-            self.ops.push(Op::AddIndex { table: table.into(), columns: vec![column], unique: false });
-        }
+        self.ops.push(Op::AddColumn { table: table.into(), column: typed_column(name, kind) });
     }
 
-    /// Reversible when the type is given, like Rails.
+    /// Reversible when the type is given, like Rails. With `"references"`
+    /// it is `remove_reference`: the index and foreign key go too, and come
+    /// back on rollback.
     pub fn remove_column(&mut self, table: &str, name: &str, kind: Option<&str>) {
         let definition = kind.map(|k| typed_column(name, k));
         self.ops.push(Op::RemoveColumn { table: table.into(), column: name.into(), definition });
@@ -281,7 +278,11 @@ impl Op {
             }
             Op::DropTable { name } => vec![format!("DROP TABLE \"{name}\"")],
             Op::AddColumn { table, column } => {
-                vec![format!("ALTER TABLE \"{table}\" ADD \"{}\" {}", column.name, column.to_sql(dialect).split_once(' ').unwrap().1)]
+                let mut sql = vec![format!("ALTER TABLE \"{table}\" ADD \"{}\" {}", column.name, column.to_sql(dialect).split_once(' ').unwrap().1)];
+                if column.references.is_some() {
+                    sql.extend(Op::AddIndex { table: table.clone(), columns: vec![column.name.clone()], unique: false }.up_sql(dialect));
+                }
+                sql
             }
             Op::RemoveColumn { table, column, .. } => vec![format!("ALTER TABLE \"{table}\" DROP COLUMN \"{column}\"")],
             Op::RenameColumn { table, from, to } => vec![format!("ALTER TABLE \"{table}\" RENAME COLUMN \"{from}\" TO \"{to}\"")],
@@ -308,6 +309,78 @@ impl Op {
             Op::Execute { down, .. } => Op::Execute { up: down.clone()?, down: None },
         })
     }
+}
+
+/// SQLite refuses `DROP COLUMN` on a column that an index or foreign key
+/// uses. Its indexes are dropped first; a foreign key column needs the
+/// table rebuilt, as Rails' sqlite3 adapter does. The rows go out to a copy
+/// and back into the recreated table, rather than renaming a new table into
+/// place, so that foreign keys pointing at this table still resolve when
+/// the migration commits.
+fn sqlite_remove_column(c: &Connection, table: &str, column: &str) -> Result<Vec<String>> {
+    let mut sql = Vec::new();
+    let mut kept_indexes = Vec::new();
+    for index in c.query("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL", &[table.to_value()])? {
+        let name: String = index.get("name")?;
+        let columns = c.query(&format!("PRAGMA index_info(\"{name}\")"), &[])?;
+        if columns.iter().any(|r| r.get::<Option<String>>("name").is_ok_and(|n| n.as_deref() == Some(column))) {
+            sql.push(format!("DROP INDEX \"{name}\""));
+        } else {
+            kept_indexes.push(index.get("sql")?);
+        }
+    }
+    let foreign_keys = c.query(&format!("PRAGMA foreign_key_list(\"{table}\")"), &[])?;
+    let references = |name: &str, fk: &&Row| fk.get::<String>("from").is_ok_and(|from| from == name);
+    if !foreign_keys.iter().any(|fk| references(column, &fk)) {
+        sql.push(format!("ALTER TABLE \"{table}\" DROP COLUMN \"{column}\""));
+        return Ok(sql);
+    }
+
+    let autoincrement =
+        c.query_row::<String>("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", &[table.to_value()])?.contains("AUTOINCREMENT");
+    let mut names = Vec::new();
+    let mut definitions = Vec::new();
+    for info in c.query(&format!("PRAGMA table_info(\"{table}\")"), &[])? {
+        let name: String = info.get("name")?;
+        if name == column {
+            continue;
+        }
+        let mut definition = format!("\"{name}\" {}", info.get::<String>("type")?);
+        if info.get::<i64>("pk")? > 0 {
+            definition.push_str(if autoincrement { " PRIMARY KEY AUTOINCREMENT" } else { " PRIMARY KEY" });
+        }
+        if info.get::<i64>("notnull")? != 0 {
+            definition.push_str(" NOT NULL");
+        }
+        if let Some(default) = info.get::<Option<String>>("dflt_value")? {
+            definition.push_str(&format!(" DEFAULT {default}"));
+        }
+        for fk in foreign_keys.iter().filter(|fk| references(&name, fk)) {
+            definition.push_str(&format!(" REFERENCES \"{}\"", fk.get::<String>("table")?));
+            if let Some(to) = fk.get::<Option<String>>("to")? {
+                definition.push_str(&format!(" (\"{to}\")"));
+            }
+            for (clause, key) in [("ON UPDATE", "on_update"), ("ON DELETE", "on_delete")] {
+                let action: String = fk.get(key)?;
+                if action != "NO ACTION" {
+                    definition.push_str(&format!(" {clause} {action}"));
+                }
+            }
+        }
+        names.push(format!("\"{name}\""));
+        definitions.push(definition);
+    }
+    let (names, copy) = (names.join(", "), format!("\"{table}_copy\""));
+    sql.extend([
+        "PRAGMA defer_foreign_keys = ON".to_string(),
+        format!("CREATE TEMPORARY TABLE {copy} AS SELECT {names} FROM \"{table}\""),
+        format!("DROP TABLE \"{table}\""),
+        format!("CREATE TABLE \"{table}\" ({})", definitions.join(", ")),
+        format!("INSERT INTO \"{table}\" ({names}) SELECT {names} FROM {copy}"),
+        format!("DROP TABLE {copy}"),
+    ]);
+    sql.extend(kept_indexes);
+    Ok(sql)
 }
 
 fn ensure_schema_migrations() -> Result<()> {
@@ -349,8 +422,11 @@ fn run(migration: &Migration, direction_up: bool) -> Result<()> {
         for op in &ops {
             crate::log(format!("-- {}", op.describe()));
             let t = Instant::now();
-            let dialect = with_connection(|c| Ok(c.dialect()))?;
-            for sql in op.up_sql(dialect) {
+            let statements = with_connection(|c| match (op, c.dialect()) {
+                (Op::RemoveColumn { table, column, .. }, Dialect::Sqlite) => sqlite_remove_column(c, table, column),
+                (op, dialect) => Ok(op.up_sql(dialect)),
+            })?;
+            for sql in statements {
                 with_connection(|c| c.execute_batch(&sql))?;
             }
             crate::log(format!("   -> {:.4}s", t.elapsed().as_secs_f64()));
