@@ -30,7 +30,8 @@ const DIRTY_FIELD: &str = "__nails_dirty";
 ///
 /// - `#[has_one(Profile)]` adds `user.profile()`, `build_profile` and
 ///   `create_profile`.
-/// - `#[has_many(Tag, through = Tagging)]` adds `post.tags()` via a JOIN.
+/// - `#[has_many(Tag, through = Tagging)]` adds `post.tags()` via a JOIN;
+///   with `dependent = destroy` it deletes the join records, not the tags.
 ///
 /// Every has_many also gets `add_comment(&mut comment)` (`<<`) and
 /// `comment_ids()`. Through associations add `remove_tag(&tag)` and
@@ -382,10 +383,9 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 pub fn #method(&self) -> ::nails::Relation<#model> {
                     let through = <#through as ::nails::Model>::TABLE;
                     let target = <#model as ::nails::Model>::TABLE;
-                    ::nails::Relation::<#model>::new()
+                    Self::#constant.ordered(::nails::Relation::<#model>::new())
                         .joins(&format!("INNER JOIN \"{through}\" ON \"{target}\".\"id\" = \"{through}\".\"{}\"", #target_key))
                         .where_(&format!("\"{through}\".\"{}\" = ?", #fk), &[&self.id])
-                        #order
                 }
             };
         }
@@ -396,7 +396,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 pub const #constant: ::nails::Association<#ident, #model> = ::nails::Association::new(#name, #kind) #order;
 
                 pub fn #method(&self) -> ::nails::Result<Option<#model>> {
-                    ::nails::Relation::<#model>::new() #scope #order .first()
+                    Self::#constant.ordered(::nails::Relation::<#model>::new()) #scope .first()
                 }
 
                 pub fn #build(&self, attributes: &::nails::Params) -> #model {
@@ -412,7 +412,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             pub const #constant: ::nails::Association<#ident, #model> = ::nails::Association::new(#name, #kind) #order;
 
             pub fn #method(&self) -> ::nails::Relation<#model> {
-                ::nails::Relation::<#model>::new() #scope #order
+                Self::#constant.ordered(::nails::Relation::<#model>::new()) #scope
             }
 
             /// `post.comments << comment`: points `record` at this record and saves it.
@@ -431,12 +431,17 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             }
         }
     });
-    let dependents = has_many.iter().filter(|a| a.through.is_none()).filter_map(|a| {
+    let dependents = has_many.iter().filter_map(|a| {
         let name = assoc_name(a);
         let method = format_ident!("{}", name);
         let constant = format_ident!("{}", name.to_uppercase());
         let one = a.one;
-        Some(match (a.dependent.as_deref()?, one) {
+        let dependent = a.dependent.as_deref()?;
+        if let Some(through) = &a.through {
+            let fk = a.foreign_key.clone().unwrap_or_else(|| format!("{param_key}_id"));
+            return Some(quote! { ::nails::Relation::<#through>::new().where_eq(#fk, self.id).delete_all()?; });
+        }
+        Some(match (dependent, one) {
             ("destroy", true) => quote! {
                 if let Some(child) = self.#method()? {
                     ::nails::Model::destroy(&child)?;

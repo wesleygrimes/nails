@@ -33,10 +33,10 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | `dependent: :delete_all` / `:nullify` | `dependent = delete_all` (`delete` on `has_one`) / `dependent = nullify` (also clears the type for `as =`) |
 | `dependent: :restrict_with_error` | `dependent = restrict_with_error`: `destroy()` returns `Error::RecordInvalid` with "Cannot delete record because dependent comments exist" on base |
 | `dependent: :restrict_with_exception` | `dependent = restrict_with_exception`: `destroy()` returns `Error::DeleteRestriction` (500) |
-| `has_many :comments, -> { order(created_at: :desc) }` | `#[has_many(Comment, order = "created_at DESC")]`: applies to `post.comments()` and `includes`; column names only, like `order` |
+| `has_many :comments, -> { order(created_at: :desc) }` | `#[has_many(Comment, order = "created_at DESC")]`: applies to `post.comments()` and `includes`; column names only, like `order`, and bare names are qualified with the target table |
 | `belongs_to :post` | `#[belongs_to(Post)] pub post_id: i64` |
 | `has_one :profile, dependent: :destroy` | `#[has_one(Profile, dependent = destroy)]` → `profile()`, `create_profile` |
-| `has_many :tags, through: :taggings` | `#[has_many(Tag, through = Tagging)]` → `post.tags()` |
+| `has_many :tags, through: :taggings` | `#[has_many(Tag, through = Tagging)]` → `post.tags()`; `dependent = destroy` deletes the taggings |
 | `post.comments.create(params)` | `post.comments().create(&params)?` |
 | `post.comments << comment`, `post.comment_ids` | `post.add_comment(&mut comment)?`, `post.comment_ids()?` |
 | `post.tags << tag`, `post.tags.delete(tag)` | `post.add_tag(&mut tag)?`, `post.remove_tag(&tag)?` (join records only) |

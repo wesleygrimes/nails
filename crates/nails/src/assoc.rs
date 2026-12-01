@@ -100,11 +100,20 @@ impl<O: Model, T: Model> Association<O, T> {
         Ok(())
     }
 
-    fn target(&self) -> Relation<T> {
-        match self.order {
-            Some(order) => Relation::new().order(order),
-            None => Relation::new(),
-        }
+    /// Applies the association's `order`, qualifying bare column names with
+    /// the target table so joins can't make them ambiguous.
+    #[doc(hidden)]
+    pub fn ordered(&self, relation: Relation<T>) -> Relation<T> {
+        let Some(order) = self.order else {
+            return relation;
+        };
+        let table = quote_ident(T::TABLE);
+        let terms: Vec<String> = order
+            .split(',')
+            .map(str::trim)
+            .map(|term| if term.split_whitespace().next().is_some_and(|c| !c.contains('.')) { format!("{table}.{term}") } else { term.to_string() })
+            .collect();
+        relation.order(&terms.join(", "))
     }
 }
 
@@ -160,30 +169,30 @@ where
         Ok(match self.kind {
             AssociationKind::HasMany { foreign_key } => {
                 let column = format!("\"{}\".\"{foreign_key}\"", T::TABLE);
-                let mut map = grouped(self.target().where_in_expr(&column, &ids).load_pairs(&column)?);
+                let mut map = grouped(self.ordered(Relation::new()).where_in_expr(&column, &ids).load_pairs(&column)?);
                 ids.iter().map(|id| many_slot(map.remove(id).unwrap_or_default())).collect()
             }
             AssociationKind::Through { table, owner_key, target_key } => {
                 let column = format!("\"{table}\".\"{owner_key}\"");
                 let join = format!("INNER JOIN \"{table}\" ON \"{}\".\"id\" = \"{table}\".\"{target_key}\"", T::TABLE);
-                let mut map = grouped(self.target().joins(&join).where_in_expr(&column, &ids).load_pairs(&column)?);
+                let mut map = grouped(self.ordered(Relation::new()).joins(&join).where_in_expr(&column, &ids).load_pairs(&column)?);
                 ids.iter().map(|id| many_slot(map.remove(id).unwrap_or_default())).collect()
             }
             AssociationKind::HasManyAs { foreign_key, type_column, type_name } => {
                 let column = format!("\"{}\".\"{foreign_key}\"", T::TABLE);
                 let of_type = format!("\"{}\".\"{type_column}\" = ?", T::TABLE);
-                let mut map = grouped(self.target().where_(&of_type, &[&type_name]).where_in_expr(&column, &ids).load_pairs(&column)?);
+                let mut map = grouped(self.ordered(Relation::new()).where_(&of_type, &[&type_name]).where_in_expr(&column, &ids).load_pairs(&column)?);
                 ids.iter().map(|id| many_slot(map.remove(id).unwrap_or_default())).collect()
             }
             AssociationKind::HasOneAs { foreign_key, type_column, type_name } => {
                 let column = format!("\"{}\".\"{foreign_key}\"", T::TABLE);
                 let of_type = format!("\"{}\".\"{type_column}\" = ?", T::TABLE);
-                let mut map = grouped(self.target().where_(&of_type, &[&type_name]).where_in_expr(&column, &ids).load_pairs(&column)?);
+                let mut map = grouped(self.ordered(Relation::new()).where_(&of_type, &[&type_name]).where_in_expr(&column, &ids).load_pairs(&column)?);
                 ids.iter().map(|id| one_slot(map.remove(id).and_then(|v| v.into_iter().next()))).collect()
             }
             AssociationKind::HasOne { foreign_key } => {
                 let column = format!("\"{}\".\"{foreign_key}\"", T::TABLE);
-                let mut map = grouped(self.target().where_in_expr(&column, &ids).load_pairs(&column)?);
+                let mut map = grouped(self.ordered(Relation::new()).where_in_expr(&column, &ids).load_pairs(&column)?);
                 ids.iter().map(|id| one_slot(map.remove(id).and_then(|v| v.into_iter().next()))).collect()
             }
             AssociationKind::BelongsTo { foreign_key } => {

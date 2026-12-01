@@ -29,7 +29,7 @@ impl Validations for Profile {}
 #[nails::model]
 #[derive(Debug, Clone, Default)]
 #[has_many(Comment, order = "id DESC", dependent = restrict_with_exception)]
-#[has_many(Tag, through = Tagging)]
+#[has_many(Tag, through = Tagging, order = "id DESC", dependent = destroy)]
 pub struct Post {
     pub id: i64,
     #[belongs_to(User)]
@@ -204,6 +204,7 @@ fn associations_and_includes() {
     let comment_ids = posts[2].comment_ids().unwrap();
     assert!(comment_ids[0] > comment_ids[1], "has_many order applies to post.comments()");
     assert_eq!(loaded[2].many(Post::COMMENTS).iter().map(|c| c.id).collect::<Vec<_>>(), comment_ids, "and to includes");
+    assert_eq!(posts[2].tag_ids().unwrap(), [rails.id, rust.id], "an unqualified order isn't ambiguous across the join");
     assert_queries_count(1, || Post::where_eq("title", "Four").includes(Post::USER).includes(Post::COMMENTS).load_included().unwrap());
 
     // templates see post.comments / post.user as plain fields
@@ -253,6 +254,10 @@ fn associations_and_includes() {
     assert_eq!((Tagging::count().unwrap(), attachment.attachable_id, attachment.attachable_type, attachment.profile_id), (3, None, None, Some(profile.id)));
     profile.destroy().unwrap();
     assert_eq!(Attachment::find(attachment.id).unwrap().profile_id, None);
+
+    // through + destroy deletes the join records, not the targets
+    posts[0].destroy().unwrap();
+    assert_eq!((Tagging::count().unwrap(), Tag::count().unwrap()), (2, 1));
 
     let _ = std::fs::remove_file(&db);
 }
