@@ -57,3 +57,40 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p nails --features postgres --test postgres -- --nocapture
+
+  generated-app:
+    name: generated app (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: sqlite
+            args: ""
+          - name: api
+            args: --api
+          - name: postgresql
+            args: -d postgresql
+    services:
+      postgres:
+        # An empty image skips the service for the SQLite entries.
+        image: ${{ matrix.name == 'postgresql' && 'postgres:16' || '' }}
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PGUSER: postgres
+      PGPASSWORD: postgres
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+      - run: script/e2e.sh ${{ matrix.args }}
