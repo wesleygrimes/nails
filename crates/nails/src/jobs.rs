@@ -285,7 +285,13 @@ fn execute(job: Claimed) -> Result<()> {
     let now = crate::now();
     match outcome {
         Ok(()) => {
-            with_connection(|c| c.execute("UPDATE nails_jobs SET finished_at = ? WHERE id = ?", &[now.to_value(), job.id.to_value()]))?;
+            // A delivered mail's rendered body, reset links included, is no longer needed.
+            let sql = if name == job_name::<crate::mailer::MailDeliveryJob>() {
+                "UPDATE nails_jobs SET finished_at = ?, arguments = '{}' WHERE id = ?"
+            } else {
+                "UPDATE nails_jobs SET finished_at = ? WHERE id = ?"
+            };
+            with_connection(|c| c.execute(sql, &[now.to_value(), job.id.to_value()]))?;
             crate::log(format!("{tag} Performed {name} (Job ID: {}) from NailsQueue({}) in {:.1}ms", job.id, job.queue, ms(started)));
         }
         Err(e) if job.attempts < max_attempts => {
@@ -337,9 +343,39 @@ pub fn work_off() -> Result<usize> {
     Ok(count)
 }
 
-/// The worker loop: run due jobs, then poll again after `interval`.
-pub fn work(interval: Duration) -> ! {
+/// Deletes finished jobs older than `NAILS_CLEAR_FINISHED_JOBS_AFTER` seconds
+/// (default one day), 500 at a time so no delete holds a long lock, like
+/// Solid Queue's `clear_finished_in_batches`. Failed jobs are kept.
+pub fn clear_finished() -> Result<usize> {
+    ensure_table()?;
+    let secs = std::env::var("NAILS_CLEAR_FINISHED_JOBS_AFTER").ok().and_then(|s| s.parse::<u32>().ok()).unwrap_or(86_400);
+    let before = crate::now() - TimeDelta::seconds(secs.into());
+    let mut total = 0;
     loop {
+        let deleted = with_connection(|c| {
+            c.execute(
+                "DELETE FROM nails_jobs WHERE id IN (SELECT id FROM nails_jobs WHERE finished_at IS NOT NULL AND finished_at < ? LIMIT 500)",
+                &[before.to_value()],
+            )
+        })?;
+        total += deleted;
+        if deleted < 500 {
+            return Ok(total);
+        }
+    }
+}
+
+/// The worker loop: run due jobs, then poll again after `interval`. Old
+/// finished jobs are cleared at most every five minutes.
+pub fn work(interval: Duration) -> ! {
+    let mut cleared: Option<Instant> = None;
+    loop {
+        if cleared.is_none_or(|at| at.elapsed() >= Duration::from_secs(300)) {
+            if let Err(e) = clear_finished() {
+                crate::log(format!("[NailsQueue] Could not clear finished jobs: {e}"));
+            }
+            cleared = Some(Instant::now());
+        }
         match work_off() {
             Ok(0) => std::thread::sleep(interval),
             Ok(_) => {}

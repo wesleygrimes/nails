@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use nails::db::ToValue;
+use nails::mailer::{MailDeliveryJob, Message};
 use nails::prelude::*;
 use nails::{Jobs, record::with_connection};
 use serde::{Deserialize, Serialize};
@@ -86,6 +87,33 @@ fn job_queue() {
     assert_eq!(nails::jobs::work_off().unwrap(), 1);
     assert_eq!(PERFORMED.load(Ordering::SeqCst), 14);
     assert_eq!(job_state(orphan), (2, true, false));
+
+    // a delivered mail's rendered body is cleared right away
+    unsafe { std::env::set_var("NAILS_MAIL_DELIVERY", "test") };
+    let message = Message {
+        id: "1@test.mail".into(),
+        mailer: "UserMailer#reset".into(),
+        from: "from@example.com".into(),
+        to: vec!["a@example.com".into()],
+        cc: vec![],
+        bcc: vec![],
+        reply_to: None,
+        subject: "Reset".into(),
+        html: None,
+        text: Some("reset link".into()),
+        date: String::new(),
+    };
+    let mail = MailDeliveryJob { message }.perform_later().unwrap();
+    assert_eq!(nails::jobs::work_off().unwrap(), 1);
+    let args: String = with_connection(|c| c.query("SELECT arguments FROM nails_jobs WHERE id = ?", &[mail.to_value()])?[0].get_index(0)).unwrap();
+    assert_eq!(args, "{}");
+
+    // finished jobs older than a day are cleared; recent and failed ones are kept
+    with_connection(|c| c.execute("UPDATE nails_jobs SET finished_at = '2000-01-01 00:00:00' WHERE id = ?", &[id.to_value()])).unwrap();
+    with_connection(|c| c.execute("UPDATE nails_jobs SET failed_at = '2000-01-01 00:00:00' WHERE id = ?", &[flaky.to_value()])).unwrap();
+    assert_eq!(nails::jobs::clear_finished().unwrap(), 1);
+    let left: Vec<i64> = with_connection(|c| c.query("SELECT id FROM nails_jobs ORDER BY id", &[])?.iter().map(|r| r.get_index(0)).collect()).unwrap();
+    assert_eq!(left, vec![later, flaky, orphan, mail]);
 
     let _ = std::fs::remove_file(&db);
 }

@@ -32,6 +32,7 @@ Inside an application:
   nails routes                               List all routes
   nails jobs                                 Run a background job worker
   nails jobs:status | jobs:work_off          Show queue counts / run due jobs once
+  nails jobs:clear                           Delete finished jobs older than a day
   nails test                                 Run the test suite (except system tests)
   nails test:system                          Run the system tests in test/system (headless Chrome)
   nails version (-v)                         Show the Nails version";

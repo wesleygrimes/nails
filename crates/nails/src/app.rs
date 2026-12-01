@@ -248,6 +248,7 @@ impl Application {
             }
             "jobs:status" => crate::jobs::status(),
             "jobs:work_off" => crate::jobs::work_off().map(|n| println!("Performed {n} job(s)")),
+            "jobs:clear" => crate::jobs::clear_finished().map(|n| println!("Cleared {n} finished job(s)")),
             "db:migrate" => migration::migrate(&self.migrations).and_then(|_| migration::dump_schema(&root.join("db/schema.sql"))),
             "db:rollback" => {
                 let steps = step_arg(&args);
@@ -276,7 +277,7 @@ impl Application {
             }
             other => {
                 eprintln!(
-                    "Unrecognized command \"{other}\"\n\nCommands: server, jobs, jobs:status, jobs:work_off, db:migrate, db:rollback, db:migrate:status, db:schema:dump, db:seed, db:create, db:prepare, db:drop, routes"
+                    "Unrecognized command \"{other}\"\n\nCommands: server, jobs, jobs:status, jobs:work_off, jobs:clear, db:migrate, db:rollback, db:migrate:status, db:schema:dump, db:seed, db:create, db:prepare, db:drop, routes"
                 );
                 std::process::exit(1);
             }
