@@ -35,6 +35,7 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | `Post.includes(:comments, :user)` | `Post::query().includes(Post::COMMENTS).includes(Post::USER).load_included()?` |
 | `post.comments` (preloaded) | `post.many(Post::COMMENTS)`; `{{ post.comments }}` in templates |
 | `belongs_to :commentable, polymorphic: true` | `#[belongs_to(polymorphic)] commentable_id` + `commentable_type: String` → `comment.commentable::<Post>()?` (`None` for another type), `set_commentable(&post)` |
+| `Comment.includes(:commentable)` | `Comment::query().includes(Comment::COMMENTABLE.of::<Post>().of::<Article>()).load_included()?` (one query per type) → `comment.polymorphic::<Post>(Comment::COMMENTABLE)`; `{{ comment.commentable }}` in templates |
 | `has_many :comments, as: :commentable` | `#[has_many(Comment, as = commentable)]` (also `has_one`, `dependent = destroy`, `includes`) |
 | `g model Comment commentable:references{polymorphic}` | same; `t.references_polymorphic("commentable")` in the migration |
 | fixtures: `commentable: one (Post)` | same |

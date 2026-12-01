@@ -31,6 +31,8 @@ use syn::{Data, DeriveInput, Fields, Ident, LitStr, Path, parse_macro_input};
 /// - `#[belongs_to(polymorphic)]` on a `commentable_id: i64` field, next to a
 ///   `commentable_type: String` field, adds `comment.commentable::<Post>()`
 ///   (`None` when it points at another type) and `set_commentable(&post)`.
+///   Its constant names the types to preload:
+///   `.includes(Comment::COMMENTABLE.of::<Post>().of::<Article>())`.
 /// - `#[has_many(Comment, as = commentable)]` (or `has_one`) on the target
 ///   adds `post.comments()`, scoped by id and type.
 ///
@@ -398,7 +400,12 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         let Some(model) = &a.model else {
             let type_field = format_ident!("{}_type", base);
             let setter = format_ident!("set_{}", base);
+            let constant = format_ident!("{}", base.to_uppercase());
+            let type_column = format!("{base}_type");
             return quote! {
+                pub const #constant: ::nails::Polymorphic<#ident> = ::nails::Polymorphic::new(#base, #name, #type_column);
+
+
                 /// The record this points at, when it is a `T`; `None` when
                 /// it points at another type or at nothing.
                 pub fn #method<T: ::nails::Model>(&self) -> ::nails::Result<Option<T>> {

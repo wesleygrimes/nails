@@ -59,6 +59,15 @@ pub struct Tagging {
 }
 impl Validations for Tagging {}
 
+#[derive(Model, Debug, Clone, Default)]
+pub struct Note {
+    pub id: i64,
+    #[belongs_to(polymorphic, optional)]
+    pub notable_id: i64,
+    pub notable_type: String,
+}
+impl Validations for Note {}
+
 fn schema(m: &mut Schema) {
     m.create_table("users", |t| {
         t.string("name");
@@ -81,6 +90,9 @@ fn schema(m: &mut Schema) {
     m.create_table("taggings", |t| {
         t.references("post");
         t.references("tag");
+    });
+    m.create_table("notes", |t| {
+        t.references_polymorphic("notable");
     });
 }
 
@@ -146,6 +158,21 @@ fn associations_and_includes() {
     assert_eq!(users[0].one(User::PROFILE).unwrap().bio, "Mathematician");
     let profiles = Profile::query().includes(Profile::USER).load_included().unwrap();
     assert_eq!(profiles[0].one(Profile::USER).unwrap().name, "Ada");
+
+    // polymorphic belongs_to: 1 query for notes + 1 per named target type
+    let targets: [(&str, i64); 4] = [("Post", posts[0].id), ("Tag", rails.id), ("User", ada.id), ("Post", 9999)];
+    for (type_name, id) in targets {
+        Note::create(&p(&[("notable_type", type_name), ("notable_id", &id.to_string())])).unwrap();
+    }
+    let notes = assert_queries_count(3, || Note::query().order("id").includes(Note::NOTABLE.of::<Post>().of::<Tag>()).load_included().unwrap());
+    assert_eq!(notes[0].polymorphic::<Post>(Note::NOTABLE).unwrap().title, "One");
+    assert!(notes[0].polymorphic::<Tag>(Note::NOTABLE).is_none());
+    assert_eq!(notes[1].polymorphic::<Tag>(Note::NOTABLE).unwrap().name, "rails");
+    assert!(notes[2].polymorphic::<User>(Note::NOTABLE).is_none(), "User wasn't named");
+    assert!(notes[3].polymorphic::<Post>(Note::NOTABLE).is_none());
+    let json = serde_json::to_value(&notes).unwrap();
+    assert_eq!(json[1]["notable"]["name"], "rails");
+    assert!(json[2]["notable"].is_null());
 
     // dependent destroy on has_one
     let grace = User::create(&p(&[("name", "Grace")])).unwrap();

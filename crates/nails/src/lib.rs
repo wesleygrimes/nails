@@ -30,7 +30,7 @@ pub mod testing;
 pub mod view;
 
 pub use app::Application;
-pub use assoc::{Association, AssociationKind, Loaded};
+pub use assoc::{Association, AssociationKind, Loaded, Polymorphic};
 pub use controller::{Controller, Ctx, Request, Response};
 pub use credentials::credentials;
 pub use error::{Error, Result};

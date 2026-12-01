@@ -4,6 +4,10 @@
 //! `Post::COMMENTS: Association<Post, Comment>`. Pass them to
 //! `Relation::includes` to load each association in a single query instead of
 //! one per record, then read them back with [`Loaded::many`] / [`Loaded::one`].
+//!
+//! A polymorphic `belongs_to` gets a [`Polymorphic`] constant instead, which
+//! names its target types: `Comment::COMMENTABLE.of::<Post>().of::<Article>()`
+//! loads each type in one query; read it back with [`Loaded::polymorphic`].
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -129,6 +133,65 @@ where
     }
 }
 
+type TargetLoader = fn(&[Option<i64>]) -> Result<Vec<Option<Slot>>>;
+
+/// A polymorphic `belongs_to` from `O`, preloading the target types named
+/// with [`Polymorphic::of`].
+pub struct Polymorphic<O> {
+    pub name: &'static str,
+    pub foreign_key: &'static str,
+    pub type_column: &'static str,
+    targets: Vec<(&'static str, TargetLoader)>,
+    _owner: PhantomData<fn() -> O>,
+}
+
+impl<O> Polymorphic<O> {
+    pub const fn new(name: &'static str, foreign_key: &'static str, type_column: &'static str) -> Self {
+        Self { name, foreign_key, type_column, targets: Vec::new(), _owner: PhantomData }
+    }
+
+    /// Also preload targets of type `T`.
+    pub fn of<T: Model + Send + Sync + 'static>(mut self) -> Self {
+        self.targets.push((T::MODEL_NAME, load_targets::<T>));
+        self
+    }
+}
+
+fn load_targets<T: Model + Send + Sync + 'static>(keys: &[Option<i64>]) -> Result<Vec<Option<Slot>>> {
+    let mut wanted: Vec<i64> = keys.iter().flatten().copied().collect();
+    wanted.sort_unstable();
+    wanted.dedup();
+    let column = format!("\"{}\".\"id\"", T::TABLE);
+    let found: HashMap<i64, T> = Relation::<T>::new().where_in_expr(&column, &wanted).load_pairs(&column)?.into_iter().collect();
+    Ok(keys.iter().map(|k| k.map(|k| one_slot(found.get(&k).cloned()))).collect())
+}
+
+impl<O: Model> Preload<O> for Polymorphic<O> {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn preload(&self, records: &[O]) -> Result<Vec<Slot>> {
+        let pointers: Vec<(Option<String>, Option<i64>)> = records
+            .iter()
+            .map(|r| {
+                let json = to_json(r);
+                (json.get(self.type_column).and_then(|v| v.as_str()).map(str::to_string), json.get(self.foreign_key).and_then(|v| v.as_i64()))
+            })
+            .collect();
+        let mut slots: Vec<Slot> = records.iter().map(|_| (Box::new(()) as Box<dyn Any + Send + Sync>, serde_json::Value::Null)).collect();
+        for (type_name, load) in &self.targets {
+            let keys: Vec<Option<i64>> = pointers.iter().map(|(t, id)| if t.as_deref() == Some(*type_name) { *id } else { None }).collect();
+            for (slot, loaded) in slots.iter_mut().zip(load(&keys)?) {
+                if let Some(loaded) = loaded {
+                    *slot = loaded;
+                }
+            }
+        }
+        Ok(slots)
+    }
+}
+
 fn many_slot<T: Serialize + Send + Sync + 'static>(records: Vec<T>) -> Slot {
     let json = to_json(&records);
     (Box::new(records), json)
@@ -171,6 +234,12 @@ impl<M> Loaded<M> {
     /// The preloaded record of a `has_one` or `belongs_to` association.
     pub fn one<T: 'static>(&self, association: Association<M, T>) -> Option<&T> {
         self.slot(association.name).downcast_ref::<Option<T>>().expect("association type mismatch").as_ref()
+    }
+
+    /// The preloaded target of a polymorphic `belongs_to`, when it is a `T`;
+    /// `None` when it points at another type or at nothing.
+    pub fn polymorphic<T: 'static>(&self, association: Polymorphic<M>) -> Option<&T> {
+        self.slot(association.name).downcast_ref::<Option<T>>().and_then(Option::as_ref)
     }
 
     pub fn into_record(self) -> M {
