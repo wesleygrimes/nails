@@ -3,7 +3,8 @@
 #![allow(clippy::needless_borrow)]
 
 use nails::console::{
-    Binding, SnapshotNone as _, SnapshotRecord as _, SnapshotRecords as _, SnapshotValue as _, restore_record, restore_records, restore_value,
+    Binding, SnapshotNone as _, SnapshotOptionalRecord as _, SnapshotRecord as _, SnapshotRecords as _, SnapshotValue as _, restore_optional_record,
+    restore_record, restore_records, restore_value,
 };
 use nails::prelude::*;
 
@@ -25,15 +26,19 @@ fn json(snapshot: Option<String>, kind: &str) -> String {
 #[test]
 fn bindings_round_trip() {
     let post = Post { id: 7, title: "unsaved edit".into(), created_at: nails::now(), ..Default::default() };
-    let restored = restore_record(|| Ok(Post::default()), &json((&&&&Binding(&post)).snapshot(), "record")).unwrap();
+    let restored = restore_record(|| Ok(Post::default()), &json((&&&&&Binding(&post)).snapshot(), "record")).unwrap();
     assert_eq!(restored, post);
 
     let posts = vec![post.clone(), Post { id: 8, ..Default::default() }];
-    assert_eq!(restore_records(|| Ok(vec![Post::default()]), &json((&&&&Binding(&posts)).snapshot(), "records")).unwrap(), posts);
+    assert_eq!(restore_records(|| Ok(vec![Post::default()]), &json((&&&&&Binding(&posts)).snapshot(), "records")).unwrap(), posts);
 
-    let count: i64 = 3;
-    assert_eq!(restore_value(|| Ok(0i64), &json((&&&&Binding(&count)).snapshot(), "value")).unwrap(), 3);
+    for found in [Some(post.clone()), None] {
+        assert_eq!(restore_optional_record(|| Ok(None::<Post>), &json((&&&&&Binding(&found)).snapshot(), "optional_record")).unwrap(), found);
+    }
+
+    let count: Option<i64> = Some(3);
+    assert_eq!(restore_value(|| Ok(None::<i64>), &json((&&&&&Binding(&count)).snapshot(), "value")).unwrap(), Some(3));
 
     let iter = (1..3).map(|i| i * 2);
-    assert_eq!((&&&&Binding(&iter)).snapshot(), None);
+    assert_eq!((&&&&&Binding(&iter)).snapshot(), None);
 }
