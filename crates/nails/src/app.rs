@@ -122,6 +122,7 @@ impl Application {
         crate::record::on_connect(move || {
             migration::migrate(&migrations)?;
             crate::jobs::ensure_table()?;
+            crate::rate_limit::ensure_table()?;
             crate::testing::load_fixtures(&fixtures)
         });
         self.test_state(root)
@@ -144,7 +145,10 @@ impl Application {
             let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
         }
         crate::record::establish_connection(&db);
-        migration::migrate(&self.migrations).and_then(|_| crate::jobs::ensure_table()).expect("load schema into the system test database");
+        migration::migrate(&self.migrations)
+            .and_then(|_| crate::jobs::ensure_table())
+            .and_then(|_| crate::rate_limit::ensure_table())
+            .expect("load schema into the system test database");
         self.test_state(root)
     }
 
@@ -331,7 +335,10 @@ fn recreate_test_database(config: &crate::db::Config, migrations: &[Migration]) 
     );
     crate::db::drop_database(config).and_then(|_| crate::db::create_database(config)).unwrap_or_else(|e| panic!("recreating the test database: {e}"));
     crate::record::establish(config.clone());
-    migration::migrate(migrations).and_then(|_| crate::jobs::ensure_table()).unwrap_or_else(|e| panic!("loading the schema: {e}"));
+    migration::migrate(migrations)
+        .and_then(|_| crate::jobs::ensure_table())
+        .and_then(|_| crate::rate_limit::ensure_table())
+        .unwrap_or_else(|e| panic!("loading the schema: {e}"));
 }
 
 /// Serves the app on a random local port from a background thread, for

@@ -200,6 +200,11 @@ fn postgres() {
     Post::find(post.id).unwrap().destroy().unwrap();
     assert_eq!(Comment::count().unwrap(), before - 1);
 
+    // The rate limit upsert.
+    let minute = std::time::Duration::from_secs(60);
+    assert_eq!(nails::rate_limit::hit("sessions#create:1.2.3.4", minute).unwrap(), 1);
+    assert_eq!(nails::rate_limit::hit("sessions#create:1.2.3.4", minute).unwrap(), 2);
+
     // Rollback and the schema dump.
     migration::rollback(&migrations(), 1).unwrap();
     assert!(!with_connection(|c| c.table_exists("taggings")).unwrap());

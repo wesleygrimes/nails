@@ -4,7 +4,7 @@
 use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use minijinja::Value;
 use serde::Serialize;
@@ -181,6 +181,21 @@ impl Ctx {
     /// `only: [:edit, :update]` for filters: `c.action_in(&["edit", "update"])`.
     pub fn action_in(&self, actions: &[&str]) -> bool {
         actions.contains(&self.action_name.as_str())
+    }
+
+    /// `rate_limit to: 10, within: 3.minutes`: counts this request against its
+    /// controller, action and remote IP, and returns a 429 once more than `to`
+    /// arrive within `within`. Call it from `before_action`, behind
+    /// `action_in` for `only:`; replace the response for `with:`.
+    pub fn rate_limit(&self, to: u32, within: Duration) -> Result<Option<Response>> {
+        self.rate_limit_by(&self.request.remote_ip, to, within)
+    }
+
+    /// `rate_limit to:, within:, by: -> { ... }`: counts by `by` instead of
+    /// the remote IP.
+    pub fn rate_limit_by(&self, by: &str, to: u32, within: Duration) -> Result<Option<Response>> {
+        let count = crate::rate_limit::hit(&format!("{}#{}:{by}", self.controller_class, self.action_name), within)?;
+        Ok((count > i64::from(to)).then(|| Response::text(429, "Too Many Requests")))
     }
 
     pub fn env(&self) -> &str {

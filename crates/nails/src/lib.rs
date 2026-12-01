@@ -22,6 +22,7 @@ pub mod jobs;
 pub mod mailer;
 pub mod migration;
 pub mod params;
+pub mod rate_limit;
 pub mod record;
 pub mod routing;
 pub mod secure_password;

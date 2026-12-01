@@ -997,12 +997,18 @@ pub fn terminate_session(c: &mut Ctx) -> Result<()> {
     pub const SESSIONS_CONTROLLER: &str = r##"use nails::prelude::*;
 
 use crate::app::controllers::authentication::*;
+use std::time::Duration;
+
 use crate::app::models::User;
 
 pub struct SessionsController;
 
 impl Controller for SessionsController {
     fn before_action(c: &mut Ctx) -> Result<Option<Response>> {
+        if c.action_in(&["create"]) && c.rate_limit(10, Duration::from_secs(3 * 60))?.is_some() {
+            c.flash("alert", "Try again later.");
+            return c.redirect_to(c.path("new_session")).map(Some);
+        }
         if c.action_in(&["new", "create"]) { allow_unauthenticated_access(c) } else { require_authentication(c) }
     }
 
@@ -1116,6 +1122,19 @@ fn should_not_sign_in_with_a_wrong_password() {
     let user = fixture::<User>("one");
     assert_no_difference(|| Session::count().unwrap(), || sign_in(&mut t, &user, "wrong"));
     t.assert_redirected_to(&t.path("new_session"));
+}
+
+#[test]
+fn should_rate_limit_sign_in() {
+    let mut t = app();
+    let user = fixture::<User>("one");
+    for _ in 0..10 {
+        sign_in(&mut t, &user, "wrong");
+    }
+    sign_in(&mut t, &user, "password");
+    t.assert_redirected_to(&t.path("new_session"));
+    t.follow_redirect();
+    t.assert_body_includes("Try again later.");
 }
 
 #[test]
