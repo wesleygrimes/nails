@@ -350,6 +350,10 @@ fn associations_and_includes() {
     topic.update(&p(&[("forum_id", &rails.id.to_string())])).unwrap();
     assert_eq!((forum("rust").topics_count, forum("rails").topics_count), (7, 1));
     assert!(forum("rails").updated_at > DateTime::default());
+    let mut unloaded = Topic::default();
+    (unloaded.id, unloaded.forum_id) = (topic.id, rails.id);
+    unloaded.save().unwrap();
+    assert_eq!(forum("rails").topics_count, 1, "no known original forum, so no counter change");
     topic.destroy().unwrap();
     assert_eq!(forum("rails").topics_count, 0);
     Forum::reset_counters(rust.id, Forum::TOPICS).unwrap();

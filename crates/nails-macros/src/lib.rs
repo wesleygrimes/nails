@@ -692,7 +692,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             None => quote! { None },
         };
         let touch = a.touch;
-        quote! { ::nails::record::sync_belongs_to::<Self, #model>(self, #name, #counter_cache, #touch, destroyed)?; }
+        quote! { ::nails::record::sync_belongs_to::<Self, #model>(self, #name, #counter_cache, #touch, write)?; }
     });
     let counter_caches = belongs_to.iter().filter_map(|a| {
         let column = a.counter_cache.as_ref()?;
@@ -859,7 +859,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             }
 
             #[allow(unused_variables)]
-            fn sync_belongs_to(&self, destroyed: bool) -> ::nails::Result<()> {
+            fn sync_belongs_to(&self, write: ::nails::record::Write) -> ::nails::Result<()> {
                 #( #belongs_to_syncs )*
                 Ok(())
             }
