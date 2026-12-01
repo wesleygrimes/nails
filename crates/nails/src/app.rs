@@ -27,6 +27,8 @@ pub struct AppState {
     pub api_only: bool,
     /// `default_url_options[:host]` for mailers: `APP_HOST`, else `localhost:3000`.
     pub default_host: String,
+    /// `config.force_ssl`: on in production unless `NAILS_FORCE_SSL=0`.
+    pub force_ssl: bool,
     /// Derived from `secret_key_base`, like Rails' key generator.
     cookie_encryption_key: [u8; 32],
     cookie_signing_key: [u8; 32],
@@ -153,6 +155,7 @@ impl Application {
             routes: self.routes,
             api_only: self.api_only,
             default_host: "www.example.com".into(),
+            force_ssl: false,
         });
         let _ = CURRENT.set(state.clone());
         CURRENT.get().cloned().unwrap_or(state)
@@ -176,6 +179,7 @@ impl Application {
 
         let secret = if serving { secret_key_base(&root, &env) } else { vec![] };
         let (cookie_encryption_key, cookie_signing_key) = cookie_keys(&secret);
+        let force_ssl = std::env::var("NAILS_FORCE_SSL").map(|v| v == "1").unwrap_or(env == "production");
         let state = Arc::new(AppState {
             name: self.name.clone(),
             cookie_encryption_key,
@@ -185,6 +189,7 @@ impl Application {
             routes: std::mem::take(&mut self.routes),
             api_only: self.api_only,
             default_host: std::env::var("APP_HOST").unwrap_or_else(|_| format!("localhost:{port}")),
+            force_ssl,
         });
         let _ = CURRENT.set(state.clone());
         (CURRENT.get().cloned().unwrap_or(state), db)
@@ -363,22 +368,23 @@ fn secret_key_base(root: &Path, env: &str) -> Vec<u8> {
 
 async fn handle(State(app): State<Arc<AppState>>, ConnectInfo(addr): ConnectInfo<SocketAddr>, req: axum::extract::Request) -> axum::response::Response {
     let (parts, body) = req.into_parts();
-    let path = parts.uri.path().to_string();
+    let request = Request {
+        method: parts.method.to_string(),
+        path: parts.uri.path().to_string(),
+        query_string: parts.uri.query().unwrap_or("").to_string(),
+        headers: parts.headers.iter().map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string())).collect(),
+        remote_ip: addr.ip().to_string(),
+    };
 
-    if (parts.method == "GET" || parts.method == "HEAD")
-        && let Some(resp) = serve_static(&app.root, &path).await
+    // Plain HTTP requests fall through to `dispatch`, which redirects them.
+    if request.is_get()
+        && (!app.force_ssl || request.is_ssl())
+        && let Some(resp) = serve_static(&app.root, &request.path).await
     {
         return resp;
     }
 
     let body = axum::body::to_bytes(body, 16 * 1024 * 1024).await.unwrap_or_default();
-    let request = Request {
-        method: parts.method.to_string(),
-        path,
-        query_string: parts.uri.query().unwrap_or("").to_string(),
-        headers: parts.headers.iter().map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string())).collect(),
-        remote_ip: addr.ip().to_string(),
-    };
 
     let response = tokio::task::spawn_blocking(move || dispatch(app, request, body.to_vec())).await.unwrap_or_else(|e| {
         crate::log(format!("Worker panicked: {e}"));
@@ -421,6 +427,32 @@ async fn serve_static(root: &Path, path: &str) -> Option<axum::response::Respons
 
 /// The full request lifecycle, run on a blocking worker thread.
 pub(crate) fn dispatch(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
+    if !app.force_ssl {
+        return process(app, request, body);
+    }
+    if !request.is_ssl() {
+        return redirect_to_https(&app, &request);
+    }
+    let mut response = process(app, request, body);
+    response.headers.push(("strict-transport-security".into(), "max-age=63072000; includeSubDomains".into()));
+    for (name, value) in &mut response.headers {
+        if name == "set-cookie" && !value.split(';').any(|attr| attr.trim().eq_ignore_ascii_case("secure")) {
+            value.push_str("; secure");
+        }
+    }
+    response
+}
+
+/// `ActionDispatch::SSL`: 301 for GET and HEAD, 308 otherwise so the method and body survive.
+fn redirect_to_https(app: &AppState, request: &Request) -> Response {
+    let host = request.header("x-forwarded-host").or(request.header("host")).unwrap_or(&app.default_host);
+    let host = host.rsplit_once(':').filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit())).map_or(host, |(name, _)| name);
+    let query = if request.query_string.is_empty() { String::new() } else { format!("?{}", request.query_string) };
+    let status = if request.is_get() { 301 } else { 308 };
+    Response::redirect(&format!("https://{host}{}{query}", request.path), status)
+}
+
+fn process(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
     let started = Instant::now();
     crate::log(format!(
         "\nStarted {} \"{}{}\" for {} at {}",
@@ -687,5 +719,55 @@ fn flatten_json(prefix: &str, value: &serde_json::Value, params: &mut Params) {
         J::String(s) => params.insert(prefix, s.clone()),
         J::Null => params.insert(prefix, ""),
         other => params.insert(prefix, other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(method: &str, headers: &[(&str, &str)]) -> Request {
+        Request {
+            method: method.into(),
+            path: "/login".into(),
+            query_string: "next=%2F".into(),
+            headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            remote_ip: "127.0.0.1".into(),
+        }
+    }
+
+    #[test]
+    fn force_ssl_redirects_http_and_secures_https_responses() {
+        let mut routes = Routes::new();
+        routes.get("/login", |c: &mut Ctx| {
+            c.session.insert("user_id", "1");
+            c.cookies.set("theme", "dark");
+            Ok(Response::text(200, "ok"))
+        });
+        let (cookie_encryption_key, cookie_signing_key) = cookie_keys(b"secret");
+        let app = Arc::new(AppState {
+            name: "blog".into(),
+            root: PathBuf::new(),
+            env: "production".into(),
+            routes,
+            api_only: false,
+            default_host: "localhost:3000".into(),
+            force_ssl: true,
+            cookie_encryption_key,
+            cookie_signing_key,
+        });
+        let header = |r: &Response, name: &str| r.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+
+        let get = dispatch(app.clone(), request("GET", &[("host", "example.com:80")]), vec![]);
+        assert_eq!(get.status, 301);
+        assert_eq!(header(&get, "location").as_deref(), Some("https://example.com/login?next=%2F"));
+        assert_eq!(dispatch(app.clone(), request("POST", &[("host", "example.com")]), vec![]).status, 308);
+
+        let https = dispatch(app, request("GET", &[("host", "example.com"), ("x-forwarded-proto", "https")]), vec![]);
+        assert_eq!(https.status, 200);
+        assert_eq!(header(&https, "strict-transport-security").as_deref(), Some("max-age=63072000; includeSubDomains"));
+        let cookies: Vec<_> = https.headers.iter().filter(|(k, _)| k == "set-cookie").map(|(_, v)| v).collect();
+        assert_eq!(cookies.len(), 2);
+        assert!(cookies.iter().all(|c| c.ends_with("; secure")));
     }
 }

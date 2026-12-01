@@ -128,6 +128,11 @@ impl Request {
     pub fn is_get(&self) -> bool {
         self.method == "GET" || self.method == "HEAD"
     }
+
+    /// `request.ssl?`: the server speaks plain HTTP, so this trusts the proxy's `X-Forwarded-Proto`.
+    pub fn is_ssl(&self) -> bool {
+        self.header("x-forwarded-proto").and_then(|p| p.split(',').next()).is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
+    }
 }
 
 /// Everything an action needs: what `self` gives you inside a Rails controller.
