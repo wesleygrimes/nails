@@ -43,6 +43,13 @@ fn present(v: &Value) -> bool {
     !(v.is_undefined() || v.is_none())
 }
 
+/// Whole-minute times drop `:00` so the browser shows its usual minute
+/// picker; other seconds stay so saving the form doesn't lose them.
+fn datetime_local_value(v: &str) -> &str {
+    let v = v.get(..19).unwrap_or(v);
+    v.strip_suffix(":00").unwrap_or(v)
+}
+
 #[derive(Debug, Default)]
 struct ViewState {
     content_for: BTreeMap<String, String>,
@@ -240,11 +247,9 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
             let (input_name, id, value) = field(state, &name)?;
             let attrs = html_attrs(&kwargs, &[])?;
             let value = if input_type != "password" && present(&value) {
-                let mut v = value.to_string();
-                if input_type == "datetime-local" {
-                    v.truncate(16);
-                }
-                format!(" value=\"{}\"", h(&v))
+                let v = value.to_string();
+                let v = if input_type == "datetime-local" { datetime_local_value(&v) } else { &v };
+                format!(" value=\"{}\"", h(v))
             } else {
                 String::new()
             };
@@ -381,5 +386,16 @@ pub(crate) fn render_mail(template: &str, format: &str, locals: &Value) -> Resul
         Ok(Some(env.get_template(&layout)?.render(&vars)?))
     } else {
         Ok(Some(body))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::datetime_local_value;
+
+    #[test]
+    fn datetime_local_value_keeps_seconds_only_when_set() {
+        assert_eq!(datetime_local_value("2026-12-01 20:59:00"), "2026-12-01 20:59");
+        assert_eq!(datetime_local_value("2026-12-01 20:59:24.029562"), "2026-12-01 20:59:24");
     }
 }

@@ -163,7 +163,8 @@ impl Field {
             "float" | "decimal" => "9.99".into(),
             "boolean" => "false".into(),
             "date" => chrono::Utc::now().format("%Y-%m-%d").to_string(),
-            "datetime" | "timestamp" => chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            // Whole minutes, so system tests can enter it in a datetime-local input.
+            "datetime" | "timestamp" => chrono::Utc::now().format("%Y-%m-%d %H:%M:00").to_string(),
             _ => "MyString".into(),
         };
         format!("  {}: {value}\n", self.name)
@@ -187,7 +188,6 @@ impl Field {
             return format!("    if {record}.{} {{\n        t.check({label:?});\n    }}\n", self.column());
         }
         let value = match self.kind.as_str() {
-            // datetime-local inputs take minutes, like Capybara sets them.
             "datetime" | "timestamp" => format!("{record}.{}.map(|v| v.format(\"%Y-%m-%dT%H:%M\").to_string()).unwrap_or_default()", self.column()),
             _ => self.test_param(record),
         };
