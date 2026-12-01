@@ -440,7 +440,10 @@ async fn handle(State(app): State<Arc<AppState>>, ConnectInfo(addr): ConnectInfo
         }
     };
 
-    let work = move || dispatch(app, request, body.to_vec());
+    let work = {
+        let app = app.clone();
+        move || dispatch(app, request, body.to_vec())
+    };
     let worker = match REQUEST_RUNTIME.get() {
         Some(requests) => requests.spawn_blocking(work),
         None => tokio::task::spawn_blocking(work),
@@ -450,11 +453,27 @@ async fn handle(State(app): State<Arc<AppState>>, ConnectInfo(addr): ConnectInfo
         Response::html(500, "<h1>500 Internal Server Error</h1>")
     });
 
-    let mut builder = axum::response::Response::builder().status(response.status);
+    to_axum(&app, response)
+}
+
+fn to_axum(app: &AppState, response: Response) -> axum::response::Response {
+    let mut headers = axum::http::HeaderMap::new();
     for (k, v) in &response.headers {
-        builder = builder.header(k, v);
+        let (Ok(name), Ok(value)) = (axum::http::HeaderName::try_from(k), axum::http::HeaderValue::try_from(v)) else {
+            crate::log(format!("Invalid response header {k:?}, responding with 500"));
+            let page = if app.env == "development" {
+                format!("<h1>500 Internal Server Error</h1><p>Invalid response header {}</p>", h(&format!("{k:?}")))
+            } else {
+                std::fs::read_to_string(app.root.join("public/500.html")).unwrap_or_else(|_| "<h1>500 Internal Server Error</h1>".into())
+            };
+            return (StatusCode::INTERNAL_SERVER_ERROR, axum::response::Html(page)).into_response();
+        };
+        headers.append(name, value);
     }
-    builder.body(axum::body::Body::from(response.body)).unwrap()
+    let mut resp = axum::response::Response::new(axum::body::Body::from(response.body));
+    *resp.status_mut() = StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    *resp.headers_mut() = headers;
+    resp
 }
 
 fn body_error_status(e: &axum::Error) -> StatusCode {
@@ -497,9 +516,13 @@ async fn serve_static(root: &Path, production: bool, parts: &axum::http::request
     }
     let mut resp = resp.map(axum::body::Body::new);
     let headers = resp.headers_mut();
-    if let Some(text) = headers.get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).filter(|t| t.starts_with("text/") && !t.contains(';')) {
-        let with_charset = format!("{text}; charset=utf-8");
-        headers.insert(axum::http::header::CONTENT_TYPE, with_charset.parse().unwrap());
+    if let Some(with_charset) = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .filter(|t| t.starts_with("text/") && !t.contains(';'))
+        .and_then(|t| format!("{t}; charset=utf-8").parse().ok())
+    {
+        headers.insert(axum::http::header::CONTENT_TYPE, with_charset);
     }
     if production && path.starts_with("/assets/") && is_digested(path) {
         headers.insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("public, max-age=31536000, immutable"));
@@ -1071,5 +1094,17 @@ mod tests {
         assert!(!dev.headers().contains_key("cache-control"));
         assert!(serve_static(&root, true, &parts("/missing.txt", &[])).await.is_none());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn invalid_response_headers_become_a_500() {
+        let app = app("development", routes());
+        let bad = Response { status: 302, headers: vec![("location".into(), "/x\r\nSet-Cookie: a=b".into())], body: vec![] };
+        let resp = to_axum(&app, bad);
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let ok = to_axum(&app, Response::html(201, "<p>hi</p>"));
+        assert_eq!(ok.status(), StatusCode::CREATED);
+        assert_eq!(ok.headers()["content-type"], "text/html; charset=utf-8");
     }
 }
