@@ -51,6 +51,14 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 |---|---|
 | `resources :posts` | `r.resources::<PostsController>("posts")` |
 | `resource :session, only: [:new, :create, :destroy]` | `r.resource_only::<SessionsController>("session", &["new", "create", "destroy"])` |
+| `resources :posts, except: [:destroy]` | `r.resources::<PostsController>("posts").except(&["destroy"])` |
+| `resources :passwords, param: :token` | `r.resources::<PasswordsController>("passwords").param("token")` → `params["token"]` |
+| `resources :posts do resources :comments end` | `r.resources::<PostsController>("posts").draw(\|r\| { r.resources::<CommentsController>("comments"); })` → `/posts/:post_id/comments`, `post_comments_path(post)` |
+| `member { post :publish }`, `collection { get :search }` | inside `.draw`: `r.member(\|r\| { r.post("publish", PostsController::publish); })`, `r.collection(\|r\| { r.get("search", PostsController::search); })` |
+| `namespace :admin do ... end` | `r.namespace("admin", \|r\| { ... })` → `/admin/...`, `admin_` helpers, `Admin::PostsController`, `app/views/admin/posts` |
+| `scope "/v1" do ... end` | `r.scope("/v1", \|r\| { ... })` |
+| `get "/old", to: redirect("/new/%{id}")` | `r.get_redirect("/old", "/new/%{id}")` (301) |
+| `get "/files/*path"` | same pattern; `params["path"]` keeps the slashes |
 | `root "posts#index"` | `r.root(PostsController::index)` |
 | `params.expect(post: [:title, tag_ids: []])`, `post_params[:tag_ids]` | `c.params().expect("post", &["title", "tag_ids[]"])`, `post_params.get_all("tag_ids")` |
 | `before_action :authenticate, only: [:edit]` | `fn before_action(c)` + `c.action_in(&["edit"])` |
@@ -60,6 +68,9 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | `render :new, status: :unprocessable_entity` | `c.render_status("new", 422, context! { post, errors })` |
 | `respond_to { \|format\| format.json { } }` | `c.respond_to(\|c\| html..., \|c\| json...)` |
 | `render json: @post.errors, status: 422` | `c.render_json(422, &errors.as_json())` |
+| `send_data csv, filename: "posts.csv"`, `send_file path, disposition: :inline` | `c.send_data(csv, Some("posts.csv"), None, Disposition::Attachment)`, `c.send_file(path, None, Disposition::Inline)` (type guessed from the extension; the file is read into memory, not streamed) |
+| `fresh_when etag: @post, last_modified: @post.updated_at`, `stale?` | `if let Some(r) = c.fresh_when(Some(&key), Some(post.updated_at)) { return Ok(r); }` (304 for GET/HEAD; weak ETag), `c.is_stale(...)` |
+| `rescue_from ActiveRecord::RecordNotFound, with: :not_found` | `fn rescue_from(c, error)` on the controller: match the error and return a response, or `Err(error)` for the default page |
 | `cookies.signed[:user_id]`, `cookies.encrypted[:token]` | `c.cookies.signed("user_id")`, `c.cookies.encrypted("token")` |
 | `config.filter_parameters += [:pin]` | `NAILS_FILTER_PARAMETERS=pin` (comma-separated, added to Rails' default list) |
 | `config.force_ssl = true` (production default) | On in production; `NAILS_FORCE_SSL=0` turns it off, `NAILS_FORCE_SSL=1` turns it on elsewhere |

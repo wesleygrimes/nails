@@ -662,7 +662,7 @@ fn process(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
     if format != "html" {
         params.insert("format", format.clone());
     }
-    let wrapper = cruet::to_singular(&route.controller);
+    let wrapper = cruet::to_singular(route.controller.rsplit('/').next().unwrap_or_default());
     if !json_keys.is_empty() && !json_keys.contains(&wrapper) {
         params.wrap(&wrapper, &json_keys);
     }
@@ -679,7 +679,9 @@ fn process(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
     } else {
         "HTML"
     };
-    crate::log(format!("Processing by {}#{} as {accepts}", route.controller_class, route.action));
+    if !route.controller_class.is_empty() {
+        crate::log(format!("Processing by {}#{} as {accepts}", route.controller_class, route.action));
+    }
     if params.iter().any(|(k, _)| k != "authenticity_token" && k != "_method") {
         crate::log(format!("  Parameters: {}", params.inspect()));
     }
@@ -698,6 +700,7 @@ fn process(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
         app: app.clone(),
         log_lines: vec![],
         current: HashMap::new(),
+        validators: vec![],
     };
 
     // protect_from_forgery with: :exception
@@ -717,7 +720,12 @@ fn process(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
     }
 
     let mut response = match result {
-        Ok(r) => r,
+        Ok(mut r) => {
+            if (200..300).contains(&r.status) || r.status == 304 {
+                r.headers.extend(std::mem::take(&mut ctx.validators));
+            }
+            r
+        }
         Err(e) => {
             crate::log(format!("\n{} ({e}):", e.class_name()));
             error_response(&app, &ctx, &e)
@@ -802,12 +810,11 @@ fn routing_error(app: &AppState, verb: &str, path: &str) -> Response {
         .iter()
         .map(|r| {
             format!(
-                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}#{}</td></tr>",
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
                 r.name.clone().map(|n| format!("{n}_path")).unwrap_or_default(),
                 r.verb,
                 h(&r.pattern),
-                r.controller,
-                r.action
+                h(&r.endpoint())
             )
         })
         .collect();
@@ -1080,6 +1087,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn redirect_routes_are_301s_with_interpolated_params() {
+        let mut routes = Routes::new();
+        routes.get_redirect("/old", "/new");
+        routes.get_redirect("/docs/*path", "/guides/%{path}");
+        let app = Arc::new(app("test", routes));
+        let location = |path: &str| {
+            let response = call(&app, "GET", path, &[], "");
+            assert_eq!(response.status, 301);
+            response.headers.iter().find(|(k, _)| k == "location").map(|(_, v)| v.clone()).unwrap()
+        };
+        assert_eq!(location("/old"), "/new");
+        assert_eq!(location("/docs/a/b%0Ac"), "/guides/a/b%0Ac");
+    }
+
+    #[test]
     fn urls_use_the_forwarded_protocol_and_mailers_follow_force_ssl() {
         let mut routes = Routes::new();
         routes.get("/posts/:id", |c: &mut Ctx| Ok(Response::text(200, c.url_for("post", &1)))).as_("post");
@@ -1129,6 +1151,73 @@ pub(crate) mod tests {
         assert!(!dev.headers().contains_key("cache-control"));
         assert!(serve_static(&root, true, &parts("/missing.txt", &[])).await.is_none());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn header<'a>(response: &'a Response, name: &str) -> Option<&'a str> {
+        response.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn send_data_names_the_download_and_guesses_its_type() {
+        let mut routes = Routes::new();
+        routes.get("/export", |c: &mut Ctx| c.send_data("a,b", Some("résumé 1.csv"), None, crate::Disposition::Attachment));
+        routes.get("/raw", |c: &mut Ctx| c.send_data("x", None, Some("image/png"), crate::Disposition::Inline));
+        let app = Arc::new(app("test", routes));
+        let export = call(&app, "GET", "/export", &[], "");
+        assert_eq!(header(&export, "content-type"), Some("text/csv"));
+        assert_eq!(header(&export, "content-disposition"), Some("attachment; filename=\"r%3Fsum%3F 1.csv\"; filename*=UTF-8''r%C3%A9sum%C3%A9%201.csv"));
+        let raw = call(&app, "GET", "/raw", &[], "");
+        assert_eq!((header(&raw, "content-type"), header(&raw, "content-disposition")), (Some("image/png"), Some("inline")));
+    }
+
+    #[test]
+    fn fresh_when_answers_a_matching_conditional_get_with_304() {
+        let mut routes = Routes::new();
+        let updated_at = chrono::NaiveDate::from_ymd_opt(2026, 1, 2).unwrap().and_hms_opt(3, 4, 5).unwrap();
+        let show = move |c: &mut Ctx| Ok(c.fresh_when(Some("posts/1-20260102"), Some(updated_at)).unwrap_or_else(|| Response::text(200, "post")));
+        routes.get("/posts/:id", show);
+        routes.patch("/posts/:id", show);
+        routes.get("/stale/:id", move |c: &mut Ctx| if c.is_stale(Some("posts/1-20260102"), None) { Ok(Response::text(200, "post")) } else { c.head(304) });
+        let app = Arc::new(app("test", routes));
+
+        let first = call(&app, "GET", "/posts/1", &[], "");
+        let etag = header(&first, "etag").unwrap().to_string();
+        assert!(etag.starts_with("W/\"") && etag.len() == 36);
+        assert_eq!(header(&first, "last-modified"), Some("Fri, 02 Jan 2026 03:04:05 GMT"));
+        let cached = call(&app, "HEAD", "/posts/1", &[("if-none-match", &etag)], "");
+        assert_eq!((cached.status, header(&cached, "etag")), (304, Some(etag.as_str())));
+        assert_eq!((header(&cached, "content-type"), cached.body.len()), (None, 0));
+        let headed = call(&app, "GET", "/stale/1", &[("if-none-match", &etag)], "");
+        assert_eq!((headed.status, header(&headed, "content-type"), header(&headed, "etag")), (304, None, Some(etag.as_str())));
+        assert_eq!(call(&app, "GET", "/posts/1", &[("if-modified-since", "Sat, 03 Jan 2026 00:00:00 GMT")], "").status, 304);
+        assert_eq!(call(&app, "GET", "/posts/1", &[("if-modified-since", "Thu, 01 Jan 2026 00:00:00 GMT")], "").status, 200);
+        assert_eq!(call(&app, "GET", "/posts/1", &[("if-none-match", "W/\"other\"")], "").status, 200);
+        assert_eq!(call(&app, "PATCH", "/posts/1", &[("if-none-match", &etag)], "").status, 200);
+    }
+
+    #[test]
+    fn rescue_from_turns_a_controller_error_into_a_response() {
+        struct NotesController;
+        impl crate::Controller for NotesController {
+            fn show(c: &mut Ctx) -> crate::Result<Response> {
+                match c.params().get("id") {
+                    Some("1") => Err(Error::RecordNotFound("Couldn't find Note".into())),
+                    _ => Err(Error::Other("boom".into())),
+                }
+            }
+            fn rescue_from(_c: &mut Ctx, error: Error) -> crate::Result<Response> {
+                match error {
+                    Error::RecordNotFound(_) => Ok(Response::html(404, "<p>No such note</p>")),
+                    error => Err(error),
+                }
+            }
+        }
+        let mut routes = Routes::new();
+        routes.resources_only::<NotesController>("notes", &["show"]);
+        let app = Arc::new(app("production", routes));
+        let missing = call(&app, "GET", "/notes/1", &[], "");
+        assert_eq!((missing.status, body(&missing)), (404, "<p>No such note</p>".into()));
+        assert_eq!(call(&app, "GET", "/notes/2", &[], "").status, 500);
     }
 
     #[test]

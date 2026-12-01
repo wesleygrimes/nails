@@ -35,7 +35,7 @@ pub mod view;
 
 pub use app::Application;
 pub use assoc::{Association, AssociationKind, Loaded, Polymorphic};
-pub use controller::{Controller, Ctx, Request, Response};
+pub use controller::{Controller, Ctx, Disposition, Request, Response};
 pub use credentials::credentials;
 pub use error::{Error, Result};
 pub use jobs::{Job, Jobs};
@@ -47,7 +47,7 @@ pub use nails_macros::Model;
 pub use nails_macros::model;
 pub use params::Params;
 pub use record::{Callbacks, Comparison, Errors, Model, Numericality, Relation, ToParam, Validations, transaction};
-pub use routing::Routes;
+pub use routing::{Resources, Routes};
 pub use token::GeneratesTokenFor;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -101,8 +101,8 @@ pub mod health {
 /// Everything a controller or model file needs: `use nails::prelude::*;`
 pub mod prelude {
     pub use crate::{
-        Association, Callbacks, Comparison, Controller, Ctx, Date, DateTime, Error, Errors, GeneratesTokenFor, Job, Loaded, Mail, Model, Numericality, Params,
-        Relation, Response, Result, Routes, ToParam, Validations, context, transaction,
+        Association, Callbacks, Comparison, Controller, Ctx, Date, DateTime, Disposition, Error, Errors, GeneratesTokenFor, Job, Loaded, Mail, Model,
+        Numericality, Params, Relation, Response, Result, Routes, ToParam, Validations, context, transaction,
     };
 }
 
