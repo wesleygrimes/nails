@@ -57,7 +57,7 @@ pub trait Job: Serialize + DeserializeOwned + 'static {
         Self: Sized,
     {
         let name = job_name::<Self>();
-        crate::log(format!("[ActiveJob] [{name}] Performing {name} from Inline({}) with arguments: {}", Self::queue(), preview(&arguments(self)?)));
+        crate::log(format!("[ActiveJob] [{name}] Performing {name} from Inline({}) with arguments: {}", Self::queue(), preview(name, &arguments(self)?)));
         let started = Instant::now();
         let result = self.perform();
         crate::log(format!("[ActiveJob] [{name}] Performed {name} from Inline({}) in {:.1}ms", Self::queue(), ms(started)));
@@ -99,9 +99,14 @@ fn arguments<J: Serialize>(job: &J) -> Result<String> {
     serde_json::to_string(job).map_err(|e| Error::Other(format!("could not serialize job arguments: {e}")))
 }
 
-/// Job arguments for the log, shortened like Rails' log truncation.
-fn preview(args: &str) -> String {
-    let filtered = serde_json::from_str(args).map(|mut v| {
+/// Job arguments for the log, shortened like Rails' log truncation. Mail
+/// bodies can hold working reset links, so mail jobs log only the mailer and
+/// subject, as Rails logs the mailer rather than the message.
+fn preview(name: &str, args: &str) -> String {
+    let filtered = serde_json::from_str::<serde_json::Value>(args).map(|mut v| {
+        if name == "MailDeliveryJob" {
+            v = serde_json::json!({ "mailer": v["message"]["mailer"], "subject": v["message"]["subject"] });
+        }
         crate::params::filter_json(&mut v);
         v.to_string()
     });
@@ -188,7 +193,12 @@ fn enqueue<J: Job>(job: &J, at: DateTime) -> Result<i64> {
         )
     })?;
     let when = if at > now { format!(" at {}", at.format("%Y-%m-%d %H:%M:%S UTC")) } else { String::new() };
-    crate::log(format!("[ActiveJob] Enqueued {} (Job ID: {id}) to NailsQueue({}){when} with arguments: {}", job_name::<J>(), J::queue(), preview(&args)));
+    crate::log(format!(
+        "[ActiveJob] Enqueued {} (Job ID: {id}) to NailsQueue({}){when} with arguments: {}",
+        job_name::<J>(),
+        J::queue(),
+        preview(job_name::<J>(), &args)
+    ));
     Ok(id)
 }
 
@@ -269,7 +279,7 @@ fn execute(job: Claimed) -> Result<()> {
         job.id,
         job.queue,
         job.created_at.format("%Y-%m-%dT%H:%M:%SZ"),
-        preview(&job.arguments)
+        preview(name, &job.arguments)
     ));
     let started = Instant::now();
     let (outcome, max_attempts) = match registry.handlers.get(name) {
@@ -382,4 +392,13 @@ pub fn status() -> Result<()> {
         println!("{state:>9}  {n}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn mail_job_preview_hides_the_body() {
+        let args = r#"{"message":{"mailer":"passwords_mailer/reset","subject":"Reset your password","html":"/passwords/abc123/edit"}}"#;
+        assert_eq!(super::preview("MailDeliveryJob", args), r#"{"mailer":"passwords_mailer/reset","subject":"Reset your password"}"#);
+    }
 }
