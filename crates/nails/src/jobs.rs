@@ -7,6 +7,7 @@ use std::any::type_name;
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::OnceLock;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use chrono::TimeDelta;
@@ -197,10 +198,23 @@ struct Claimed {
 
 /// How long a claim lasts before another worker may take the job, for a
 /// worker that died mid-job. `NAILS_JOB_CLAIM_TIMEOUT` (seconds) overrides
-/// the 10 minute default.
+/// the 10 minute default. A live worker renews its claim while the job runs,
+/// so only a dead worker's claim gets this old.
 fn claim_timeout() -> TimeDelta {
-    let secs = std::env::var("NAILS_JOB_CLAIM_TIMEOUT").ok().and_then(|s| s.parse().ok()).unwrap_or(600);
-    TimeDelta::seconds(secs)
+    let secs = std::env::var("NAILS_JOB_CLAIM_TIMEOUT").ok().and_then(|s| s.parse::<u32>().ok()).filter(|&s| s > 0).unwrap_or(600);
+    TimeDelta::seconds(secs.into())
+}
+
+/// Renews job `id`'s claim every third of the timeout until `stop` hangs up.
+/// It runs on its own thread, so it opens its own connection, and only once
+/// the job outlasts the first interval.
+fn heartbeat(id: i64, stop: &Receiver<()>) {
+    let interval = (claim_timeout() / 3).to_std().unwrap_or(Duration::from_secs(1));
+    while stop.recv_timeout(interval) == Err(RecvTimeoutError::Timeout) {
+        if let Err(e) = with_connection(|c| c.execute("UPDATE nails_jobs SET claimed_at = ? WHERE id = ?", &[crate::now().to_value(), id.to_value()])) {
+            crate::log(format!("[NailsQueue] Could not renew the claim on job {id}: {e}"));
+        }
+    }
 }
 
 /// Atomically claims the next due job, including one whose claim has timed
@@ -257,7 +271,13 @@ fn execute(job: Claimed) -> Result<()> {
         // Only a reclaim after a worker died can push attempts past the max.
         Some((_, max)) if job.attempts > *max => (Err(Error::Other("the worker running this job stopped before it finished".into())), *max),
         Some((handler, max)) => {
-            let run = catch_unwind(AssertUnwindSafe(|| handler(&job.arguments)));
+            let run = std::thread::scope(|s| {
+                let (running, stop) = mpsc::channel();
+                s.spawn(move || heartbeat(job.id, &stop));
+                let run = catch_unwind(AssertUnwindSafe(|| handler(&job.arguments)));
+                drop(running);
+                run
+            });
             (run.unwrap_or_else(|panic| Err(Error::Other(panic_message(panic)))), *max)
         }
         None => (Err(Error::Other(format!("uninitialized constant {name} (register it in app/jobs/mod.rs)"))), 1),
