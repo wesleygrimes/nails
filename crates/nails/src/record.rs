@@ -92,7 +92,8 @@ pub fn on_connect(hook: impl Fn() -> Result<()> + Send + Sync + 'static) {
 }
 
 /// `ActiveRecord::Base.transaction { ... }`. Nests via savepoints, so a
-/// failure inside an inner block only rolls back that block.
+/// failure inside an inner block only rolls back that block. A panic rolls
+/// back too, so the thread's connection isn't left mid-transaction.
 pub fn transaction<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     let started = Instant::now();
     let outermost = with_connection(|c| {
@@ -103,7 +104,10 @@ pub fn transaction<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     if outermost {
         log_sql("TRANSACTION", "BEGIN", &[], started);
     }
-    let result = f();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|panic| {
+        let _ = with_connection(|c| c.rollback());
+        std::panic::resume_unwind(panic)
+    });
     let started = Instant::now();
     match &result {
         Ok(_) => with_connection(|c| c.commit())?,

@@ -128,5 +128,18 @@ fn active_record() {
     assert!(Post::find_by("title", "outer").unwrap().is_some());
     assert!(Post::find_by("title", "inner").unwrap().is_none());
 
+    // a panic rolls back and closes the transaction, so later writes commit
+    let panicked = std::panic::catch_unwind(|| {
+        nails::transaction(|| -> Result<()> {
+            Post::create(&params(&[("title", "panicked")]))?;
+            panic!("boom")
+        })
+    });
+    assert!(panicked.is_err());
+    assert_eq!(nails::record::with_connection(|c| Ok(c.transaction_depth())).unwrap(), 0);
+    assert!(Post::find_by("title", "panicked").unwrap().is_none());
+    Post::create(&params(&[("title", "after panic")])).unwrap();
+    assert!(Post::find_by("title", "after panic").unwrap().is_some());
+
     let _ = std::fs::remove_file(&db);
 }
