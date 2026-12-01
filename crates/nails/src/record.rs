@@ -105,7 +105,11 @@ pub fn transaction<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
         log_sql("TRANSACTION", "BEGIN", &[], started);
     }
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|panic| {
+        let started = Instant::now();
         let _ = with_connection(|c| c.rollback());
+        if outermost {
+            log_sql("TRANSACTION", "ROLLBACK", &[], started);
+        }
         std::panic::resume_unwind(panic)
     });
     let started = Instant::now();
