@@ -22,6 +22,15 @@
         "doc",
         "maintenance"
       ]
+    },
+    {
+      "login": "mbriggs",
+      "name": "Matt Briggs",
+      "avatar_url": "https://avatars.githubusercontent.com/u/89260?v=4",
+      "profile": "http://mattbriggs.net",
+      "contributions": [
+        "code"
+      ]
     }
   ],
   "commitType": "docs"
