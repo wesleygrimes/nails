@@ -623,15 +623,6 @@ fn process(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
         }
     }
 
-    // `/posts/1.json` routes like `/posts/1` with format json.
-    let (path, mut format) = match request.path.rsplit_once('.') {
-        Some((base, ext)) if !ext.contains('/') && !base.is_empty() => (base.to_string(), ext.to_string()),
-        _ => (request.path.clone(), "html".to_string()),
-    };
-    if format == "html" && (app.api_only || request.header("accept").is_some_and(|a| a.contains("application/json"))) {
-        format = "json".into();
-    }
-
     // Rails' Rack::MethodOverride: <input name="_method" value="patch">
     let mut verb = request.method.clone();
     if verb == "POST"
@@ -641,18 +632,20 @@ fn process(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
     }
 
     if app.env == "development"
-        && let Some(resp) = crate::mailer::inbox(&app.root, &path).or_else(|| crate::mailer::previews_page(&path))
+        && let Some(resp) = crate::mailer::inbox(&app.root, &request.path).or_else(|| crate::mailer::previews_page(&request.path))
     {
         crate::log(format!("Completed {} {} in {}ms", resp.status, status_text(resp.status), started.elapsed().as_millis()));
         return resp;
     }
 
-    if percent_encoding::percent_decode_str(&path).decode_utf8().is_err() {
+    if percent_encoding::percent_decode_str(&request.path).decode_utf8().is_err() {
         crate::log("ActionController::BadRequest (Invalid path parameters: Invalid encoding)");
         return Response::text(400, "Bad Request");
     }
 
-    let Some((route, path_params)) = app.routes.recognize(&verb, &path) else {
+    let default_format = if app.api_only || request.header("accept").is_some_and(|a| a.contains("application/json")) { "json" } else { "html" };
+    let Some(matched) = app.routes.recognize_with_format(&verb, &request.path) else {
+        let format = crate::routing::split_format(&request.path).map(|(_, ext)| ext).unwrap_or(default_format);
         let resp = if request.path == "/" && !app.routes.all().iter().any(|r| r.pattern == "/") {
             Response::html(200, welcome_page())
         } else {
@@ -667,6 +660,8 @@ fn process(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
         crate::log(format!("Completed {} {} in {}ms", resp.status, status_text(resp.status), started.elapsed().as_millis()));
         return resp;
     };
+    let (route, path_params) = (matched.route, matched.params);
+    let format = matched.format.unwrap_or_else(|| default_format.to_string());
     for (k, v) in path_params {
         params.insert(k, v);
     }
@@ -1024,6 +1019,23 @@ pub(crate) mod tests {
         assert_eq!((&by_extension["id"], &by_extension["format"]), (&"1".into(), &"json".into()));
         assert_eq!(json(&call(&app, "GET", "/posts/1", &[("accept", "application/json")], ""))["format"], "json");
         assert_eq!(json(&call(&app, "GET", "/posts/1", &[], ""))["format"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn dots_in_literal_param_and_glob_paths_are_preserved() {
+        let mut routes = Routes::new();
+        routes.get("/feed.xml", PostsController::echo);
+        routes.get("/users/:username", PostsController::echo);
+        routes.get("/files/*path", PostsController::echo);
+        let app = Arc::new(app("test", routes));
+
+        assert_eq!(call(&app, "GET", "/feed.xml", &[], "").status, 200);
+        let user = json(&call(&app, "GET", "/users/alice.smith", &[], ""));
+        assert_eq!((&user["username"], &user["format"]), (&"alice.smith".into(), &serde_json::Value::Null));
+        let file = json(&call(&app, "GET", "/files/images/logo.png", &[], ""));
+        assert_eq!((&file["path"], &file["format"]), (&"images/logo.png".into(), &serde_json::Value::Null));
+        assert_eq!(call(&app, "GET", "/missing.json", &[], "").status, 404);
+        assert_eq!(json(&call(&app, "GET", "/missing.json", &[], ""))["error"], "Not Found");
     }
 
     #[test]

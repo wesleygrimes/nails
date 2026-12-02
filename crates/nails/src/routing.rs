@@ -33,6 +33,20 @@ const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b':')
     .remove(b'@');
 
+/// Trailing path extensions recognized as `(.:format)` request formats.
+const FORMATS: &[&str] = &["html", "json", "xml", "txt", "text", "csv", "js", "atom", "rss", "ics", "turbo_stream"];
+
+/// Splits a trailing `.format` extension when it names a known format and
+/// follows a non-empty segment (`/posts/1.json` -> `("/posts/1", "json")`,
+/// `/users/alice.smith` -> `None`, `/posts/.json` -> `None`).
+pub(crate) fn split_format(path: &str) -> Option<(&str, &str)> {
+    let (base, ext) = path.rsplit_once('.')?;
+    if ext.contains('/') || base.is_empty() || base.ends_with('/') {
+        return None;
+    }
+    FORMATS.contains(&ext).then_some((base, ext))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Segment {
     Literal(String),
@@ -43,6 +57,13 @@ enum Segment {
 /// Escapes each segment of a path, keeping its slashes.
 fn escape_path(path: &str) -> String {
     path.split('/').map(|p| utf8_percent_encode(p, SEGMENT).to_string()).collect::<Vec<_>>().join("/")
+}
+
+/// The result of matching a request path against a route table.
+pub(crate) struct RouteMatch<'a> {
+    pub(crate) route: &'a Route,
+    pub(crate) params: Vec<(String, String)>,
+    pub(crate) format: Option<String>,
 }
 
 #[derive(Clone)]
@@ -95,6 +116,25 @@ impl Route {
             i += 1;
         }
         Some(params)
+    }
+
+    fn matches_with_format<'a>(&'a self, path: &str, split: Option<(&str, &str)>) -> Option<RouteMatch<'a>> {
+        let with = |params, format| RouteMatch { route: self, params, format };
+        match self.segments.last() {
+            // Glob routes (`/files/*path`) keep trailing filename extensions.
+            Some(Segment::Glob(_)) | None => self.matches(path).map(|params| with(params, None)),
+            // Param routes strip a known `.format` first so `/posts/1.json`
+            // binds id=1 and format=json, while `/users/alice.smith` keeps the dot.
+            Some(Segment::Param(_)) => split
+                .and_then(|(base, ext)| self.matches(base).map(|params| with(params, Some(ext.to_string()))))
+                .or_else(|| self.matches(path).map(|params| with(params, None))),
+            // Literal routes match exact dotted paths (`/feed.xml`) before
+            // falling back to stripping a known `.format` (`/posts.json`).
+            Some(Segment::Literal(_)) => self
+                .matches(path)
+                .map(|params| with(params, None))
+                .or_else(|| split.and_then(|(base, ext)| self.matches(base).map(|params| with(params, Some(ext.to_string()))))),
+        }
     }
 
     fn generate(&self, args: &[String]) -> std::result::Result<String, String> {
@@ -447,6 +487,14 @@ impl Routes {
         self.routes.iter().filter(|r| r.verb == verb).find_map(|r| r.matches(path).map(|p| (r, p)))
     }
 
+    /// Finds the route for a request, returning its path params and any
+    /// trailing `(.:format)` extension stripped during matching.
+    pub(crate) fn recognize_with_format(&self, verb: &str, path: &str) -> Option<RouteMatch<'_>> {
+        let verb = if verb == "HEAD" { "GET" } else { verb };
+        let split = split_format(path);
+        self.routes.iter().filter(|r| r.verb == verb).find_map(|r| r.matches_with_format(path, split))
+    }
+
     /// `post_path(@post)` is `routes.path("post", &["4"])`. Like Rails'
     /// `UrlGenerationError`, an unknown name or a missing argument is an error.
     pub fn path(&self, name: &str, args: &[String]) -> std::result::Result<String, String> {
@@ -706,5 +754,32 @@ admin_post_comments GET  /admin/posts/:post_id/comments(.:format)     admin/comm
         assert_eq!(r.recognize("GET", "/files/a/b%20c/raw").unwrap().1, vec![("path".to_string(), "a/b c".to_string())]);
         assert!(r.recognize("GET", "/files/raw").is_none());
         assert_eq!(r.path("raw_file", &["a/b c".into()]).as_deref(), Ok("/files/a/b%20c/raw"));
+    }
+
+    #[test]
+    fn format_extension_respects_literal_glob_and_dotted_param_paths() {
+        let mut r = Routes::new();
+        r.get("/feed.xml", PostsController::search);
+        r.resources_only::<PostsController>("posts", &["index", "show"]);
+        r.get("/users/:username", PostsController::show);
+        r.get("/files/*path", PostsController::search);
+
+        let m = r.recognize_with_format("GET", "/feed.xml").unwrap();
+        assert_eq!((m.route.pattern.as_str(), m.params.as_slice(), m.format.as_deref()), ("/feed.xml", &[][..], None));
+
+        let m = r.recognize_with_format("GET", "/posts.json").unwrap();
+        assert_eq!((m.route.action.as_str(), m.params.as_slice(), m.format.as_deref()), ("index", &[][..], Some("json")));
+
+        let m = r.recognize_with_format("GET", "/posts/1.json").unwrap();
+        assert_eq!((m.route.action.as_str(), m.params, m.format.as_deref()), ("show", vec![("id".into(), "1".into())], Some("json")));
+
+        let m = r.recognize_with_format("GET", "/users/alice.smith").unwrap();
+        assert_eq!((m.route.pattern.as_str(), m.params, m.format.as_deref()), ("/users/:username", vec![("username".into(), "alice.smith".into())], None));
+
+        let m = r.recognize_with_format("GET", "/files/images/logo.png").unwrap();
+        assert_eq!((m.route.pattern.as_str(), m.params, m.format.as_deref()), ("/files/*path", vec![("path".into(), "images/logo.png".into())], None));
+
+        let m = r.recognize_with_format("GET", "/files/data.json").unwrap();
+        assert_eq!((m.route.pattern.as_str(), m.params, m.format.as_deref()), ("/files/*path", vec![("path".into(), "data.json".into())], None));
     }
 }
