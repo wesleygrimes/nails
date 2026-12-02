@@ -4,7 +4,7 @@
 //! and `test/fixtures/*.yml` loaded, and every test runs inside a transaction
 //! that is rolled back when it ends, so tests are isolated and run in parallel.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::path::Path;
@@ -19,11 +19,20 @@ use crate::db::{Connection, ToValue, Value};
 use crate::app::{AppState, Application};
 use crate::controller::{Request, Response};
 use crate::error::{Error, Result};
+use crate::jobs::{ClaimFilter, JobEnvelope, row_to_envelope};
 use crate::record::{Model, ToParam, with_connection};
 
 pub use serde_json::json;
 
 static APP: OnceLock<Arc<AppState>> = OnceLock::new();
+
+thread_local! {
+    static IN_TEST_TRANSACTION: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(crate) fn in_test_transaction() -> bool {
+    IN_TEST_TRANSACTION.get() > 0
+}
 
 fn boot(application: fn() -> Application) -> Arc<AppState> {
     APP.get_or_init(|| application().boot_for_test()).clone()
@@ -37,6 +46,7 @@ pub struct TestTransaction {
 impl TestTransaction {
     fn begin() -> Self {
         with_connection(|c| c.begin()).expect("begin test transaction");
+        IN_TEST_TRANSACTION.set(IN_TEST_TRANSACTION.get() + 1);
         Self { open: true }
     }
 }
@@ -44,8 +54,10 @@ impl TestTransaction {
 impl Drop for TestTransaction {
     fn drop(&mut self) {
         if self.open {
+            IN_TEST_TRANSACTION.set(IN_TEST_TRANSACTION.get().saturating_sub(1));
             let _ = with_connection(|c| c.rollback());
             crate::mailer::clear_deliveries();
+            PERFORMED_LOG.with(|log| log.borrow_mut().clear());
         }
     }
 }
@@ -264,15 +276,126 @@ pub fn assert_queries_count<T>(n: usize, block: impl FnOnce() -> T) -> T {
     result
 }
 
-/// Jobs waiting in the queue right now.
-pub fn enqueued_jobs() -> i64 {
+/// Filter for job test helpers (`only:`, `except:`, `queue:`, `at:`).
+#[derive(Debug, Clone, Default)]
+pub struct JobFilter {
+    only: Vec<String>,
+    except: Vec<String>,
+    queues: Vec<String>,
+    at: Option<DateTime>,
+}
+
+impl JobFilter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn only<J: crate::Job>(mut self) -> Self {
+        self.only.push(crate::jobs::job_name::<J>().to_string());
+        self
+    }
+
+    pub fn except<J: crate::Job>(mut self) -> Self {
+        self.except.push(crate::jobs::job_name::<J>().to_string());
+        self
+    }
+
+    pub fn queue(mut self, queue: impl Into<String>) -> Self {
+        self.queues.push(queue.into());
+        self
+    }
+
+    /// Cutoff time for scheduled jobs (`scheduled_at <= at`).
+    pub fn at(mut self, at: DateTime) -> Self {
+        self.at = Some(at);
+        self
+    }
+
+    fn append_class_sql(&self, sql: &mut String, binds: &mut Vec<Value>) {
+        if !self.only.is_empty() {
+            let marks = vec!["?"; self.only.len()].join(", ");
+            sql.push_str(&format!(" AND class_name IN ({marks})"));
+            for name in &self.only {
+                binds.push(name.to_value());
+            }
+        }
+        if !self.except.is_empty() {
+            let marks = vec!["?"; self.except.len()].join(", ");
+            sql.push_str(&format!(" AND class_name NOT IN ({marks})"));
+            for name in &self.except {
+                binds.push(name.to_value());
+            }
+        }
+    }
+
+    fn append_sql(&self, sql: &mut String, binds: &mut Vec<Value>) {
+        self.append_class_sql(sql, binds);
+        if !self.queues.is_empty() {
+            let marks = vec!["?"; self.queues.len()].join(", ");
+            sql.push_str(&format!(" AND queue IN ({marks})"));
+            for queue in &self.queues {
+                binds.push(queue.to_value());
+            }
+        }
+        if let Some(at) = self.at {
+            sql.push_str(" AND scheduled_at <= ?");
+            binds.push(at.to_value());
+        }
+    }
+
+    fn matches_envelope(&self, env: &JobEnvelope) -> bool {
+        if !self.only.is_empty() && !self.only.iter().any(|c| c == &env.job_class) {
+            return false;
+        }
+        if self.except.iter().any(|c| c == &env.job_class) {
+            return false;
+        }
+        if !self.queues.is_empty() && !self.queues.iter().any(|q| q == &env.queue_name) {
+            return false;
+        }
+        if let Some(cutoff) = self.at
+            && env.scheduled_at.is_some_and(|at| at > cutoff)
+        {
+            return false;
+        }
+        true
+    }
+}
+
+fn last_job_id() -> i64 {
     with_connection(|c| {
         if !c.table_exists("nails_jobs")? {
             return Ok(0);
         }
-        c.query_row("SELECT COUNT(*) FROM nails_jobs WHERE finished_at IS NULL AND failed_at IS NULL", &[])
+        c.query_row("SELECT COALESCE(MAX(id), 0) FROM nails_jobs", &[])
     })
     .unwrap_or(0)
+}
+
+fn perform_filtered_jobs(filter: &JobFilter, min_id: Option<i64>, propagate_errors: bool, max_jobs: usize) -> Result<usize> {
+    let claim_filter = ClaimFilter { queues: &filter.queues, only_classes: &filter.only, except_classes: &filter.except, due_before: filter.at, min_id };
+    crate::jobs::work_off_filtered(&claim_filter, propagate_errors, max_jobs, |row_id, recorded| {
+        PERFORMED.set(PERFORMED.get() + 1);
+        PERFORMED_LOG.with(|log| log.borrow_mut().push((row_id, recorded)));
+    })
+}
+
+fn enqueued_jobs_matching(filter: &JobFilter) -> i64 {
+    with_connection(|c| {
+        if !c.table_exists("nails_jobs")? {
+            return Ok(0);
+        }
+        let mut sql = String::from("SELECT COUNT(*) FROM nails_jobs WHERE finished_at IS NULL AND failed_at IS NULL");
+        let mut binds: Vec<Value> = Vec::new();
+        filter.append_sql(&mut sql, &mut binds);
+        c.query_row(&sql, &binds)
+    })
+    .unwrap_or(0)
+}
+
+/// Jobs waiting in the queue right now.
+pub fn enqueued_jobs() -> i64 {
+    enqueued_jobs_matching(&JobFilter::new())
 }
 
 /// `assert_enqueued_jobs 1 do ... end`
@@ -287,19 +410,30 @@ pub fn assert_no_enqueued_jobs<T>(block: impl FnOnce() -> T) -> T {
     assert_enqueued_jobs(0, block)
 }
 
+/// `assert_enqueued_jobs 1, only: ..., except: ..., queue: ... do ... end`
+#[track_caller]
+pub fn assert_enqueued_jobs_with<T>(n: i64, filter: JobFilter, block: impl FnOnce() -> T) -> T {
+    assert_difference(|| enqueued_jobs_matching(&filter), n, block)
+}
+
+/// `assert_no_enqueued_jobs only: ..., except: ..., queue: ... do ... end`
+#[track_caller]
+pub fn assert_no_enqueued_jobs_with<T>(filter: JobFilter, block: impl FnOnce() -> T) -> T {
+    assert_enqueued_jobs_with(0, filter, block)
+}
+
 /// `assert_enqueued_with(job: CleanupJob, args: ...) { ... }` is
 /// `assert_enqueued_with(|job: &CleanupJob| job.post_id == 1, || { ... })`:
 /// `block` enqueued a `CleanupJob` whose arguments match.
 #[track_caller]
 pub fn assert_enqueued_with<J: crate::Job, T>(matches: impl Fn(&J) -> bool, block: impl FnOnce() -> T) -> T {
-    let last_id = || -> i64 {
-        crate::jobs::ensure_table().expect("jobs table");
-        with_connection(|c| c.query_row("SELECT COALESCE(MAX(id), 0) FROM nails_jobs", &[])).expect("last job id")
-    };
-    let before = last_id();
+    let before = last_job_id();
     let result = block();
     let name = crate::jobs::job_name::<J>();
     let enqueued: Vec<String> = with_connection(|c| {
+        if !c.table_exists("nails_jobs")? {
+            return Ok(Vec::new());
+        }
         c.query("SELECT arguments FROM nails_jobs WHERE id > ? AND class_name = ? ORDER BY id", &[before.to_value(), name.to_value()])?
             .iter()
             .map(|r| r.get_index(0))
@@ -311,26 +445,108 @@ pub fn assert_enqueued_with<J: crate::Job, T>(matches: impl Fn(&J) -> bool, bloc
     result
 }
 
+/// Asserts that `block` enqueued a job of type `J` whose [`JobEnvelope`] and
+/// deserialized arguments both satisfy `matches` (e.g. checking queue, priority,
+/// scheduled_at, or metadata alongside arguments).
+#[track_caller]
+pub fn assert_enqueued_envelope_with<J: crate::Job, T>(matches: impl Fn(&JobEnvelope, &J) -> bool, block: impl FnOnce() -> T) -> T {
+    let before = last_job_id();
+    let result = block();
+    let name = crate::jobs::job_name::<J>();
+    let envelopes: Vec<JobEnvelope> = with_connection(|c| {
+        if !c.table_exists("nails_jobs")? {
+            return Ok(Vec::new());
+        }
+        c.query(
+            "SELECT id, job_id, queue, priority, class_name, arguments, attempts, reclaims,
+                    exception_executions, continuation, resumptions, metadata, scheduled_at, created_at
+             FROM nails_jobs WHERE id > ? AND class_name = ? ORDER BY id",
+            &[before.to_value(), name.to_value()],
+        )?
+        .iter()
+        .map(row_to_envelope)
+        .collect()
+    })
+    .expect("enqueued job envelopes");
+    let found = envelopes.iter().any(|env| serde_json::from_value::<J>(env.arguments.clone()).is_ok_and(|job| matches(env, &job)));
+    assert!(found, "No matching {name} envelope was enqueued. Enqueued {name} envelopes: {envelopes:?}");
+    result
+}
+
 thread_local! {
     static PERFORMED: Cell<usize> = const { Cell::new(0) };
+    static PERFORMED_LOG: RefCell<Vec<(i64, JobEnvelope)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// `perform_enqueued_jobs`: runs every due job on this thread.
+/// `perform_enqueued_jobs`: runs every due job on this thread, propagating
+/// unhandled terminal job failures and panics.
 pub fn perform_enqueued_jobs() -> usize {
-    let n = crate::jobs::work_off().expect("perform enqueued jobs");
-    PERFORMED.set(PERFORMED.get() + n);
-    n
+    perform_filtered_jobs(&JobFilter::new(), None, true, 1000).expect("perform enqueued jobs")
 }
 
-/// `assert_performed_jobs 1 do ... end`: runs the jobs `block` enqueues and
-/// counts those plus any it performed itself.
+/// Runs every due job on this thread without propagating terminal job failures
+/// (recording `failed_at` and `last_error` in `nails_jobs` instead).
+pub fn perform_enqueued_jobs_allowing_errors() -> usize {
+    perform_filtered_jobs(&JobFilter::new(), None, false, 1000).expect("perform enqueued jobs")
+}
+
+/// Runs due jobs matching `filter`, leaving non-matching rows untouched.
+/// Propagates unhandled terminal job failures.
+pub fn perform_enqueued_jobs_with(filter: JobFilter) -> usize {
+    perform_filtered_jobs(&filter, None, true, 1000).expect("perform enqueued jobs")
+}
+
+/// `assert_performed_jobs 1 do ... end`: runs due jobs enqueued during `block`
+/// (leaving earlier enqueued jobs untouched) and asserts the total jobs performed
+/// during `block` equals `n`.
 #[track_caller]
 pub fn assert_performed_jobs<T>(n: usize, block: impl FnOnce() -> T) -> T {
-    let before = PERFORMED.get();
+    let before_id = last_job_id();
+    let before_performed = PERFORMED.get();
     let result = block();
-    perform_enqueued_jobs();
-    let ran = PERFORMED.get() - before;
+    perform_filtered_jobs(&JobFilter::new(), Some(before_id), true, 1000).expect("perform enqueued jobs");
+    let ran = PERFORMED.get() - before_performed;
     assert_eq!(ran, n, "expected {n} performed jobs, but {ran} ran");
+    result
+}
+
+/// `assert_no_performed_jobs do ... end`
+#[track_caller]
+pub fn assert_no_performed_jobs<T>(block: impl FnOnce() -> T) -> T {
+    assert_performed_jobs(0, block)
+}
+
+/// `assert_performed_jobs 1, only: ..., except: ..., queue: ..., at: ... do ... end`:
+/// runs matching due jobs enqueued during `block` and asserts `n` matching jobs
+/// were performed during `block`.
+#[track_caller]
+pub fn assert_performed_jobs_with<T>(n: usize, filter: JobFilter, block: impl FnOnce() -> T) -> T {
+    let before_id = last_job_id();
+    let before_log = PERFORMED_LOG.with(|l| l.borrow().len());
+    let result = block();
+    perform_filtered_jobs(&filter, Some(before_id), true, 1000).expect("perform enqueued jobs");
+
+    let ran = PERFORMED_LOG.with(|l| l.borrow()[before_log..].iter().filter(|(_, env)| filter.matches_envelope(env)).count());
+    assert_eq!(ran, n, "expected {n} performed jobs matching {filter:?}, but {ran} ran");
+    result
+}
+
+/// `assert_performed_with(job: CleanupJob, args: ...) { ... }`:
+/// runs due jobs enqueued during `block` and asserts a performed `J` matches.
+#[track_caller]
+pub fn assert_performed_with<J: crate::Job, T>(matches: impl Fn(&J) -> bool, block: impl FnOnce() -> T) -> T {
+    let before_id = last_job_id();
+    let before_log = PERFORMED_LOG.with(|l| l.borrow().len());
+    let result = block();
+    perform_filtered_jobs(&JobFilter::new(), Some(before_id), true, 1000).expect("perform enqueued jobs");
+
+    let name = crate::jobs::job_name::<J>();
+    let envelopes: Vec<JobEnvelope> =
+        PERFORMED_LOG.with(|l| l.borrow()[before_log..].iter().filter(|(_, env)| env.job_class == name).map(|(_, env)| env.clone()).collect());
+
+    let found = envelopes.iter().any(|env| serde_json::from_value::<J>(env.arguments.clone()).is_ok_and(|job| matches(&job)));
+    let args: Vec<_> = envelopes.iter().map(|e| &e.arguments).collect();
+    assert!(found, "No matching {name} was performed. Performed {name} arguments: {args:?}");
     result
 }
 
@@ -349,6 +565,69 @@ pub fn assert_emails<T>(n: i64, block: impl FnOnce() -> T) -> T {
 #[track_caller]
 pub fn assert_no_emails<T>(block: impl FnOnce() -> T) -> T {
     assert_emails(0, block)
+}
+
+/// `assert_enqueued_emails 1 do ... end`
+#[track_caller]
+pub fn assert_enqueued_emails<T>(n: i64, block: impl FnOnce() -> T) -> T {
+    assert_enqueued_jobs_with(n, JobFilter::new().only::<crate::mailer::MailDeliveryJob>(), block)
+}
+
+/// `assert_no_enqueued_emails do ... end`
+#[track_caller]
+pub fn assert_no_enqueued_emails<T>(block: impl FnOnce() -> T) -> T {
+    assert_enqueued_emails(0, block)
+}
+
+/// Performs all due enqueued `MailDeliveryJob`s and returns how many ran.
+pub fn deliver_enqueued_emails() -> usize {
+    perform_enqueued_jobs_with(JobFilter::new().only::<crate::mailer::MailDeliveryJob>())
+}
+
+/// `interrupt_job_during_step(step_name, cursor) { ... }`: triggers a cooperative
+/// continuation interrupt while job `J` is inside `step_name` (matching `cursor`
+/// when `Some`, or any cursor when `None`).
+pub fn interrupt_job_during_step<J: crate::Job, C: serde::Serialize, T>(step_name: &str, cursor: Option<C>, block: impl FnOnce() -> T) -> T {
+    let expected_cursor = cursor.map(|c| serde_json::to_value(c).expect("serialize interrupt cursor"));
+    let step_name = step_name.to_string();
+    let job_class = crate::jobs::job_name::<J>();
+    let predicate = Arc::new(move |env: &JobEnvelope| {
+        if env.job_class != job_class {
+            return None;
+        }
+        let cont = env.continuation.as_ref()?;
+        let (name, cur) = cont.current.as_ref()?;
+        if name != &step_name {
+            return None;
+        }
+        if let Some(expected) = &expected_cursor
+            && cur != expected
+        {
+            return None;
+        }
+        Some(format!("test interrupt during step '{step_name}'"))
+    });
+    crate::jobs::with_test_stopping(predicate, block)
+}
+
+/// `interrupt_job_after_step(step_name) { ... }`: triggers a cooperative
+/// continuation interrupt right after job `J` completes `step_name` (before the
+/// next step starts).
+pub fn interrupt_job_after_step<J: crate::Job, T>(step_name: &str, block: impl FnOnce() -> T) -> T {
+    let step_name = step_name.to_string();
+    let job_class = crate::jobs::job_name::<J>();
+    let predicate = Arc::new(move |env: &JobEnvelope| {
+        if env.job_class != job_class {
+            return None;
+        }
+        let cont = env.continuation.as_ref()?;
+        if cont.current.is_none() && cont.completed.last().map(String::as_str) == Some(step_name.as_str()) {
+            Some(format!("test interrupt after step '{step_name}'"))
+        } else {
+            None
+        }
+    });
+    crate::jobs::with_test_stopping(predicate, block)
 }
 
 /// `assert_changes -> { post.title }, from: "a", to: "b" do ... end`

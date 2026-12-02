@@ -17,7 +17,8 @@ const USAGE: &str = "Usage:
   nails new APP_PATH [--api] [-d DATABASE]   Create a new Nails application
 
 Inside an application:
-  nails generate GENERATOR [args] (g)        scaffold, model, controller, migration, job, mailer
+  nails generate GENERATOR [args] (g)        scaffold, model, controller, migration,
+                                             job NAME [--queue QUEUE], mailer
   nails server [-p PORT] [-b IP]   (s)       Start the server (rebuilds on change in development;
                                              --no-reload to skip)
   nails console                    (c)       Evaluate Rust expressions against the app
@@ -30,7 +31,7 @@ Inside an application:
   nails db:migrate:status                    Show migration status
   nails db:seed | db:prepare | db:drop       Seed, set up, or drop the database
   nails routes                               List all routes
-  nails jobs                                 Run a background job worker
+  nails jobs [--queues a,b] [--threads N]    Run a background job worker
   nails jobs:status | jobs:work_off          Show queue counts / run due jobs once
   nails jobs:clear                           Delete finished jobs older than a day
   nails test                                 Run the test suite (except system tests)

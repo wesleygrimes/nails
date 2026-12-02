@@ -214,6 +214,9 @@ impl Application {
         });
         crate::record::establish(db.clone());
         self.install_registries();
+        if serving {
+            let _ = crate::jobs::ensure_table();
+        }
 
         let secret = if serving { secret_key_base(&root, &env) } else { vec![] };
         let (cookie_encryption_key, cookie_signing_key) = cookie_keys(&secret);
@@ -258,8 +261,14 @@ impl Application {
                 Ok(())
             }
             "jobs" => {
-                println!("=> Nails job worker started in {env} (Ctrl-C to stop)");
-                crate::jobs::work(std::time::Duration::from_secs(1));
+                let queues: Vec<String> = flag(&args, &["-q", "--queues"])
+                    .map(|s| s.split(',').map(str::trim).filter(|q| !q.is_empty()).map(str::to_string).collect())
+                    .unwrap_or_default();
+                let threads = flag(&args, &["-t", "--threads"]).and_then(|s| s.parse::<usize>().ok()).filter(|&n| n > 0).unwrap_or(1);
+                let queue_desc = if queues.is_empty() { "all".to_string() } else { queues.join(",") };
+                println!("=> Nails job worker started in {env} (queues: {queue_desc}, threads: {threads}; Ctrl-C to stop)");
+                crate::jobs::work_with(crate::jobs::WorkerConfig { queues, threads, ..crate::jobs::WorkerConfig::default() });
+                Ok(())
             }
             "jobs:status" => crate::jobs::status(),
             "jobs:work_off" => crate::jobs::work_off().map(|n| println!("Performed {n} job(s)")),
@@ -315,10 +324,13 @@ fn serve(state: Arc<AppState>, bind: &str, port: &str) {
     // Like SOLID_QUEUE_IN_PUMA: run a job worker inside the server in
     // development, or anywhere NAILS_JOBS_IN_SERVER=1.
     let in_server = std::env::var("NAILS_JOBS_IN_SERVER").map(|v| v == "1").unwrap_or(env == "development");
-    if in_server {
-        crate::jobs::spawn_worker();
+    let worker = if in_server {
+        let handle = crate::jobs::spawn_worker();
         println!("* Job worker running in-process");
-    }
+        Some(handle)
+    } else {
+        None
+    };
 
     let pool = crate::db::Config::pool(&state.root, &env);
     println!("* Max threads: {pool}");
@@ -338,11 +350,18 @@ fn serve(state: Arc<AppState>, bind: &str, port: &str) {
         println!("* Listening on http://{addr}");
         println!("Use Ctrl-C to stop");
         let shutdown = async {
-            let _ = tokio::signal::ctrl_c().await;
-            println!("\n- Gracefully stopping, waiting for requests to finish\n- Goodbye!");
+            crate::jobs::wait_for_shutdown_signal().await;
+            println!("\n- Gracefully stopping, waiting for requests to finish");
         };
         axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(shutdown).await.expect("server");
     });
+    drop(runtime);
+    // Drain HTTP first so in-flight requests finish enqueuing, then drain active jobs.
+    if let Some(worker) = worker {
+        crate::jobs::spawn_second_signal_exit();
+        worker.shutdown();
+    }
+    println!("- Goodbye!");
 }
 
 /// The databases `db:create` and `db:drop` act on: in development, the test
@@ -389,7 +408,17 @@ pub(crate) fn spawn_test_server(state: Arc<AppState>) -> SocketAddr {
 }
 
 fn flag(args: &[String], names: &[&str]) -> Option<String> {
-    args.iter().position(|a| names.contains(&a.as_str())).and_then(|i| args.get(i + 1).cloned())
+    for (i, arg) in args.iter().enumerate() {
+        if names.contains(&arg.as_str()) {
+            return args.get(i + 1).cloned();
+        }
+        for name in names {
+            if let Some(rest) = arg.strip_prefix(name).and_then(|r| r.strip_prefix('=')) {
+                return Some(rest.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn step_arg(args: &[String]) -> usize {

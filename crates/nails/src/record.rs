@@ -154,6 +154,12 @@ pub fn transaction<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     result
 }
 
+/// Returns whether the current thread is inside an explicit `nails::transaction`.
+/// A test's own wrapping `TestTransaction` does not count, matching `after_commit`.
+pub(crate) fn has_open_transaction() -> bool {
+    OPEN_TRANSACTIONS.get() > 0
+}
+
 /// Runs `f` once the outermost [`transaction`] commits, or right away when
 /// none is open; dropped if the transaction rolls back. Errors are logged,
 /// since the data is already committed. A test's own transaction doesn't

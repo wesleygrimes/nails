@@ -38,7 +38,11 @@ pub use assoc::{Association, AssociationKind, Loaded, Polymorphic};
 pub use controller::{Controller, Ctx, Disposition, Request, Response};
 pub use credentials::credentials;
 pub use error::{Error, Result};
-pub use jobs::{Job, Jobs};
+pub use jobs::{
+    Advanceable, Attempts, Backoff, Callback, ContinuationConfig, ContinuationState, DatabaseAdapter, EnqueueAfterCommit, EnqueueCtx, EnqueueStatus,
+    EnqueuedJob, InlineAdapter, Job, JobBuilder, JobCtx, JobEnvelope, JobError, Jobs, NextPerform, OnError, PendingJob, Perform, QueueAdapter, RecordRef,
+    RetryPolicy, Step, WorkerConfig, WorkerHandle,
+};
 pub use mailer::{Mail, MailerPreviews};
 pub use migration::Migration;
 pub use minijinja::context;
@@ -104,8 +108,9 @@ pub mod health {
 /// Everything a controller or model file needs: `use nails::prelude::*;`
 pub mod prelude {
     pub use crate::{
-        Association, Callbacks, Comparison, Controller, Ctx, Date, DateTime, Decimal, Disposition, Error, Errors, GeneratesTokenFor, Job, Loaded, Mail, Model,
-        Numericality, Params, Relation, Response, Result, Routes, ToParam, Validations, context, transaction,
+        Association, Backoff, Callbacks, Comparison, Controller, Ctx, Date, DateTime, Decimal, Disposition, EnqueueCtx, EnqueuedJob, Error, Errors,
+        GeneratesTokenFor, Job, JobCtx, JobError, Loaded, Mail, Model, Numericality, OnError, Params, RecordRef, Relation, Response, Result, RetryPolicy,
+        Routes, ToParam, Validations, context, transaction,
     };
 }
 

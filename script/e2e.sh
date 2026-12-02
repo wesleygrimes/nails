@@ -34,6 +34,7 @@ fi
 # Like Rails, the polymorphic fixture names a placeholder type; point it at a real model.
 perl -pi -e 's/commentable_type: Commentable/commentable_type: Post/' test/fixtures/comments.yml
 "$nails" g job ProcessPost
+"$nails" g job SendDigest --queue=mailers
 "$nails" g mailer Notifier welcome
 if [[ " $* " != *" --api "* ]]; then
   "$nails" g authentication

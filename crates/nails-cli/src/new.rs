@@ -74,6 +74,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         ("test/test_helper.rs", t::TEST_HELPER),
         ("test/models/mod.rs", t::TEST_MODELS_MOD),
         ("test/controllers/mod.rs", t::TEST_CONTROLLERS_MOD),
+        ("test/jobs/mod.rs", t::TEST_JOBS_MOD),
         ("test/fixtures/.keep", ""),
         ("app/mod.rs", t::APP_MOD),
         ("app/controllers/mod.rs", t::CONTROLLERS_MOD),

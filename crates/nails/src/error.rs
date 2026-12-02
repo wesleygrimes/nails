@@ -41,12 +41,32 @@ pub enum Error {
     /// A database error (`ActiveRecord::StatementInvalid`), as the driver reported it.
     Database(String),
     Template(minijinja::Error),
+    /// Active Job failures (`ActiveJob::*`).
+    Job(crate::jobs::JobError),
+    /// Typed application or upstream errors for `Controller::rescue_from` and `Job::on_error`.
+    Custom {
+        type_name: &'static str,
+        error: Box<dyn std::error::Error + Send + Sync>,
+    },
     Other(String),
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 impl Error {
+    /// Wraps any typed `std::error::Error` so handlers can match it with [`Error::downcast_ref`].
+    pub fn custom<E: std::error::Error + Send + Sync + 'static>(error: E) -> Self {
+        Error::Custom { type_name: std::any::type_name::<E>(), error: Box::new(error) }
+    }
+
+    /// Downcasts a wrapped [`Error::Custom`] error to its concrete type.
+    pub fn downcast_ref<E: std::error::Error + 'static>(&self) -> Option<&E> {
+        match self {
+            Error::Custom { error, .. } => error.downcast_ref::<E>(),
+            _ => None,
+        }
+    }
+
     pub fn status(&self) -> u16 {
         match self {
             Error::RecordNotFound(_) | Error::ActionNotFound(_) => 404,
@@ -75,6 +95,8 @@ impl Error {
             Error::InvalidForeignKey(_) => "ActiveRecord::InvalidForeignKey",
             Error::Database(_) => "ActiveRecord::StatementInvalid",
             Error::Template(_) => "ActionView::Template::Error",
+            Error::Job(e) => e.class_name(),
+            Error::Custom { type_name, .. } => type_name,
             Error::Other(_) => "RuntimeError",
         }
     }
@@ -97,11 +119,28 @@ impl fmt::Display for Error {
             Error::UnsafeRedirect(to) => write!(f, "Unsafe redirect to {to:?}, use redirect_to_external to redirect anyway."),
             Error::RecordNotUnique(e) | Error::InvalidForeignKey(e) | Error::Database(e) => write!(f, "{e}"),
             Error::Template(e) => write!(f, "{e:#}"),
+            Error::Job(e) => write!(f, "{e}"),
+            Error::Custom { error, .. } => write!(f, "{error}"),
         }
     }
 }
 
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Template(e) => Some(e),
+            Error::Job(e) => Some(e),
+            Error::Custom { error, .. } => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+impl From<crate::jobs::JobError> for Error {
+    fn from(e: crate::jobs::JobError) -> Self {
+        Error::Job(e)
+    }
+}
 
 impl From<minijinja::Error> for Error {
     fn from(e: minijinja::Error) -> Self {
