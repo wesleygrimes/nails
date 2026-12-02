@@ -359,8 +359,8 @@ fn test_postgres_active_job() {
         })
         .unwrap();
         assert!(!indexes.iter().any(|i| i == "index_nails_jobs_for_polling"), "legacy index should be dropped; indexes={indexes:?}");
-        assert!(indexes.iter().any(|i| i == "index_nails_jobs_for_polling_v2"), "v2 queue index should exist; indexes={indexes:?}");
-        assert!(indexes.iter().any(|i| i == "index_nails_jobs_for_polling_all_v2"), "v2 all-queues index should exist; indexes={indexes:?}");
+        assert!(indexes.iter().any(|i| i == "index_nails_jobs_for_polling_v3"), "v3 queue index should exist; indexes={indexes:?}");
+        assert!(indexes.iter().any(|i| i == "index_nails_jobs_for_polling_all_v3"), "v3 all-queues index should exist; indexes={indexes:?}");
     })
     .join()
     .unwrap();
@@ -397,5 +397,43 @@ fn test_postgres_active_job() {
     .unwrap();
     let after_commit: i64 = with_connection(|c| c.query_row("SELECT COUNT(*) FROM nails_jobs", &[])).unwrap();
     assert_eq!(after_commit, 1);
+
+    // 4. Solid Queue semaphores, batches, recurring dedupe, and queue pauses on Postgres.
     with_connection(|c| c.execute("DELETE FROM nails_jobs", &[])).unwrap();
+    let batch = nails::jobs::Batch::builder()
+        .description("pg batch")
+        .metadata(serde_json::json!({ "env": "pg" }))
+        .enqueue(|_| {
+            PgWorkJob { id: 201 }.perform_later()?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(batch.progress().unwrap().total, 1);
+
+    nails::jobs::Queue::pause("default").unwrap();
+    assert_eq!(nails::jobs::work_off().unwrap(), 0, "paused queue must skip claiming on Postgres");
+    nails::jobs::Queue::resume("default").unwrap();
+
+    // Clear barrier by spawning a fresh registered job without barrier wait.
+    let task_cfg = nails::jobs::RecurringTaskConfig::for_job("pg_tick", "every 5 minutes", &PgWorkJob { id: 300 }).unwrap();
+    let persisted = nails::jobs::sync_static_tasks(&[task_cfg]).unwrap();
+    let run_at = nails::now();
+    assert!(nails::jobs::enqueue_recurring_task(&persisted[0], run_at).unwrap());
+    assert!(!nails::jobs::enqueue_recurring_task(&persisted[0], run_at).unwrap(), "duplicate Postgres recurring execution must dedupe");
+
+    with_connection(|c| {
+        for table in [
+            "nails_job_recurring_executions",
+            "nails_job_recurring_tasks",
+            "nails_job_batch_executions",
+            "nails_job_batches",
+            "nails_job_semaphores",
+            "nails_job_pauses",
+            "nails_jobs",
+        ] {
+            c.execute(&format!("DELETE FROM {table}"), &[])?;
+        }
+        Ok(())
+    })
+    .unwrap();
 }

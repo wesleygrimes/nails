@@ -260,19 +260,80 @@ impl Application {
                 serve(state, &bind, &port);
                 Ok(())
             }
-            "jobs" => {
-                let queues: Vec<String> = flag(&args, &["-q", "--queues"])
-                    .map(|s| s.split(',').map(str::trim).filter(|q| !q.is_empty()).map(str::to_string).collect())
-                    .unwrap_or_default();
-                let threads = flag(&args, &["-t", "--threads"]).and_then(|s| s.parse::<usize>().ok()).filter(|&n| n > 0).unwrap_or(1);
-                let queue_desc = if queues.is_empty() { "all".to_string() } else { queues.join(",") };
-                println!("=> Nails job worker started in {env} (queues: {queue_desc}, threads: {threads}; Ctrl-C to stop)");
-                crate::jobs::work_with(crate::jobs::WorkerConfig { queues, threads, ..crate::jobs::WorkerConfig::default() });
+            "jobs" => (|| -> crate::Result<()> {
+                let config_path = flag(&args, &["-c", "--config"]).map(PathBuf::from);
+                let recurring_path = flag(&args, &["-r", "--recurring"]).map(PathBuf::from);
+                let mut cfg = crate::jobs::SupervisorConfig::load(&root, &env, config_path.as_deref(), recurring_path.as_deref())?;
+                if let Some(q_arg) = flag(&args, &["-q", "--queues"]) {
+                    let queues: Vec<String> = q_arg.split(',').map(str::trim).filter(|q| !q.is_empty()).map(str::to_string).collect();
+                    let threads = flag(&args, &["-t", "--threads"]).and_then(|s| s.parse::<usize>().ok()).filter(|&n| n > 0).unwrap_or(1);
+                    cfg.workers = vec![crate::jobs::WorkerConfig { queues, threads, ..crate::jobs::WorkerConfig::default() }];
+                } else if let Some(threads) = flag(&args, &["-t", "--threads"]).and_then(|s| s.parse::<usize>().ok()).filter(|&n| n > 0)
+                    && let Some(first) = cfg.workers.first_mut()
+                {
+                    first.threads = threads;
+                }
+                if args.iter().any(|a| a == "--only-work") {
+                    cfg.run_scheduler = false;
+                }
+                if args.iter().any(|a| a == "--only-recurring") {
+                    cfg.run_workers = false;
+                }
+                if args.iter().any(|a| a == "--skip-recurring") {
+                    cfg.run_scheduler = false;
+                }
+                let pool_desc: Vec<String> = cfg
+                    .workers
+                    .iter()
+                    .map(|w| {
+                        let qs = if w.queues.is_empty() { "*".to_string() } else { w.queues.join(",") };
+                        format!("[{qs}]x{}", w.threads)
+                    })
+                    .collect();
+                println!(
+                    "=> Nails job supervisor started in {env} (pools: {}, recurring: {}; Ctrl-C to stop)",
+                    pool_desc.join(", "),
+                    cfg.recurring_tasks.len()
+                );
+                crate::jobs::run_supervisor(cfg)
+            })(),
+            "jobs:check" => (|| -> crate::Result<()> {
+                let config_path = flag(&args, &["-c", "--config"]).map(PathBuf::from);
+                let recurring_path = flag(&args, &["-r", "--recurring"]).map(PathBuf::from);
+                let cfg = crate::jobs::SupervisorConfig::load(&root, &env, config_path.as_deref(), recurring_path.as_deref())?;
+                cfg.validate()?;
+                println!("Nails job configuration is valid ({} worker pool(s), {} recurring task(s)).", cfg.workers.len(), cfg.recurring_tasks.len());
                 Ok(())
-            }
+            })(),
             "jobs:status" => crate::jobs::status(),
             "jobs:work_off" => crate::jobs::work_off().map(|n| println!("Performed {n} job(s)")),
             "jobs:clear" => crate::jobs::clear_finished().map(|n| println!("Cleared {n} finished job(s)")),
+            "jobs:retry" => (|| -> crate::Result<()> {
+                match args.get(1).map(String::as_str) {
+                    Some("all") | None => {
+                        let n = crate::jobs::retry_all_failed(None, None)?;
+                        println!("Retried {n} failed job(s)");
+                    }
+                    Some(raw_id) => {
+                        let id: i64 = raw_id.parse().map_err(|_| Error::Other(format!("invalid job id '{raw_id}'")))?;
+                        let retried = crate::jobs::retry_failed(id)?;
+                        println!("{}", if retried { format!("Retried job {id}") } else { format!("Job {id} was not failed") });
+                    }
+                }
+                Ok(())
+            })(),
+            "jobs:pause" => (|| -> crate::Result<()> {
+                let queue = args.get(1).ok_or_else(|| Error::Other("usage: nails jobs:pause <queue>".into()))?;
+                crate::jobs::Queue::pause(queue)?;
+                println!("Paused queue '{queue}'");
+                Ok(())
+            })(),
+            "jobs:resume" => (|| -> crate::Result<()> {
+                let queue = args.get(1).ok_or_else(|| Error::Other("usage: nails jobs:resume <queue>".into()))?;
+                crate::jobs::Queue::resume(queue)?;
+                println!("Resumed queue '{queue}'");
+                Ok(())
+            })(),
             "db:migrate" => migration::migrate(&self.migrations).and_then(|_| migration::dump_schema(&root.join("db/schema.sql"))),
             "db:rollback" => {
                 let steps = step_arg(&args);
@@ -301,7 +362,7 @@ impl Application {
             }
             other => {
                 eprintln!(
-                    "Unrecognized command \"{other}\"\n\nCommands: server, jobs, jobs:status, jobs:work_off, jobs:clear, db:migrate, db:rollback, db:migrate:status, db:schema:dump, db:seed, db:create, db:prepare, db:drop, routes"
+                    "Unrecognized command \"{other}\"\n\nCommands: server, jobs, jobs:check, jobs:status, jobs:work_off, jobs:clear, jobs:retry, jobs:pause, jobs:resume, db:migrate, db:rollback, db:migrate:status, db:schema:dump, db:seed, db:create, db:prepare, db:drop, routes"
                 );
                 std::process::exit(1);
             }

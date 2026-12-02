@@ -94,6 +94,12 @@ fn make_envelope<J: Job>(job: &J) -> JobEnvelope {
         continuation: None,
         resumptions: 0,
         metadata: BTreeMap::new(),
+        concurrency_key: None,
+        concurrency_limit: None,
+        concurrency_duration_secs: None,
+        concurrency_on_conflict: None,
+        batch_id: None,
+        callback_batch_id: None,
     }
 }
 

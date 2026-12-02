@@ -142,9 +142,10 @@ blog/
   `form_with`, `content_for`, partials and JSON views.
 - **Generators:** `scaffold`, `model`, `migration`, `controller`, `job`,
   `mailer`, `script`, `system_test` and `authentication`.
-- **Jobs and mail:** `perform_later`, retries and continuations, `RecordRef`,
-  multi-queue workers, mailers with `deliver_later`, and a mail preview at
-  `/nails/mails` in development.
+- **Jobs and mail:** `perform_later`, retries, continuations, concurrency
+  limits, tracked batches, recurring schedules (`config/recurring.yml`),
+  multi-pool workers (`config/queue.yml`), `RecordRef`, mailers with
+  `deliver_later`, and a mail preview at `/nails/mails` in development.
 - **Testing:** fixtures, integration tests, `assert_select`, and system tests
   in headless Chrome.
 - **Databases:** SQLite by default, Postgres with `-d postgresql`.

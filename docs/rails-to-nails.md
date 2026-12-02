@@ -120,8 +120,12 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | `ActiveJob.perform_all_later(jobs)` | `nails::jobs::perform_all_later(vec![job.into_pending()?])?` |
 | `retry_on`, `discard_on`, `after_discard` | `on_error` returning `OnError::retry_polynomial(5)` or `OnError::Discard`, plus `after_discard` |
 | `ActiveJob::Continuable` (`step :a`, `step :b, start: 0`, `isolated: true`) | `ctx.step("a", \|_\| ...)`, `ctx.step_from("b", 0, \|s\| ...)`, `ctx.step_isolated("c", 0, \|s\| ...)` |
+| `limits_concurrency(key:, to:, duration:, on_conflict:)` | `Job::concurrency(&self) -> Option<ConcurrencyLimit>` (`OnConflict::Block \| Discard`, fenced semaphores) |
+| `SolidQueue::Batch` (`on_finish`, `on_success`, `on_failure`, `metadata`) | `Batch::builder().metadata(...).on_finish(...).enqueue(\|b\| ...)` + `ctx.batch()` + `Batch::sweep_stalled` |
+| `config/recurring.yml` (`every 5 minutes`, `every day at 3am America/Toronto`) | Same `config/recurring.yml` (`class:` or `command:` via `Jobs::register_command`) + `UNIQUE(task_key, run_at)` dedupe |
+| `config/queue.yml` multi-pool workers & `SolidQueue::Queue.pause` | Same `config/queue.yml` via `nails jobs` (`nails jobs:check`, `jobs:pause`, `jobs:resume`, `jobs:retry`) + `Queue::pause` / `Jobs::on_terminal_failure` |
 | `config.active_job.queue_adapter` (`:solid_queue`, `:inline`) | `QueueAdapter` (`DatabaseAdapter` default, `InlineAdapter`) via `Jobs::adapter` |
-| Solid Queue / `bin/jobs` | `nails_jobs` table / `nails jobs --queues urgent,default --threads 4` (in-server in development) |
+| Solid Queue / `bin/jobs` | `nails_jobs` + coordination tables / `nails jobs` (loads `config/queue.yml` & `config/recurring.yml`; in-server in development) |
 | `UserMailer.with(user:).welcome.deliver_later` | `UserMailer::welcome(&user).deliver_later()?` |
 | `config.action_mailer.default_url_options = { host:, protocol: }` | `APP_HOST` and `APP_PROTOCOL` env vars (protocol defaults to `https` when force_ssl is on) |
 | letter_opener / `ActionMailer::Base.deliveries` | `/nails/mails` in development / `nails::mailer::deliveries()` in test |

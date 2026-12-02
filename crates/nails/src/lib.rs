@@ -39,9 +39,11 @@ pub use controller::{Controller, Ctx, Disposition, Request, Response};
 pub use credentials::credentials;
 pub use error::{Error, Result};
 pub use jobs::{
-    Advanceable, Attempts, Backoff, Callback, ContinuationConfig, ContinuationState, DatabaseAdapter, EnqueueAfterCommit, EnqueueCtx, EnqueueStatus,
-    EnqueuedJob, InlineAdapter, Job, JobBuilder, JobCtx, JobEnvelope, JobError, Jobs, NextPerform, OnError, PendingJob, Perform, QueueAdapter, RecordRef,
-    RetryPolicy, Step, WorkerConfig, WorkerHandle,
+    Advanceable, Attempts, Backoff, Batch, BatchBuilder, BatchProgress, BatchStatus, BatchSweepResult, Callback, ConcurrencyLimit, ContinuationConfig,
+    ContinuationState, DatabaseAdapter, DispatcherConfig, EnqueueAfterCommit, EnqueueCtx, EnqueueResult, EnqueueStatus, EnqueuedJob, InlineAdapter, Job,
+    JobBuilder, JobCtx, JobEnvelope, JobError, JobQuery, JobSnapshot, JobState, Jobs, NextPerform, OnConflict, OnError, PendingJob, Perform, ProcessInfo,
+    Queue, QueueAdapter, QueueStats, RecordRef, RecurringCommandJob, RecurringTask, RecurringTaskConfig, RetryPolicy, Schedule, SchedulerConfig, Step,
+    SupervisorConfig, SupervisorHandle, TimeZone, WorkerConfig, WorkerHandle,
 };
 pub use mailer::{Mail, MailerPreviews};
 pub use migration::Migration;

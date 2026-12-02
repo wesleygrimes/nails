@@ -373,7 +373,8 @@ fn last_job_id() -> i64 {
 }
 
 fn perform_filtered_jobs(filter: &JobFilter, min_id: Option<i64>, propagate_errors: bool, max_jobs: usize) -> Result<usize> {
-    let claim_filter = ClaimFilter { queues: &filter.queues, only_classes: &filter.only, except_classes: &filter.except, due_before: filter.at, min_id };
+    let claim_filter =
+        ClaimFilter { queues: &filter.queues, only_classes: &filter.only, except_classes: &filter.except, due_before: filter.at, min_id, process_id: None };
     crate::jobs::work_off_filtered(&claim_filter, propagate_errors, max_jobs, |row_id, recorded| {
         PERFORMED.set(PERFORMED.get() + 1);
         PERFORMED_LOG.with(|log| log.borrow_mut().push((row_id, recorded)));
@@ -459,7 +460,9 @@ pub fn assert_enqueued_envelope_with<J: crate::Job, T>(matches: impl Fn(&JobEnve
         }
         c.query(
             "SELECT id, job_id, queue, priority, class_name, arguments, attempts, reclaims,
-                    exception_executions, continuation, resumptions, metadata, scheduled_at, created_at
+                    exception_executions, continuation, resumptions, metadata,
+                    concurrency_key, concurrency_limit, concurrency_duration_secs, concurrency_on_conflict,
+                    batch_id, callback_batch_id, scheduled_at, created_at
              FROM nails_jobs WHERE id > ? AND class_name = ? ORDER BY id",
             &[before.to_value(), name.to_value()],
         )?

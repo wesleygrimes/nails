@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::DateTime;
 use crate::error::{Error, Result};
+use crate::jobs::batch::Batch;
+use crate::jobs::concurrency::OnConflict;
 use crate::jobs::continuation::{Advanceable, ContinuationRunner, ContinuationState, Step};
 
 /// Active Job-specific errors (`ActiveJob::*`), wrapped by [`crate::Error::Job`].
@@ -31,6 +33,8 @@ pub enum JobError {
     Checkpoint(String),
     /// `ActiveJob::Continuation::ResumeLimitError`
     ResumeLimit(String),
+    /// `SolidQueue::Batch::AlreadyFinished`
+    BatchAlreadyFinished(String),
     /// Adapter does not support the requested operation (e.g. `InlineAdapter::enqueue_at`).
     Unsupported(String),
 }
@@ -46,6 +50,7 @@ impl JobError {
             JobError::InvalidStep(_) => "ActiveJob::Continuation::InvalidStepError",
             JobError::Checkpoint(_) => "ActiveJob::Continuation::CheckpointError",
             JobError::ResumeLimit(_) => "ActiveJob::Continuation::ResumeLimitError",
+            JobError::BatchAlreadyFinished(_) => "SolidQueue::Batch::AlreadyFinished",
             JobError::Unsupported(_) => "NotImplementedError",
         }
     }
@@ -61,6 +66,7 @@ impl fmt::Display for JobError {
             | JobError::InvalidStep(m)
             | JobError::Checkpoint(m)
             | JobError::ResumeLimit(m)
+            | JobError::BatchAlreadyFinished(m)
             | JobError::Unsupported(m) => f.write_str(m),
             JobError::Interrupted { reason } => write!(f, "Job interrupted ({reason})"),
         }
@@ -93,6 +99,15 @@ pub enum EnqueueAfterCommit {
     Never,
 }
 
+/// Result returned by [`crate::jobs::QueueAdapter::enqueue`] and `enqueue_at`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnqueueResult {
+    /// Accepted by the adapter with an optional backend job ID.
+    Enqueued(Option<String>),
+    /// Discarded before queueing (for example due to `OnConflict::Discard`).
+    Discarded,
+}
+
 /// Outcome of a `perform_later` call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EnqueueStatus {
@@ -102,6 +117,8 @@ pub enum EnqueueStatus {
     Deferred,
     /// Halted by a `before_enqueue` callback returning `Callback::Halt`.
     Halted,
+    /// Discarded on enqueue due to a concurrency conflict (`OnConflict::Discard`).
+    Discarded,
 }
 
 /// Returned by `perform_later` and `perform_all_later`.
@@ -125,6 +142,10 @@ impl EnqueuedJob {
 
     pub fn is_halted(&self) -> bool {
         matches!(self.status, EnqueueStatus::Halted)
+    }
+
+    pub fn is_discarded(&self) -> bool {
+        matches!(self.status, EnqueueStatus::Discarded)
     }
 
     pub fn provider_job_id(&self) -> Option<&str> {
@@ -158,6 +179,18 @@ pub struct JobEnvelope {
     pub resumptions: u32,
     #[serde(default)]
     pub metadata: BTreeMap<String, String>,
+    #[serde(default)]
+    pub concurrency_key: Option<String>,
+    #[serde(default)]
+    pub concurrency_limit: Option<u32>,
+    #[serde(default)]
+    pub concurrency_duration_secs: Option<u64>,
+    #[serde(default)]
+    pub concurrency_on_conflict: Option<OnConflict>,
+    #[serde(default)]
+    pub batch_id: Option<i64>,
+    #[serde(default)]
+    pub callback_batch_id: Option<i64>,
 }
 
 /// Context passed to `before_enqueue` and `after_enqueue`.
@@ -169,6 +202,8 @@ pub struct EnqueueCtx {
     pub priority: i32,
     pub scheduled_at: Option<DateTime>,
     pub metadata: BTreeMap<String, String>,
+    pub batch_id: Option<i64>,
+    pub callback_batch_id: Option<i64>,
     pub status: Option<EnqueueStatus>,
 }
 
@@ -189,6 +224,8 @@ pub struct JobCtx {
     pub enqueued_at: Option<DateTime>,
     pub scheduled_at: Option<DateTime>,
     pub metadata: BTreeMap<String, String>,
+    pub batch_id: Option<i64>,
+    pub callback_batch_id: Option<i64>,
     pub(crate) exception_executions: BTreeMap<String, u32>,
     pub(crate) continuation: ContinuationRunner,
     pub(crate) stopping: Option<StoppingFn>,
@@ -210,10 +247,21 @@ impl JobCtx {
             enqueued_at: envelope.enqueued_at,
             scheduled_at: envelope.scheduled_at,
             metadata: envelope.metadata.clone(),
+            batch_id: envelope.batch_id,
+            callback_batch_id: envelope.callback_batch_id,
             exception_executions: envelope.exception_executions.clone(),
             continuation: ContinuationRunner::new(state, envelope.job_class.clone(), envelope.job_id.clone()),
             stopping,
             adapter_name,
+        }
+    }
+
+    /// Loads the owning or callback [`Batch`] for this job, checking
+    /// `callback_batch_id` before `batch_id` (matching `ActiveJob::BatchId#batch`).
+    pub fn batch(&self) -> Result<Option<Batch>> {
+        match self.callback_batch_id.or(self.batch_id) {
+            Some(id) => Batch::find(id),
+            None => Ok(None),
         }
     }
 
@@ -251,6 +299,12 @@ impl JobCtx {
             continuation: if self.continuation.is_started() { Some(self.continuation.state()) } else { None },
             resumptions: self.resumptions,
             metadata: self.metadata.clone(),
+            concurrency_key: None,
+            concurrency_limit: None,
+            concurrency_duration_secs: None,
+            concurrency_on_conflict: None,
+            batch_id: self.batch_id,
+            callback_batch_id: self.callback_batch_id,
         }
     }
 
@@ -341,6 +395,8 @@ impl JobCtx {
         let enqueued_at = self.enqueued_at;
         let scheduled_at = self.scheduled_at;
         let metadata = self.metadata.clone();
+        let batch_id = self.batch_id;
+        let callback_batch_id = self.callback_batch_id;
         let exception_executions = self.exception_executions.clone();
         let check_stop = move |state: &ContinuationState| -> Result<()> {
             if crate::record::has_open_transaction() {
@@ -361,6 +417,12 @@ impl JobCtx {
                 continuation: Some(state.clone()),
                 resumptions,
                 metadata: metadata.clone(),
+                concurrency_key: None,
+                concurrency_limit: None,
+                concurrency_duration_secs: None,
+                concurrency_on_conflict: None,
+                batch_id,
+                callback_batch_id,
             };
             if let Some(ref f) = stopping
                 && let Some(reason) = f(Some(&env))

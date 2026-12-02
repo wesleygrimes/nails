@@ -3,10 +3,16 @@
 //! and discard policies, and Rails-compatible test helpers.
 
 pub mod adapter;
+pub mod batch;
+pub mod concurrency;
 pub mod continuation;
 pub mod envelope;
+pub mod ops;
+pub mod recurring;
 pub mod registry;
 pub mod retry;
+pub mod schedule;
+pub mod supervisor;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -25,10 +31,22 @@ use crate::record::Model;
 pub use adapter::{
     DatabaseAdapter, InlineAdapter, QueueAdapter, WorkerConfig, WorkerHandle, clear_finished, status, work, work_off, work_off_queues, work_with,
 };
+pub use batch::{Batch, BatchBuilder, BatchProgress, BatchStatus, BatchSweepResult};
+pub use concurrency::{ConcurrencyLimit, DEFAULT_CONCURRENCY_DURATION, OnConflict, maintain_concurrency};
 pub use continuation::{Advanceable, ContinuationConfig, ContinuationState, Step};
-pub use envelope::{Callback, EnqueueAfterCommit, EnqueueCtx, EnqueueStatus, EnqueuedJob, JobCtx, JobEnvelope, JobError, default_job_name};
+pub use envelope::{Callback, EnqueueAfterCommit, EnqueueCtx, EnqueueResult, EnqueueStatus, EnqueuedJob, JobCtx, JobEnvelope, JobError, default_job_name};
+pub use ops::{
+    JobQuery, JobSnapshot, JobState, ProcessInfo, Queue, QueueStats, cancel_job, clear_failed_before, clear_finished_before, discard_failed, list_jobs,
+    list_processes, prune_dead_processes, queue_stats, retry_all_failed, retry_failed,
+};
+pub use recurring::{
+    RecurringCommandJob, RecurringTask, RecurringTaskConfig, create_dynamic_task, delete_dynamic_task, enqueue_recurring_task, find_recurring_task,
+    list_recurring_tasks, load_recurring_config, sync_static_tasks, tick_recurring_tasks,
+};
 pub use registry::{ExecutionOutcome, Jobs, NextPerform, Perform, active_adapter, execute_envelope, install, perform_all_later};
 pub use retry::{Attempts, Backoff, DEFAULT_JITTER, DEFAULT_RETRY_WAIT, OnError, RetryPolicy};
+pub use schedule::{Schedule, TimeZone};
+pub use supervisor::{DispatcherConfig, SchedulerConfig, SupervisorConfig, SupervisorHandle, run_supervisor, spawn_supervisor};
 
 pub(crate) use adapter::{
     ClaimFilter, ensure_table, row_to_envelope, spawn_second_signal_exit, spawn_worker, wait_for_shutdown_signal, with_test_stopping, work_off_filtered,
@@ -71,6 +89,11 @@ pub trait Job: Serialize + DeserializeOwned + 'static {
     /// `queue_with_priority`: lower numbers run first (Rails convention).
     /// Returns `None` to inherit [`Jobs::default_priority`] (default `0`).
     fn priority(&self) -> Option<i32> {
+        None
+    }
+
+    /// Per-job concurrency limit (`limits_concurrency(key:, to:, duration:, on_conflict:)`).
+    fn concurrency(&self) -> Option<ConcurrencyLimit> {
         None
     }
 
@@ -224,6 +247,11 @@ impl<J: Job> JobBuilder<J> {
     pub fn into_pending(self) -> Result<PendingJob> {
         let queue_name = self.queue.unwrap_or_else(|| self.job.queue().to_string());
         let priority = self.priority.or_else(|| self.job.priority());
+        let conc = self.job.concurrency();
+        let (concurrency_key, concurrency_limit, concurrency_duration_secs, concurrency_on_conflict) = match conc {
+            Some(c) => (Some(c.full_key(J::name())), Some(c.limit.max(1)), Some(c.duration.as_secs().max(1)), Some(c.on_conflict)),
+            None => (None, None, None, None),
+        };
         let arguments =
             serde_json::to_value(&self.job).map_err(|e| Error::Job(JobError::Serialization(format!("could not serialize {} arguments: {e}", J::name()))))?;
         let now = crate::now();
@@ -246,6 +274,12 @@ impl<J: Job> JobBuilder<J> {
                 continuation: None,
                 resumptions: 0,
                 metadata: self.metadata,
+                concurrency_key,
+                concurrency_limit,
+                concurrency_duration_secs,
+                concurrency_on_conflict,
+                batch_id: batch::current_batch_id(),
+                callback_batch_id: None,
             },
         })
     }

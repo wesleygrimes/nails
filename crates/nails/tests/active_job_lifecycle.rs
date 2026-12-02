@@ -10,8 +10,8 @@ use std::time::Duration;
 use chrono::TimeDelta;
 use nails::db::ToValue;
 use nails::jobs::{
-    Attempts, Backoff, Callback, DatabaseAdapter, EnqueueAfterCommit, EnqueueCtx, EnqueueStatus, InlineAdapter, Job, JobCtx, JobEnvelope, JobError, Jobs,
-    OnError, Perform, QueueAdapter, RecordRef, RetryPolicy, default_job_name, perform_all_later, work_off,
+    Attempts, Backoff, Callback, DatabaseAdapter, EnqueueAfterCommit, EnqueueCtx, EnqueueResult, EnqueueStatus, InlineAdapter, Job, JobCtx, JobEnvelope,
+    JobError, Jobs, OnError, Perform, QueueAdapter, RecordRef, RetryPolicy, default_job_name, perform_all_later, work_off,
 };
 use nails::prelude::*;
 use nails::record::with_connection;
@@ -99,6 +99,7 @@ impl Job for CallbackJob {
             Some(EnqueueStatus::Enqueued { .. }) => "enqueued",
             Some(EnqueueStatus::Deferred) => "deferred",
             Some(EnqueueStatus::Halted) => "halted",
+            Some(EnqueueStatus::Discarded) => "discarded",
             None => "none",
         };
         push_event(format!("after_enqueue:{status}"));
@@ -712,13 +713,13 @@ impl QueueAdapter for MemoryExternalAdapter {
         "MemoryExternal"
     }
 
-    fn enqueue(&self, job: &JobEnvelope) -> Result<Option<String>> {
+    fn enqueue(&self, job: &JobEnvelope) -> Result<EnqueueResult> {
         let mut q = self.enqueued.lock().unwrap();
         q.push(job.clone());
-        Ok(Some(format!("ext-{}", q.len())))
+        Ok(EnqueueResult::Enqueued(Some(format!("ext-{}", q.len()))))
     }
 
-    fn enqueue_at(&self, job: &JobEnvelope, _at: DateTime) -> Result<Option<String>> {
+    fn enqueue_at(&self, job: &JobEnvelope, _at: DateTime) -> Result<EnqueueResult> {
         self.enqueue(job)
     }
     // Inherits `enqueue_after_transaction_commit_default() -> true`!

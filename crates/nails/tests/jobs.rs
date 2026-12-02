@@ -455,8 +455,8 @@ fn legacy_nails_jobs_table_upgrade() {
         })
         .unwrap();
         assert!(!indexes.iter().any(|i| i == "index_nails_jobs_for_polling"), "legacy index should be dropped; indexes={indexes:?}");
-        assert!(indexes.iter().any(|i| i == "index_nails_jobs_for_polling_v2"), "v2 queue index should exist; indexes={indexes:?}");
-        assert!(indexes.iter().any(|i| i == "index_nails_jobs_for_polling_all_v2"), "v2 all-queues index should exist; indexes={indexes:?}");
+        assert!(indexes.iter().any(|i| i == "index_nails_jobs_for_polling_v3"), "v3 queue index should exist; indexes={indexes:?}");
+        assert!(indexes.iter().any(|i| i == "index_nails_jobs_for_polling_all_v3"), "v3 all-queues index should exist; indexes={indexes:?}");
 
         // Both the legacy row (7) and the newly enqueued row (5) run cleanly.
         assert_eq!(work_off().unwrap(), 2);
