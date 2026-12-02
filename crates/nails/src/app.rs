@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::extract::{ConnectInfo, State};
 use axum::http::StatusCode;
@@ -66,6 +66,21 @@ static CURRENT: OnceLock<Arc<AppState>> = OnceLock::new();
 /// the server's runtime so static files and other blocking I/O don't queue
 /// behind slow requests.
 static REQUEST_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
+/// How long an idle request thread keeps its database connection open before
+/// exiting: 5 minutes, matching Rails' connection pool `idle_timeout` instead
+/// of Tokio's 10-second blocking-thread default.
+const REQUEST_THREAD_KEEP_ALIVE: Duration = Duration::from_secs(300);
+
+fn build_request_runtime(pool: usize) -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(pool)
+        .thread_keep_alive(REQUEST_THREAD_KEEP_ALIVE)
+        .enable_all()
+        .build()
+        .expect("tokio runtime")
+}
 
 /// `Rails.application`, once booted.
 pub fn current() -> Option<&'static Arc<AppState>> {
@@ -322,8 +337,7 @@ fn serve(state: Arc<AppState>, bind: &str, port: &str) {
 
     let pool = crate::db::Config::pool(&state.root, &env);
     println!("* Max threads: {pool}");
-    let requests = tokio::runtime::Builder::new_multi_thread().worker_threads(1).max_blocking_threads(pool).enable_all().build().expect("tokio runtime");
-    let _ = REQUEST_RUNTIME.set(requests);
+    let _ = REQUEST_RUNTIME.set(build_request_runtime(pool));
 
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime");
     runtime.block_on(async move {
@@ -1241,5 +1255,14 @@ pub(crate) mod tests {
         let ok = to_axum(&app, Response::html(201, "<p>hi</p>"));
         assert_eq!(ok.status(), StatusCode::CREATED);
         assert_eq!(ok.headers()["content-type"], "text/html; charset=utf-8");
+    }
+
+    #[test]
+    fn request_runtime_reuses_worker_threads_across_requests() {
+        assert_eq!(REQUEST_THREAD_KEEP_ALIVE, Duration::from_secs(300));
+        let runtime = build_request_runtime(1);
+        let first = runtime.block_on(runtime.spawn_blocking(|| std::thread::current().id())).unwrap();
+        let second = runtime.block_on(runtime.spawn_blocking(|| std::thread::current().id())).unwrap();
+        assert_eq!(first, second);
     }
 }
