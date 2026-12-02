@@ -365,6 +365,7 @@ Thanks to everyone who has contributed to Nails. The [emoji key](https://allcont
   <tbody>
     <tr>
       <td align="center" valign="top" width="14.28%"><a href="https://github.com/wesleygrimes"><img src="https://avatars.githubusercontent.com/u/324308?size=100" width="100px" height="100px" alt="Wes Grimes"/><br /><sub><b>Wes Grimes</b></sub></a><br /><a href="https://github.com/wesleygrimes/nails/commits?author=wesleygrimes" title="Code">💻</a> <a href="https://github.com/wesleygrimes/nails/commits?author=wesleygrimes" title="Documentation">📖</a> <a href="#maintenance-wesleygrimes" title="Maintenance">🚧</a></td>
+      <td align="center" valign="top" width="14.28%"><a href="http://mattbriggs.net"><img src="https://avatars.githubusercontent.com/u/89260?v=4&size=100" width="100px" height="100px" alt="Matt Briggs"/><br /><sub><b>Matt Briggs</b></sub></a><br /><a href="https://github.com/wesleygrimes/nails/commits?author=mbriggs" title="Code">💻</a></td>
     </tr>
   </tbody>
 </table>
