@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use chrono::{NaiveDate, TimeDelta};
+use chrono::NaiveDate;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -77,7 +77,7 @@ impl Advanceable for usize {
 
 impl Advanceable for NaiveDate {
     fn next_cursor(&self) -> Option<Self> {
-        self.checked_add_signed(TimeDelta::days(1))
+        self.succ_opt()
     }
 }
 

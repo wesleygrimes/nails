@@ -186,10 +186,7 @@ fn jitter_amount(delay: f64, jitter: f64, rand_unit: f64) -> f64 {
 }
 
 fn random_unit_f64() -> f64 {
-    let mut bytes = [0u8; 8];
-    rand::fill(&mut bytes);
-    let bits = u64::from_le_bytes(bytes) >> 11;
-    (bits as f64) / ((1u64 << 53) as f64)
+    rand::random::<f64>()
 }
 
 #[cfg(test)]

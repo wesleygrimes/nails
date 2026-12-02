@@ -473,12 +473,7 @@ pub fn default_job_name<J: ?Sized>() -> &'static str {
     if full.contains('<') { full } else { full.rsplit("::").next().unwrap_or(full) }
 }
 
-/// Generates an RFC 4122 version-4 UUID using Nails' existing `rand` + `hex` deps.
+/// Generates an RFC 4122 version-4 UUID.
 pub fn uuid_v4() -> String {
-    let mut bytes = [0u8; 16];
-    rand::fill(&mut bytes);
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    let h = hex::encode(bytes);
-    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+    uuid::Uuid::new_v4().to_string()
 }

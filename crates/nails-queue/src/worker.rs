@@ -39,7 +39,7 @@ thread_local! {
 #[derive(Clone, Default)]
 pub(crate) struct ShutdownSignal {
     flag: Arc<AtomicBool>,
-    gate: Arc<(Mutex<bool>, Condvar)>,
+    gate: Arc<(Mutex<()>, Condvar)>,
 }
 
 impl ShutdownSignal {
@@ -56,10 +56,9 @@ impl ShutdownSignal {
     }
 
     pub(crate) fn trigger(&self) {
-        self.flag.store(true, Ordering::Release);
         let (lock, cvar) = &*self.gate;
-        let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
-        *stopped = true;
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.flag.store(true, Ordering::Release);
         cvar.notify_all();
     }
 
@@ -73,18 +72,14 @@ impl ShutdownSignal {
             return false;
         }
         let (lock, cvar) = &*self.gate;
-        let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let deadline = Instant::now() + duration;
-        while !*stopped {
-            if self.is_stopping() {
-                return true;
-            }
+        while !self.is_stopping() {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return false;
             }
-            let (guard, _) = cvar.wait_timeout(stopped, remaining).unwrap_or_else(|e| e.into_inner());
-            stopped = guard;
+            guard = cvar.wait_timeout(guard, remaining).unwrap_or_else(|e| e.into_inner()).0;
         }
         true
     }

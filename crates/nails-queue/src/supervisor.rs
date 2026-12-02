@@ -354,7 +354,11 @@ pub(crate) fn register_process(kind: &str, name: &str, supervisor_id: Option<i64
     ensure_table()?;
     let now = nails::now();
     let pid = std::process::id() as i64;
-    let hostname = std::env::var("HOSTNAME").or_else(|_| std::env::var("HOST")).ok();
+    let hostname = hostname::get()
+        .ok()
+        .and_then(|s| s.into_string().ok())
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("HOSTNAME").or_else(|_| std::env::var("HOST")).ok());
     with_connection(|c| {
         c.query_row(
             "INSERT INTO nails_job_processes (kind, name, supervisor_id, pid, hostname, metadata, last_heartbeat_at, created_at)
