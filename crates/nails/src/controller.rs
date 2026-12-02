@@ -181,6 +181,8 @@ pub struct Request {
     pub headers: Vec<(String, String)>,
     /// `request.remote_ip`: the client's address, read through trusted proxies.
     pub remote_ip: String,
+    /// Whether the TCP peer is a trusted proxy, so `X-Forwarded-*` headers can be trusted.
+    pub(crate) trusted_proxy: bool,
 }
 
 /// `ActionDispatch::RemoteIp`: when the peer is a trusted proxy, the client
@@ -196,12 +198,19 @@ pub fn remote_ip(peer: IpAddr, forwarded_for: &str) -> String {
     forwarded.iter().rev().find(|ip| !trusted_proxy(**ip)).or(forwarded.first()).unwrap_or(&peer).to_canonical().to_string()
 }
 
-fn trusted_proxy(ip: IpAddr) -> bool {
+pub(crate) fn trusted_proxy(ip: IpAddr) -> bool {
     static EXTRA: OnceLock<Vec<IpAddr>> = OnceLock::new();
-    let extra = EXTRA.get_or_init(|| std::env::var("NAILS_TRUSTED_PROXIES").unwrap_or_default().split(',').filter_map(|ip| ip.trim().parse().ok()).collect());
-    match ip.to_canonical() {
-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || extra.contains(&ip),
-        IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00 || extra.contains(&ip),
+    let extra = EXTRA.get_or_init(|| {
+        std::env::var("NAILS_TRUSTED_PROXIES")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|ip| ip.trim().parse::<IpAddr>().ok().map(|ip| ip.to_canonical()))
+            .collect()
+    });
+    let canonical = ip.to_canonical();
+    match canonical {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || extra.contains(&canonical),
+        IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00 || extra.contains(&canonical),
     }
 }
 
@@ -214,18 +223,19 @@ impl Request {
         self.method == "GET" || self.method == "HEAD"
     }
 
-    /// `request.host`: `X-Forwarded-Host` or `Host`, without the port.
+    /// `request.host`: `X-Forwarded-Host` (from a trusted proxy) or `Host`, without the port.
     pub fn host(&self) -> Option<&str> {
         self.host_with_port().map(without_port)
     }
 
     fn host_with_port(&self) -> Option<&str> {
-        self.header("x-forwarded-host").or(self.header("host"))
+        let forwarded = self.trusted_proxy.then(|| self.header("x-forwarded-host")).flatten();
+        forwarded.or_else(|| self.header("host"))
     }
 
-    /// `request.ssl?`: the server speaks plain HTTP, so this trusts the proxy's `X-Forwarded-Proto`.
+    /// `request.ssl?`: the server speaks plain HTTP, so this trusts a trusted proxy's `X-Forwarded-Proto`.
     pub fn is_ssl(&self) -> bool {
-        self.header("x-forwarded-proto").and_then(|p| p.split(',').next()).is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
+        self.trusted_proxy && self.header("x-forwarded-proto").and_then(|p| p.split(',').next()).is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
     }
 
     /// `request.base_url`: protocol, host and port, as the client saw them through the proxy.
@@ -507,6 +517,21 @@ mod tests {
         assert_eq!(remote_ip(ip("127.0.0.1"), "1.1.1.1, 203.0.113.7"), "203.0.113.7", "only the rightmost untrusted hop counts");
         assert_eq!(remote_ip(ip("203.0.113.7"), "1.1.1.1"), "203.0.113.7", "a direct client can't spoof X-Forwarded-For");
         assert_eq!(remote_ip(ip("::ffff:10.0.0.2"), "fd00::1, 198.51.100.4"), "198.51.100.4");
+    }
+
+    #[test]
+    fn forwarded_host_and_proto_require_a_trusted_proxy() {
+        let headers =
+            vec![("host".into(), "app.internal:3000".into()), ("x-forwarded-host".into(), "example.com".into()), ("x-forwarded-proto".into(), "https".into())];
+        let direct = Request { headers: headers.clone(), trusted_proxy: false, ..Request::default() };
+        assert!(!direct.is_ssl());
+        assert_eq!(direct.host(), Some("app.internal"));
+        assert_eq!(direct.base_url(), "http://app.internal:3000");
+
+        let proxied = Request { headers, trusted_proxy: true, ..Request::default() };
+        assert!(proxied.is_ssl());
+        assert_eq!(proxied.host(), Some("example.com"));
+        assert_eq!(proxied.base_url(), "https://example.com");
     }
 
     #[test]

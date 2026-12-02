@@ -448,7 +448,7 @@ impl IntegrationTest {
         if !self.cookies.is_empty() {
             headers.push(("cookie".into(), self.cookie_header()));
         }
-        let request = Request { method: method.into(), path, query_string: query, headers, remote_ip: "127.0.0.1".into() };
+        let request = Request { method: method.into(), path, query_string: query, headers, remote_ip: "127.0.0.1".into(), trusted_proxy: true };
         let response = crate::app::dispatch(self.app.clone(), request, body);
         for (k, v) in &response.headers {
             if k == "set-cookie" {

@@ -436,6 +436,7 @@ async fn handle(State(app): State<Arc<AppState>>, ConnectInfo(addr): ConnectInfo
             addr.ip(),
             &parts.headers.get_all("x-forwarded-for").iter().filter_map(|v| v.to_str().ok()).collect::<Vec<_>>().join(","),
         ),
+        trusted_proxy: crate::controller::trusted_proxy(addr.ip()),
     };
 
     // Plain HTTP requests fall through to `dispatch`, which redirects them.
@@ -891,6 +892,7 @@ pub(crate) mod tests {
             query_string: "next=%2F".into(),
             headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             remote_ip: "127.0.0.1".into(),
+            trusted_proxy: true,
         }
     }
 
@@ -1089,12 +1091,24 @@ pub(crate) mod tests {
         let health = dispatch(app.clone(), Request { path: "/up".into(), ..request("GET", &[("host", "example.com")]) }, vec![]);
         assert_eq!(health.status, 200);
 
-        let https = dispatch(app, request("GET", &[("host", "example.com"), ("x-forwarded-proto", "https")]), vec![]);
+        let https = dispatch(app.clone(), request("GET", &[("host", "example.com"), ("x-forwarded-proto", "https")]), vec![]);
         assert_eq!(https.status, 200);
         assert_eq!(header(&https, "strict-transport-security").as_deref(), Some("max-age=63072000; includeSubDomains"));
         let cookies: Vec<_> = https.headers.iter().filter(|(k, _)| k == "set-cookie").map(|(_, v)| v).collect();
         assert_eq!(cookies.len(), 2);
         assert!(cookies.iter().all(|c| c.ends_with("; secure")));
+
+        let spoofed = dispatch(
+            app,
+            Request {
+                trusted_proxy: false,
+                remote_ip: "203.0.113.7".into(),
+                ..request("GET", &[("host", "example.com"), ("x-forwarded-host", "evil.com"), ("x-forwarded-proto", "https")])
+            },
+            vec![],
+        );
+        assert_eq!(spoofed.status, 301);
+        assert_eq!(header(&spoofed, "location").as_deref(), Some("https://example.com/login?next=%2F"));
     }
 
     #[test]
