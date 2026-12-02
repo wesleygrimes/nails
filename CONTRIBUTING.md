@@ -95,3 +95,17 @@ By contributing, you agree that your contributions are dual-licensed under
 the MIT and Apache 2.0 licenses, as described in the README.
 
 This project follows the [Code of Conduct](CODE_OF_CONDUCT.md).
+
+## Contributor credit
+
+We credit merged work in the [README](README.md#contributors) using
+[All Contributors](https://allcontributors.org). To credit someone, leave a
+comment on an issue or pull request, replacing `@username` with their GitHub handle.
+
+```text
+@all-contributors please add @username for code
+```
+
+Use the [emoji key](https://allcontributors.org/docs/en/emoji-key) to choose
+the contribution type, such as `doc` for documentation or `bug` for a bug
+report. The bot opens a pull request with the updated credits.

@@ -354,6 +354,26 @@ up, or open an issue for anything else you miss.
 See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, running the tests and how
 the code is laid out.
 
+## Contributors
+
+Thanks to everyone who has contributed to Nails. The [emoji key](https://allcontributors.org/docs/en/emoji-key) explains each contribution type.
+
+<!-- ALL-CONTRIBUTORS-LIST:START - Do not remove or modify this section -->
+<!-- prettier-ignore-start -->
+<!-- markdownlint-disable -->
+<table>
+  <tbody>
+    <tr>
+      <td align="center" valign="top" width="14.28%"><a href="https://github.com/wesleygrimes"><img src="https://avatars.githubusercontent.com/u/324308?size=100" width="100px" height="100px" alt="Wes Grimes"/><br /><sub><b>Wes Grimes</b></sub></a><br /><a href="https://github.com/wesleygrimes/nails/commits?author=wesleygrimes" title="Code">💻</a> <a href="https://github.com/wesleygrimes/nails/commits?author=wesleygrimes" title="Documentation">📖</a> <a href="#maintenance-wesleygrimes" title="Maintenance">🚧</a></td>
+    </tr>
+  </tbody>
+</table>
+
+<!-- markdownlint-restore -->
+<!-- prettier-ignore-end -->
+
+<!-- ALL-CONTRIBUTORS-LIST:END -->
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
