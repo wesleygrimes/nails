@@ -188,8 +188,17 @@ fn semaphore_expiry_and_id_fencing_prevents_over_increment() {
 
         let s1: i64 = with_connection(|c| c.query_row("SELECT semaphore_id FROM nails_jobs WHERE id = ?", &[j1_id.to_value()])).unwrap();
 
-        // Travel past 10s TTL and run maintenance: S1 expires & is deleted, j2 acquires new semaphore S2.
+        // Travel past 10s TTL: inline acquire must NOT delete expired semaphore before maintenance (Solid Queue parity).
         travel(Duration::from_secs(15), || {
+            let j3 =
+                SerialJob { key: "fence".into(), label: "j3_blocked".into(), limit: 1, discard_on_conflict: false, duration_secs: 10 }.perform_later().unwrap();
+            assert!(j3.is_enqueued());
+            let j3_id: i64 = j3.provider_job_id().unwrap().parse().unwrap();
+            let j3_sem: Option<i64> = with_connection(|c| c.query_row("SELECT semaphore_id FROM nails_jobs WHERE id = ?", &[j3_id.to_value()])).unwrap();
+            assert!(j3_sem.is_none(), "expired semaphore must remain blocked until maintain_concurrency runs");
+            with_connection(|c| c.execute("DELETE FROM nails_jobs WHERE id = ?", &[j3_id.to_value()])).unwrap();
+
+            // Now run maintenance: S1 expires & is deleted, j2 acquires new semaphore S2.
             assert_eq!(maintain_concurrency(100).unwrap(), 1);
             let s2: i64 = with_connection(|c| c.query_row("SELECT semaphore_id FROM nails_jobs WHERE id = ?", &[j2_id.to_value()])).unwrap();
             assert_ne!(s1, s2, "j2 must hold a fresh semaphore row after S1 expired");
@@ -278,4 +287,78 @@ fn perform_all_later_respects_concurrency_limits_and_discard() {
         assert!(ran.contains(&"ran:b2_block".to_string()));
         assert!(!ran.contains(&"ran:a2_drop".to_string()));
     });
+}
+
+#[derive(Serialize, Deserialize)]
+struct ContendedJob {
+    seq: usize,
+}
+
+static CONTENDED_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static CONTENDED_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static CONTENDED_DONE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+impl Job for ContendedJob {
+    fn concurrency(&self) -> Option<ConcurrencyLimit> {
+        Some(ConcurrencyLimit::new("shared_pool").limit(2).duration(Duration::from_secs(60)))
+    }
+
+    fn perform(&mut self, _ctx: &mut JobCtx) -> Result<()> {
+        let active = CONTENDED_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        CONTENDED_PEAK.fetch_max(active, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(15));
+        CONTENDED_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        CONTENDED_DONE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[test]
+fn multi_threaded_sqlite_concurrency_contention_has_no_busy_snapshot_or_lost_wakeups() {
+    use std::sync::atomic::Ordering;
+
+    let _g = lock_and_reset();
+    CONTENDED_ACTIVE.store(0, Ordering::SeqCst);
+    CONTENDED_PEAK.store(0, Ordering::SeqCst);
+    CONTENDED_DONE.store(0, Ordering::SeqCst);
+
+    let mut jobs = Jobs::default();
+    jobs.register::<ContendedJob>();
+    nails::jobs::install(jobs);
+
+    let sup = nails::jobs::spawn_supervisor(nails::jobs::SupervisorConfig {
+        workers: vec![nails::jobs::WorkerConfig {
+            queues: vec!["default".into()],
+            threads: 4,
+            poll_interval: Duration::from_millis(10),
+            shutdown_timeout: Duration::from_secs(5),
+        }],
+        run_scheduler: false,
+        ..Default::default()
+    })
+    .unwrap();
+
+    // 4 threads concurrently enqueuing 5 jobs each (= 20 total) against WAL SQLite
+    // while 4 worker threads claim, execute, release, and unblock simultaneously.
+    let mut producers = Vec::new();
+    for t in 0..4 {
+        producers.push(std::thread::spawn(move || {
+            for i in 0..5 {
+                ContendedJob { seq: t * 5 + i }.perform_later().expect("concurrent perform_later must not fail with SQLITE_BUSY_SNAPSHOT");
+            }
+        }));
+    }
+    for p in producers {
+        p.join().unwrap();
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while CONTENDED_DONE.load(Ordering::SeqCst) < 20 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    sup.shutdown();
+
+    assert_eq!(CONTENDED_DONE.load(Ordering::SeqCst), 20, "all 20 jobs must complete with zero lost wakeups");
+    assert!(CONTENDED_PEAK.load(Ordering::SeqCst) <= 2, "peak concurrency {} exceeded limit=2", CONTENDED_PEAK.load(Ordering::SeqCst));
 }

@@ -36,8 +36,8 @@ pub use concurrency::{ConcurrencyLimit, DEFAULT_CONCURRENCY_DURATION, OnConflict
 pub use continuation::{Advanceable, ContinuationConfig, ContinuationState, Step};
 pub use envelope::{Callback, EnqueueAfterCommit, EnqueueCtx, EnqueueResult, EnqueueStatus, EnqueuedJob, JobCtx, JobEnvelope, JobError, default_job_name};
 pub use ops::{
-    JobQuery, JobSnapshot, JobState, ProcessInfo, Queue, QueueStats, cancel_job, clear_failed_before, clear_finished_before, discard_failed, list_jobs,
-    list_processes, prune_dead_processes, queue_stats, retry_all_failed, retry_failed,
+    JobQuery, JobSnapshot, JobState, ProcessInfo, Queue, QueueStats, RetryOutcome, cancel_job, clear_failed_before, clear_finished_before, discard_failed,
+    list_jobs, list_processes, prune_dead_processes, queue_stats, retry_all_failed, retry_failed,
 };
 pub use recurring::{
     RecurringCommandJob, RecurringTask, RecurringTaskConfig, create_dynamic_task, delete_dynamic_task, enqueue_recurring_task, find_recurring_task,
@@ -49,7 +49,7 @@ pub use schedule::{Schedule, TimeZone};
 pub use supervisor::{DispatcherConfig, SchedulerConfig, SupervisorConfig, SupervisorHandle, run_supervisor, spawn_supervisor};
 
 pub(crate) use adapter::{
-    ClaimFilter, ensure_table, row_to_envelope, spawn_second_signal_exit, spawn_worker, wait_for_shutdown_signal, with_test_stopping, work_off_filtered,
+    ClaimFilter, ensure_table, row_to_envelope, spawn_second_signal_exit, wait_for_shutdown_signal, with_test_stopping, work_off_filtered,
 };
 
 /// A background job. Its struct fields are its typed arguments (serialized as JSON).

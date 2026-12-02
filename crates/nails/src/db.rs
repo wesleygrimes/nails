@@ -342,9 +342,12 @@ pub enum Dialect {
 /// `record::with_connection`).
 pub struct Connection {
     backend: Backend,
-    /// Open transactions: the outermost is `BEGIN` on Postgres, the rest
-    /// (and all of them on SQLite) are savepoints.
+    /// Open transactions: the outermost is `BEGIN` on Postgres (or `BEGIN IMMEDIATE`
+    /// on SQLite when opened via `begin_immediate`), and nested ones are savepoints.
     depth: std::cell::Cell<usize>,
+    /// True when the outermost SQLite transaction was opened with `BEGIN IMMEDIATE`
+    /// so `commit()`/`rollback()` close it with `COMMIT`/`ROLLBACK`.
+    immediate_root: std::cell::Cell<bool>,
 }
 
 enum Backend {
@@ -394,7 +397,11 @@ impl Connection {
         match config {
             Config::Sqlite(path) => Self::open_sqlite(path),
             #[cfg(feature = "postgres")]
-            Config::Postgres(conninfo) => Ok(Self { backend: Backend::Postgres(Box::new(postgres::Postgres::connect(conninfo)?)), depth: Default::default() }),
+            Config::Postgres(conninfo) => Ok(Self {
+                backend: Backend::Postgres(Box::new(postgres::Postgres::connect(conninfo)?)),
+                depth: Default::default(),
+                immediate_root: Default::default(),
+            }),
             #[cfg(not(feature = "postgres"))]
             Config::Postgres(_) => Err(Error::Other(
                 "config/database.yml uses PostgreSQL, but nails was built without it; add `features = [\"postgres\"]` to nails in Cargo.toml".into(),
@@ -416,7 +423,7 @@ impl Connection {
             conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;").map_err(sqlite_error)?;
             conn
         };
-        Ok(Self { backend: Backend::Sqlite(conn), depth: Default::default() })
+        Ok(Self { backend: Backend::Sqlite(conn), depth: Default::default(), immediate_root: Default::default() })
     }
 
     pub fn dialect(&self) -> Dialect {
@@ -480,27 +487,49 @@ impl Connection {
         let depth = self.depth.get();
         let sql = if depth == 0 && self.dialect() == Dialect::Postgres { "BEGIN".to_string() } else { format!("SAVEPOINT nails_{depth}") };
         self.execute_batch(&sql)?;
+        if depth == 0 {
+            self.immediate_root.set(false);
+        }
         self.depth.set(depth + 1);
         Ok(())
+    }
+
+    /// Opens a write-intent transaction: `BEGIN IMMEDIATE` at depth 0 on SQLite
+    /// (acquiring the WAL writer reservation up front under `busy_timeout`,
+    /// avoiding `SQLITE_BUSY_SNAPSHOT` on read-then-write sequences), or normal
+    /// `begin()` when nested or on Postgres.
+    pub(crate) fn begin_immediate(&self) -> Result<()> {
+        let depth = self.depth.get();
+        if depth == 0 && self.dialect() == Dialect::Sqlite {
+            self.execute_batch("BEGIN IMMEDIATE")?;
+            self.immediate_root.set(true);
+            self.depth.set(1);
+            return Ok(());
+        }
+        self.begin()
     }
 
     /// Commits the innermost open transaction.
     pub fn commit(&self) -> Result<()> {
         let depth = self.depth.get().checked_sub(1).ok_or_else(|| Error::Other("commit without an open transaction".into()))?;
+        let use_root_tx = depth == 0 && (self.dialect() == Dialect::Postgres || self.immediate_root.get());
         self.depth.set(depth);
-        let sql = if depth == 0 && self.dialect() == Dialect::Postgres { "COMMIT".to_string() } else { format!("RELEASE SAVEPOINT nails_{depth}") };
+        if depth == 0 {
+            self.immediate_root.set(false);
+        }
+        let sql = if use_root_tx { "COMMIT".to_string() } else { format!("RELEASE SAVEPOINT nails_{depth}") };
         self.execute_batch(&sql)
     }
 
     /// Rolls back the innermost open transaction.
     pub fn rollback(&self) -> Result<()> {
         let depth = self.depth.get().checked_sub(1).ok_or_else(|| Error::Other("rollback without an open transaction".into()))?;
+        let use_root_tx = depth == 0 && (self.dialect() == Dialect::Postgres || self.immediate_root.get());
         self.depth.set(depth);
-        let sql = if depth == 0 && self.dialect() == Dialect::Postgres {
-            "ROLLBACK".to_string()
-        } else {
-            format!("ROLLBACK TO SAVEPOINT nails_{depth}; RELEASE SAVEPOINT nails_{depth}")
-        };
+        if depth == 0 {
+            self.immediate_root.set(false);
+        }
+        let sql = if use_root_tx { "ROLLBACK".to_string() } else { format!("ROLLBACK TO SAVEPOINT nails_{depth}; RELEASE SAVEPOINT nails_{depth}") };
         self.execute_batch(&sql)
     }
 

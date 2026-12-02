@@ -398,24 +398,48 @@ fn test_postgres_active_job() {
     let after_commit: i64 = with_connection(|c| c.query_row("SELECT COUNT(*) FROM nails_jobs", &[])).unwrap();
     assert_eq!(after_commit, 1);
 
-    // 4. Solid Queue semaphores, batches, recurring dedupe, and queue pauses on Postgres.
+    // 4. Solid Queue semaphores, batches (including try_finish + callback), recurring dedupe, and queue pauses on Postgres.
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct PgSolidJob {
+        id: i64,
+        key: Option<String>,
+    }
+    impl nails::jobs::Job for PgSolidJob {
+        fn concurrency(&self) -> Option<nails::jobs::ConcurrencyLimit> {
+            self.key.as_ref().map(|k| nails::jobs::ConcurrencyLimit::new(k).limit(1))
+        }
+        fn perform(&mut self, _ctx: &mut nails::jobs::JobCtx) -> Result<()> {
+            Ok(())
+        }
+    }
+    let mut pg_sq_jobs = nails::jobs::Jobs::default();
+    pg_sq_jobs.register::<PgWorkJob>().register::<PgSolidJob>();
+    nails::jobs::install(pg_sq_jobs);
+
     with_connection(|c| c.execute("DELETE FROM nails_jobs", &[])).unwrap();
     let batch = nails::jobs::Batch::builder()
         .description("pg batch")
         .metadata(serde_json::json!({ "env": "pg" }))
+        .on_finish(PgSolidJob { id: 299, key: None })
+        .unwrap()
         .enqueue(|_| {
-            PgWorkJob { id: 201 }.perform_later()?;
+            PgSolidJob { id: 201, key: Some("pg-lock".into()) }.perform_later()?;
+            PgSolidJob { id: 202, key: Some("pg-lock".into()) }.perform_later()?;
             Ok(())
         })
         .unwrap();
-    assert_eq!(batch.progress().unwrap().total, 1);
+    assert_eq!(batch.progress().unwrap().total, 2);
 
     nails::jobs::Queue::pause("default").unwrap();
     assert_eq!(nails::jobs::work_off().unwrap(), 0, "paused queue must skip claiming on Postgres");
     nails::jobs::Queue::resume("default").unwrap();
 
-    // Clear barrier by spawning a fresh registered job without barrier wait.
-    let task_cfg = nails::jobs::RecurringTaskConfig::for_job("pg_tick", "every 5 minutes", &PgWorkJob { id: 300 }).unwrap();
+    // Work off both concurrency-limited batch jobs (exercising FOR UPDATE, release, SKIP LOCKED unblock_one,
+    // and try_finish READ COMMITTED second-statement check + on_finish callback).
+    assert_eq!(nails::jobs::work_off().unwrap(), 3);
+    assert_eq!(batch.reload().unwrap().status(), nails::jobs::BatchStatus::Completed);
+
+    let task_cfg = nails::jobs::RecurringTaskConfig::for_job("pg_tick", "every 5 minutes", &PgSolidJob { id: 300, key: None }).unwrap();
     let persisted = nails::jobs::sync_static_tasks(&[task_cfg]).unwrap();
     let run_at = nails::now();
     assert!(nails::jobs::enqueue_recurring_task(&persisted[0], run_at).unwrap());

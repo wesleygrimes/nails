@@ -15,13 +15,13 @@ use crate::DateTime;
 use crate::db::{Connection, Dialect, ToValue, Value};
 use crate::error::{Error, Result};
 use crate::jobs::batch;
-use crate::jobs::concurrency::{self, OnConflict};
+use crate::jobs::concurrency::{self, ConcurrencyParams, OnConflict, SlotResolution};
 use crate::jobs::continuation::ContinuationState;
 use crate::jobs::envelope::{EnqueueResult, JobEnvelope, JobError, StoppingFn};
 use crate::jobs::ops;
 use crate::jobs::registry::{ExecutionOutcome, execute_envelope};
 use crate::jobs::supervisor::{DEFAULT_PROCESS_ALIVE_THRESHOLD, ResolvedQueues, resolve_queues};
-use crate::record::{transaction, with_connection};
+use crate::record::{with_connection, write_transaction};
 
 /// Object-safe backend interface for enqueuing jobs (`ActiveJob::QueueAdapters::AbstractAdapter`).
 pub trait QueueAdapter: Send + Sync + 'static {
@@ -179,7 +179,7 @@ impl QueueAdapter for DatabaseAdapter {
             Ok(results.into_iter().map(|r| r.expect("filled result slot")).collect())
         };
 
-        if needs_tx { transaction(run) } else { run() }
+        if needs_tx { write_transaction(run) } else { run() }
     }
 
     fn enqueue_after_transaction_commit_default(&self) -> bool {
@@ -501,21 +501,13 @@ fn insert_single_job(job: &JobEnvelope, at: DateTime) -> Result<EnqueueResult> {
     if let Some(key) = &job.concurrency_key
         && due_now
     {
-        let limit = job.concurrency_limit.unwrap_or(1).max(1);
-        let dur_secs = job.concurrency_duration_secs.unwrap_or(180).max(1);
-        let dur = Duration::from_secs(dur_secs);
-        let on_conflict = job.concurrency_on_conflict.unwrap_or_default();
+        let params = ConcurrencyParams::from_envelope(job);
 
-        return transaction(|| {
-            let (sem_id, blocked_until) = match concurrency::acquire_semaphore(key, limit, dur)? {
-                Some(id) => (Some(id), None),
-                None => {
-                    if on_conflict == OnConflict::Discard {
-                        return Ok(EnqueueResult::Discarded);
-                    }
-                    let until = now + TimeDelta::from_std(dur).unwrap_or_else(|_| TimeDelta::seconds(180));
-                    (None, Some(until))
-                }
+        return write_transaction(|| {
+            let (sem_id, blocked_until) = match concurrency::resolve_slot(key, params, now)? {
+                SlotResolution::Acquired(id) => (Some(id), None),
+                SlotResolution::Blocked(until) => (None, Some(until)),
+                SlotResolution::Discard => return Ok(EnqueueResult::Discarded),
             };
             let id = insert_row(job, at, sem_id, blocked_until)?;
             if let Some(bid) = job.batch_id {
@@ -526,7 +518,7 @@ fn insert_single_job(job: &JobEnvelope, at: DateTime) -> Result<EnqueueResult> {
     }
 
     if let Some(bid) = job.batch_id {
-        return transaction(|| {
+        return write_transaction(|| {
             let id = insert_row(job, at, None, None)?;
             batch::attach_jobs(bid, &[id])?;
             Ok(EnqueueResult::Enqueued(Some(id.to_string())))
@@ -754,32 +746,34 @@ fn claim_next_filtered(filter: &ClaimFilter<'_>) -> Result<Option<Claimed>> {
         };
 
         // If a future-scheduled or retried concurrency-limited job just became due,
-        // acquire its semaphore now (or transition it to blocked / discarded).
+        // resolve its semaphore slot AND persist the transition (acquire / block /
+        // discard) in a single write transaction so a releasing holder cannot race
+        // between a failed acquire and setting `blocked_until`.
         if let Some(key) = claimed.envelope.concurrency_key.clone()
             && claimed.semaphore_id.is_none()
         {
-            let limit = claimed.envelope.concurrency_limit.unwrap_or(1).max(1);
-            let dur_secs = claimed.envelope.concurrency_duration_secs.unwrap_or(180).max(1);
-            let dur = Duration::from_secs(dur_secs);
-            let on_conflict = claimed.envelope.concurrency_on_conflict.unwrap_or_default();
+            let params = ConcurrencyParams::from_envelope(&claimed.envelope);
+            enum ClaimSlotOutcome {
+                Ready(i64),
+                Skip(Option<i64>),
+            }
 
-            match concurrency::acquire_semaphore(&key, limit, dur)? {
-                Some(sem_id) => {
-                    let updated = with_connection(|c| {
-                        c.execute(
-                            "UPDATE nails_jobs SET semaphore_id = ? WHERE id = ? AND claim_generation = ?",
-                            &[sem_id.to_value(), claimed.id.to_value(), claimed.claim_generation.to_value()],
-                        )
-                    })?;
-                    if updated == 0 {
-                        let _ = concurrency::release_semaphore(sem_id, limit, dur);
-                        continue;
+            let step = write_transaction(|| -> Result<ClaimSlotOutcome> {
+                match concurrency::resolve_slot(&key, params, now)? {
+                    SlotResolution::Acquired(sem_id) => {
+                        let updated = with_connection(|c| {
+                            c.execute(
+                                "UPDATE nails_jobs SET semaphore_id = ? WHERE id = ? AND claim_generation = ?",
+                                &[sem_id.to_value(), claimed.id.to_value(), claimed.claim_generation.to_value()],
+                            )
+                        })?;
+                        if updated == 0 {
+                            let _ = concurrency::release_semaphore(sem_id, params.limit, params.duration);
+                            return Ok(ClaimSlotOutcome::Skip(None));
+                        }
+                        Ok(ClaimSlotOutcome::Ready(sem_id))
                     }
-                    claimed.semaphore_id = Some(sem_id);
-                    return Ok(Some(claimed));
-                }
-                None => {
-                    if on_conflict == OnConflict::Discard {
+                    SlotResolution::Discard => {
                         let updated = with_connection(|c| {
                             c.execute(
                                 "UPDATE nails_jobs
@@ -791,11 +785,13 @@ fn claim_next_filtered(filter: &ClaimFilter<'_>) -> Result<Option<Claimed>> {
                         if updated > 0
                             && let Some(bid) = claimed.envelope.batch_id
                         {
-                            batch::on_job_resolved(claimed.id, bid);
+                            batch::delete_execution(claimed.id)?;
+                            return Ok(ClaimSlotOutcome::Skip(Some(bid)));
                         }
-                    } else {
-                        let until = now + TimeDelta::from_std(dur).unwrap_or_else(|_| TimeDelta::seconds(180));
-                        let _ = with_connection(|c| {
+                        Ok(ClaimSlotOutcome::Skip(None))
+                    }
+                    SlotResolution::Blocked(until) => {
+                        with_connection(|c| {
                             c.execute(
                                 "UPDATE nails_jobs
                                  SET claimed_at = NULL, process_id = NULL, blocked_until = ?
@@ -803,6 +799,19 @@ fn claim_next_filtered(filter: &ClaimFilter<'_>) -> Result<Option<Claimed>> {
                                 &[until.to_value(), claimed.id.to_value(), claimed.claim_generation.to_value()],
                             )
                         })?;
+                        Ok(ClaimSlotOutcome::Skip(None))
+                    }
+                }
+            })?;
+
+            match step {
+                ClaimSlotOutcome::Ready(sem_id) => {
+                    claimed.semaphore_id = Some(sem_id);
+                    return Ok(Some(claimed));
+                }
+                ClaimSlotOutcome::Skip(maybe_bid) => {
+                    if let Some(bid) = maybe_bid {
+                        batch::try_finish_logged(bid);
                     }
                     continue;
                 }
@@ -888,8 +897,7 @@ fn run_claimed(claimed: Claimed, worker_stopping: Option<Arc<AtomicBool>>) -> Re
     let generation = claimed.claim_generation;
     let semaphore_id = claimed.semaphore_id;
     let concurrency_key = claimed.envelope.concurrency_key.clone();
-    let concurrency_limit = claimed.envelope.concurrency_limit.unwrap_or(1).max(1);
-    let concurrency_duration = Duration::from_secs(claimed.envelope.concurrency_duration_secs.unwrap_or(180).max(1));
+    let concurrency_params = ConcurrencyParams::from_envelope(&claimed.envelope);
     let batch_id = claimed.envelope.batch_id;
 
     let claim_lost = Arc::new(AtomicBool::new(false));
@@ -919,99 +927,118 @@ fn run_claimed(claimed: Claimed, worker_stopping: Option<Arc<AtomicBool>>) -> Re
     };
 
     let now = crate::now();
-    let (updated, is_terminal, failed_err) = match outcome {
-        ExecutionOutcome::Finished { scrub_arguments, metadata } => {
-            let meta = serde_json::to_string(&metadata).unwrap_or_else(|_| "{}".into());
-            let sql = if scrub_arguments {
-                "UPDATE nails_jobs SET finished_at = ?, attempts = attempts + 1, metadata = ?, semaphore_id = NULL, process_id = NULL, arguments = '{}' WHERE id = ? AND claim_generation = ?"
-            } else {
-                "UPDATE nails_jobs SET finished_at = ?, attempts = attempts + 1, metadata = ?, semaphore_id = NULL, process_id = NULL WHERE id = ? AND claim_generation = ?"
-            };
-            let updated = with_connection(|c| c.execute(sql, &[now.to_value(), meta.to_value(), id.to_value(), generation.to_value()]))?;
-            if updated == 0 {
-                crate::log(format!("[NailsQueue] Skipped finishing job {id}: claim generation {generation} was superseded"));
+    // Commit the fenced job transition, semaphore slot release, and batch execution
+    // removal atomically in one transaction so crashes or manual retries cannot leak
+    // capacity or delete a newly-retried job's batch tracking row.
+    let (updated, is_terminal, released_semaphore, failed_err) = write_transaction(|| -> Result<(usize, bool, bool, Option<String>)> {
+        let (updated, is_terminal, failed_err) = match &outcome {
+            ExecutionOutcome::Finished { scrub_arguments, metadata } => {
+                let meta = serde_json::to_string(metadata).unwrap_or_else(|_| "{}".into());
+                let sql = if *scrub_arguments {
+                    "UPDATE nails_jobs SET finished_at = ?, attempts = attempts + 1, metadata = ?, semaphore_id = NULL, process_id = NULL, arguments = '{}' WHERE id = ? AND claim_generation = ?"
+                } else {
+                    "UPDATE nails_jobs SET finished_at = ?, attempts = attempts + 1, metadata = ?, semaphore_id = NULL, process_id = NULL WHERE id = ? AND claim_generation = ?"
+                };
+                let updated = with_connection(|c| c.execute(sql, &[now.to_value(), meta.to_value(), id.to_value(), generation.to_value()]))?;
+                if updated == 0 {
+                    crate::log(format!("[NailsQueue] Skipped finishing job {id}: claim generation {generation} was superseded"));
+                }
+                (updated, true, None)
             }
-            (updated, true, None)
-        }
-        ExecutionOutcome::Discarded { error, metadata } => {
-            let meta = serde_json::to_string(&metadata).unwrap_or_else(|_| "{}".into());
-            let updated = with_connection(|c| {
-                c.execute(
-                    "UPDATE nails_jobs SET finished_at = ?, attempts = attempts + 1, metadata = ?, semaphore_id = NULL, process_id = NULL, last_error = ? WHERE id = ? AND claim_generation = ?",
-                    &[now.to_value(), meta.to_value(), error.to_value(), id.to_value(), generation.to_value()],
-                )
-            })?;
-            if updated == 0 {
-                crate::log(format!("[NailsQueue] Skipped discarding job {id}: claim generation {generation} was superseded"));
+            ExecutionOutcome::Discarded { error, metadata } => {
+                let meta = serde_json::to_string(metadata).unwrap_or_else(|_| "{}".into());
+                let updated = with_connection(|c| {
+                    c.execute(
+                        "UPDATE nails_jobs SET finished_at = ?, attempts = attempts + 1, metadata = ?, semaphore_id = NULL, process_id = NULL, last_error = ? WHERE id = ? AND claim_generation = ?",
+                        &[now.to_value(), meta.to_value(), error.to_value(), id.to_value(), generation.to_value()],
+                    )
+                })?;
+                if updated == 0 {
+                    crate::log(format!("[NailsQueue] Skipped discarding job {id}: claim generation {generation} was superseded"));
+                }
+                (updated, true, None)
             }
-            (updated, true, None)
-        }
-        ExecutionOutcome::Rescheduled { envelope, scheduled_at, last_error, .. } => {
-            let args = envelope.arguments.to_string();
-            let exc = serde_json::to_string(&envelope.exception_executions).unwrap_or_else(|_| "{}".into());
-            let cont = envelope.continuation.as_ref().and_then(|c| serde_json::to_string(c).ok());
-            let meta = serde_json::to_string(&envelope.metadata).unwrap_or_else(|_| "{}".into());
-            let updated = with_connection(|c| {
-                c.execute(
-                    "UPDATE nails_jobs
-                     SET claimed_at = NULL,
-                         process_id = NULL,
-                         semaphore_id = NULL,
-                         queue = ?,
-                         priority = ?,
-                         arguments = ?,
-                         attempts = ?,
-                         exception_executions = ?,
-                         continuation = ?,
-                         resumptions = ?,
-                         metadata = ?,
-                         scheduled_at = ?,
-                         last_error = ?
-                     WHERE id = ? AND claim_generation = ?",
-                    &[
-                        envelope.queue_name.to_value(),
-                        envelope.priority.to_value(),
-                        args.to_value(),
-                        envelope.executions.to_value(),
-                        exc.to_value(),
-                        cont.to_value(),
-                        envelope.resumptions.to_value(),
-                        meta.to_value(),
-                        scheduled_at.to_value(),
-                        last_error.to_value(),
-                        id.to_value(),
-                        generation.to_value(),
-                    ],
-                )
-            })?;
-            if updated == 0 {
-                crate::log(format!("[NailsQueue] Skipped rescheduling job {id}: claim generation {generation} was superseded"));
+            ExecutionOutcome::Rescheduled { envelope, scheduled_at, last_error, .. } => {
+                let args = envelope.arguments.to_string();
+                let exc = serde_json::to_string(&envelope.exception_executions).unwrap_or_else(|_| "{}".into());
+                let cont = envelope.continuation.as_ref().and_then(|c| serde_json::to_string(c).ok());
+                let meta = serde_json::to_string(&envelope.metadata).unwrap_or_else(|_| "{}".into());
+                let updated = with_connection(|c| {
+                    c.execute(
+                        "UPDATE nails_jobs
+                         SET claimed_at = NULL,
+                             process_id = NULL,
+                             semaphore_id = NULL,
+                             queue = ?,
+                             priority = ?,
+                             arguments = ?,
+                             attempts = ?,
+                             exception_executions = ?,
+                             continuation = ?,
+                             resumptions = ?,
+                             metadata = ?,
+                             scheduled_at = ?,
+                             last_error = ?
+                         WHERE id = ? AND claim_generation = ?",
+                        &[
+                            envelope.queue_name.to_value(),
+                            envelope.priority.to_value(),
+                            args.to_value(),
+                            envelope.executions.to_value(),
+                            exc.to_value(),
+                            cont.to_value(),
+                            envelope.resumptions.to_value(),
+                            meta.to_value(),
+                            scheduled_at.to_value(),
+                            last_error.to_value(),
+                            id.to_value(),
+                            generation.to_value(),
+                        ],
+                    )
+                })?;
+                if updated == 0 {
+                    crate::log(format!("[NailsQueue] Skipped rescheduling job {id}: claim generation {generation} was superseded"));
+                }
+                (updated, false, None)
             }
-            (updated, false, None)
-        }
-        ExecutionOutcome::Failed { error, metadata } => {
-            let meta = serde_json::to_string(&metadata).unwrap_or_else(|_| "{}".into());
-            let updated = with_connection(|c| {
-                c.execute(
-                    "UPDATE nails_jobs SET failed_at = ?, attempts = attempts + 1, metadata = ?, semaphore_id = NULL, process_id = NULL, last_error = ? WHERE id = ? AND claim_generation = ?",
-                    &[now.to_value(), meta.to_value(), error.to_value(), id.to_value(), generation.to_value()],
-                )
-            })?;
-            if updated == 0 {
-                crate::log(format!("[NailsQueue] Skipped failing job {id}: claim generation {generation} was superseded"));
-                (0, true, None)
-            } else {
-                (updated, true, Some(error))
+            ExecutionOutcome::Failed { error, metadata } => {
+                let meta = serde_json::to_string(metadata).unwrap_or_else(|_| "{}".into());
+                let updated = with_connection(|c| {
+                    c.execute(
+                        "UPDATE nails_jobs SET failed_at = ?, attempts = attempts + 1, metadata = ?, semaphore_id = NULL, process_id = NULL, last_error = ? WHERE id = ? AND claim_generation = ?",
+                        &[now.to_value(), meta.to_value(), error.to_value(), id.to_value(), generation.to_value()],
+                    )
+                })?;
+                if updated == 0 {
+                    crate::log(format!("[NailsQueue] Skipped failing job {id}: claim generation {generation} was superseded"));
+                    (0, true, None)
+                } else {
+                    (updated, true, Some(error.clone()))
+                }
+            }
+        };
+
+        let mut released = false;
+        if updated > 0 {
+            if let Some(sem_id) = semaphore_id {
+                released = concurrency::release_semaphore(sem_id, concurrency_params.limit, concurrency_params.duration)?;
+            }
+            if is_terminal && batch_id.is_some() {
+                batch::delete_execution(id)?;
             }
         }
-    };
+        Ok((updated, is_terminal, released, failed_err))
+    })?;
 
     if updated > 0 {
-        if let (Some(key), Some(sem_id)) = (concurrency_key.as_deref(), semaphore_id) {
-            let _ = concurrency::release_and_unblock(key, sem_id, concurrency_limit, concurrency_duration);
+        if released_semaphore
+            && let Some(key) = concurrency_key.as_deref()
+            && let Err(e) = concurrency::unblock_one(key)
+        {
+            crate::log(format!("[NailsQueue] Failed to unblock next job for concurrency key '{key}': {e}"));
         }
         if is_terminal && let Some(bid) = batch_id {
-            batch::on_job_resolved(id, bid);
+            batch::try_finish_logged(bid);
         }
     }
 
@@ -1208,10 +1235,6 @@ pub(crate) fn spawn_worker_for_process(config: WorkerConfig, process_id: Option<
         threads.push(Some(handle));
     }
     WorkerHandle { stopping, threads, done_rx, shutdown_timeout: config.shutdown_timeout }
-}
-
-pub(crate) fn spawn_worker() -> WorkerHandle {
-    spawn_worker_with(WorkerConfig::default())
 }
 
 /// Spawns a lightweight signal watcher during graceful shutdown drain so a

@@ -110,10 +110,25 @@ thread_local! {
 /// failure inside an inner block only rolls back that block. A panic rolls
 /// back too, so the thread's connection isn't left mid-transaction.
 pub fn transaction<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    transaction_inner(false, f)
+}
+
+/// Like [`transaction`], but starts an outermost SQLite transaction with
+/// `BEGIN IMMEDIATE` so concurrent read-then-write sequences wait on
+/// `busy_timeout` instead of failing with `SQLITE_BUSY_SNAPSHOT`.
+pub(crate) fn write_transaction<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    transaction_inner(true, f)
+}
+
+fn transaction_inner<T>(immediate: bool, f: impl FnOnce() -> Result<T>) -> Result<T> {
     let started = Instant::now();
     let outermost = with_connection(|c| {
         let outermost = c.transaction_depth() == 0;
-        c.begin()?;
+        if immediate {
+            c.begin_immediate()?;
+        } else {
+            c.begin()?;
+        }
         Ok(outermost)
     })?;
     if outermost {

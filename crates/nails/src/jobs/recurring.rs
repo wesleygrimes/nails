@@ -15,9 +15,9 @@ use crate::error::{Error, Result};
 use crate::jobs::Job;
 use crate::jobs::adapter::ensure_table;
 use crate::jobs::envelope::{EnqueueStatus, JobCtx};
-use crate::jobs::registry::current_registry;
+use crate::jobs::registry::{current_registry, without_after_commit_deferral};
 use crate::jobs::schedule::{Schedule, duration_until};
-use crate::record::{transaction, with_connection};
+use crate::record::{transaction, with_connection, write_transaction};
 
 /// Built-in job that runs named Rust commands registered with
 /// [`crate::jobs::Jobs::register_command`], replacing Solid Queue's `eval`-based
@@ -169,7 +169,9 @@ pub fn load_recurring_config(path: &Path, env: &str) -> Result<Vec<RecurringTask
         let Some(key) = k.as_str() else { continue };
         let Some(cfg) = v.as_mapping() else { continue };
         let get_str = |name: &str| cfg.get(serde_yaml::Value::String(name.into())).and_then(serde_yaml::Value::as_str).map(str::to_string);
-        let Some(schedule) = get_str("schedule") else { continue };
+        let Some(schedule) = get_str("schedule") else {
+            return Err(Error::Other(format!("recurring task '{key}' in {} is missing required 'schedule' key", path.display())));
+        };
         let class_name = get_str("class");
         let command = get_str("command");
         let queue_name = get_str("queue").filter(|s| !s.is_empty());
@@ -349,21 +351,23 @@ pub fn enqueue_recurring_task(task: &RecurringTask, run_at: DateTime) -> Result<
     ensure_table()?;
     let now = crate::now();
 
-    let result = transaction(|| {
-        let enqueued = if let Some(class_name) = &task.class_name {
-            current_registry().enqueue_from_json(class_name, task.arguments.clone(), task.queue_name.clone(), task.priority)?
-        } else if let Some(cmd) = &task.command {
-            let mut builder = RecurringCommandJob { command: cmd.clone() }.set();
-            if let Some(q) = &task.queue_name {
-                builder = builder.queue(q.clone());
+    let result = write_transaction(|| {
+        let enqueued = without_after_commit_deferral(|| {
+            if let Some(class_name) = &task.class_name {
+                current_registry().enqueue_from_json(class_name, task.arguments.clone(), task.queue_name.clone(), task.priority)
+            } else if let Some(cmd) = &task.command {
+                let mut builder = RecurringCommandJob { command: cmd.clone() }.set();
+                if let Some(q) = &task.queue_name {
+                    builder = builder.queue(q.clone());
+                }
+                if let Some(p) = task.priority {
+                    builder = builder.priority(p);
+                }
+                builder.perform_later()
+            } else {
+                Err(Error::Other(format!("recurring task '{}' has neither class nor command", task.key)))
             }
-            if let Some(p) = task.priority {
-                builder = builder.priority(p);
-            }
-            builder.perform_later()?
-        } else {
-            return Err(Error::Other(format!("recurring task '{}' has neither class nor command", task.key)));
-        };
+        })?;
 
         let EnqueueStatus::Enqueued { provider_job_id } = enqueued.status else {
             return Ok(false);
@@ -450,13 +454,23 @@ pub(crate) fn scheduler_loop(static_tasks: Vec<RecurringTaskConfig>, dynamic_tas
         let now = crate::now();
         for task in tasks {
             active_ids.push(task.id);
-            let needs_insert = match map.get(&task.id) {
-                Some((existing, _, _)) => existing.schedule != task.schedule,
-                None => true,
-            };
-            if needs_insert && let Ok(sched) = Schedule::parse(&task.schedule, default_tz.as_deref()) {
-                let next = sched.next_after(now);
-                map.insert(task.id, (task, sched, next));
+            match map.get_mut(&task.id) {
+                Some((existing, sched, next)) => {
+                    if existing.schedule != task.schedule
+                        && let Ok(new_sched) = Schedule::parse(&task.schedule, default_tz.as_deref())
+                    {
+                        *next = new_sched.next_after(now);
+                        *sched = new_sched;
+                    }
+                    // Always refresh payload fields (arguments, queue, priority, class/command).
+                    *existing = task;
+                }
+                None => {
+                    if let Ok(sched) = Schedule::parse(&task.schedule, default_tz.as_deref()) {
+                        let next = sched.next_after(now);
+                        map.insert(task.id, (task, sched, next));
+                    }
+                }
             }
         }
         map.retain(|id, _| active_ids.contains(id));

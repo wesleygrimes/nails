@@ -13,8 +13,8 @@ use crate::db::{Dialect, Row, ToValue, Value};
 use crate::error::Result;
 use crate::jobs::adapter::ensure_table;
 use crate::jobs::batch;
-use crate::jobs::concurrency::{self, OnConflict};
-use crate::record::{transaction, with_connection};
+use crate::jobs::concurrency::{self, ConcurrencyParams, SlotResolution};
+use crate::record::{with_connection, write_transaction};
 
 // ---------------------------------------------------------------------------
 // Queue pause / resume / stats (`SolidQueue::Queue` & `SolidQueue::Pause`)
@@ -95,15 +95,22 @@ impl Queue {
         Ok(oldest.map(|t| (now - t).num_seconds().max(0) as u64).unwrap_or(0))
     }
 
-    /// Cancels all pending/ready/blocked jobs in `queue_name`, releasing held
-    /// semaphores and advancing any owning batches.
+    /// Cancels all ready (due, unblocked, unclaimed) jobs in `queue_name`, releasing
+    /// held semaphores and advancing any owning batches (`SolidQueue::Queue#clear`).
+    /// Future-scheduled, retrying, and blocked jobs are preserved.
     pub fn clear(queue_name: &str) -> Result<usize> {
         ensure_table()?;
+        let now = crate::now();
         let ids: Vec<i64> = with_connection(|c| {
-            c.query("SELECT id FROM nails_jobs WHERE queue = ? AND finished_at IS NULL AND failed_at IS NULL AND claimed_at IS NULL", &[queue_name.to_value()])?
-                .iter()
-                .map(|r| r.get_index(0))
-                .collect()
+            c.query(
+                "SELECT id FROM nails_jobs
+                 WHERE queue = ? AND finished_at IS NULL AND failed_at IS NULL
+                   AND claimed_at IS NULL AND blocked_until IS NULL AND scheduled_at <= ?",
+                &[queue_name.to_value(), now.to_value()],
+            )?
+            .iter()
+            .map(|r| r.get_index(0))
+            .collect()
         })?;
         let mut count = 0usize;
         for id in ids {
@@ -119,6 +126,23 @@ impl Queue {
 // Failed & pending job management
 // ---------------------------------------------------------------------------
 
+/// Result of calling [`retry_failed`] on a job row ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryOutcome {
+    /// The failed job was reset and requeued (ready or blocked on concurrency).
+    Retried,
+    /// The failed job hit `OnConflict::Discard` and was marked finished.
+    Discarded,
+    /// No failed job with that ID was found.
+    NotFailed,
+}
+
+impl RetryOutcome {
+    pub fn is_retried(self) -> bool {
+        self == RetryOutcome::Retried
+    }
+}
+
 struct RetryFailedRow {
     concurrency_key: Option<String>,
     concurrency_limit: Option<i64>,
@@ -130,10 +154,10 @@ struct RetryFailedRow {
 /// Retries a single failed job (`SolidQueue::FailedExecution#retry`), resetting
 /// execution/retry counters, re-acquiring concurrency locks if needed, and
 /// re-attaching it to an unfinished batch without double-counting `total_jobs`.
-pub fn retry_failed(job_id: i64) -> Result<bool> {
+pub fn retry_failed(job_id: i64) -> Result<RetryOutcome> {
     ensure_table()?;
     let now = crate::now();
-    transaction(|| {
+    write_transaction(|| {
         let info: Option<RetryFailedRow> = with_connection(|c| {
             let lock = if c.dialect() == Dialect::Postgres { " FOR UPDATE" } else { "" };
             let rows = c.query(
@@ -164,27 +188,22 @@ pub fn retry_failed(job_id: i64) -> Result<bool> {
             batch_id,
         }) = info
         else {
-            return Ok(false);
+            return Ok(RetryOutcome::NotFailed);
         };
 
+        let params = ConcurrencyParams::from_db_parts(climit, cdur, cconflict.as_deref());
         let (sem_id, blocked_until) = if let Some(key) = &ckey {
-            let limit = climit.unwrap_or(1).max(1) as u32;
-            let dur = Duration::from_secs(cdur.unwrap_or(180).max(1) as u64);
-            match concurrency::acquire_semaphore(key, limit, dur)? {
-                Some(id) => (Some(id), None),
-                None => {
-                    if OnConflict::parse(cconflict.as_deref()) == OnConflict::Discard {
-                        // Conflict-discarded on manual retry: mark finished rather than stuck failed.
-                        with_connection(|c| {
-                            c.execute(
-                                "UPDATE nails_jobs SET failed_at = NULL, finished_at = ?, last_error = 'discarded due to concurrency conflict' WHERE id = ?",
-                                &[now.to_value(), job_id.to_value()],
-                            )
-                        })?;
-                        return Ok(false);
-                    }
-                    let until = now + TimeDelta::from_std(dur).unwrap_or_else(|_| TimeDelta::seconds(180));
-                    (None, Some(until))
+            match concurrency::resolve_slot(key, params, now)? {
+                SlotResolution::Acquired(id) => (Some(id), None),
+                SlotResolution::Blocked(until) => (None, Some(until)),
+                SlotResolution::Discard => {
+                    with_connection(|c| {
+                        c.execute(
+                            "UPDATE nails_jobs SET failed_at = NULL, finished_at = ?, last_error = 'discarded due to concurrency conflict' WHERE id = ?",
+                            &[now.to_value(), job_id.to_value()],
+                        )
+                    })?;
+                    return Ok(RetryOutcome::Discarded);
                 }
             }
         } else {
@@ -210,17 +229,15 @@ pub fn retry_failed(job_id: i64) -> Result<bool> {
 
         if updated == 0 {
             if let Some(sid) = sem_id {
-                let limit = climit.unwrap_or(1).max(1) as u32;
-                let dur = Duration::from_secs(cdur.unwrap_or(180).max(1) as u64);
-                let _ = concurrency::release_semaphore(sid, limit, dur);
+                let _ = concurrency::release_semaphore(sid, params.limit, params.duration);
             }
-            return Ok(false);
+            return Ok(RetryOutcome::NotFailed);
         }
 
         if let Some(bid) = batch_id {
             batch::reattach_retried_job(bid, job_id)?;
         }
-        Ok(true)
+        Ok(RetryOutcome::Retried)
     })
 }
 
@@ -241,7 +258,7 @@ pub fn retry_all_failed(queue: Option<&str>, class_name: Option<&str>) -> Result
     let ids: Vec<i64> = with_connection(|c| c.query(&sql, &binds)?.iter().map(|r| r.get_index(0)).collect())?;
     let mut retried = 0usize;
     for id in ids {
-        if retry_failed(id)? {
+        if retry_failed(id)?.is_retried() {
             retried += 1;
         }
     }
@@ -251,22 +268,28 @@ pub fn retry_all_failed(queue: Option<&str>, class_name: Option<&str>) -> Result
 /// Permanently deletes a failed job, cleaning up any stale batch tracking row.
 pub fn discard_failed(job_id: i64) -> Result<bool> {
     ensure_table()?;
-    let deleted: Option<Option<i64>> = with_connection(|c| {
-        let rows = c.query("DELETE FROM nails_jobs WHERE id = ? AND failed_at IS NOT NULL RETURNING batch_id", &[job_id.to_value()])?;
-        match rows.first() {
-            Some(r) => Ok(Some(r.get("batch_id")?)),
-            None => Ok(None),
+    let (deleted, batch_id) = write_transaction(|| -> Result<(bool, Option<i64>)> {
+        let deleted: Option<Option<i64>> = with_connection(|c| {
+            let rows = c.query("DELETE FROM nails_jobs WHERE id = ? AND failed_at IS NOT NULL RETURNING batch_id", &[job_id.to_value()])?;
+            match rows.first() {
+                Some(r) => Ok(Some(r.get("batch_id")?)),
+                None => Ok(None),
+            }
+        })?;
+        match deleted {
+            Some(bid) => {
+                if bid.is_some() {
+                    batch::delete_execution(job_id)?;
+                }
+                Ok((true, bid))
+            }
+            None => Ok((false, None)),
         }
     })?;
-    match deleted {
-        Some(batch_id) => {
-            if let Some(bid) = batch_id {
-                batch::on_job_resolved(job_id, bid);
-            }
-            Ok(true)
-        }
-        None => Ok(false),
+    if deleted && let Some(bid) = batch_id {
+        batch::try_finish_logged(bid);
     }
+    Ok(deleted)
 }
 
 struct CancelJobRow {
@@ -282,39 +305,54 @@ struct CancelJobRow {
 /// owning batch.
 pub fn cancel_job(job_id: i64) -> Result<bool> {
     ensure_table()?;
-    let row_info: Option<CancelJobRow> = with_connection(|c| {
-        let rows = c.query(
-            "DELETE FROM nails_jobs
-             WHERE id = ? AND finished_at IS NULL AND failed_at IS NULL AND claimed_at IS NULL
-             RETURNING concurrency_key, concurrency_limit, concurrency_duration_secs, semaphore_id, batch_id",
-            &[job_id.to_value()],
-        )?;
-        let Some(r) = rows.first() else {
-            return Ok(None);
+    let (deleted, unblock_key, batch_id) = write_transaction(|| -> Result<(bool, Option<String>, Option<i64>)> {
+        let row_info: Option<CancelJobRow> = with_connection(|c| {
+            let rows = c.query(
+                "DELETE FROM nails_jobs
+                 WHERE id = ? AND finished_at IS NULL AND failed_at IS NULL AND claimed_at IS NULL
+                 RETURNING concurrency_key, concurrency_limit, concurrency_duration_secs, semaphore_id, batch_id",
+                &[job_id.to_value()],
+            )?;
+            let Some(r) = rows.first() else {
+                return Ok(None);
+            };
+            Ok(Some(CancelJobRow {
+                concurrency_key: r.get("concurrency_key")?,
+                concurrency_limit: r.get("concurrency_limit")?,
+                concurrency_duration_secs: r.get("concurrency_duration_secs")?,
+                semaphore_id: r.get("semaphore_id")?,
+                batch_id: r.get("batch_id")?,
+            }))
+        })?;
+
+        let Some(CancelJobRow { concurrency_key, concurrency_limit, concurrency_duration_secs, semaphore_id, batch_id }) = row_info else {
+            return Ok((false, None, None));
         };
-        Ok(Some(CancelJobRow {
-            concurrency_key: r.get("concurrency_key")?,
-            concurrency_limit: r.get("concurrency_limit")?,
-            concurrency_duration_secs: r.get("concurrency_duration_secs")?,
-            semaphore_id: r.get("semaphore_id")?,
-            batch_id: r.get("batch_id")?,
-        }))
+
+        let mut released_key = None;
+        if let (Some(key), Some(sid)) = (concurrency_key, semaphore_id) {
+            let params = ConcurrencyParams::from_db_parts(concurrency_limit, concurrency_duration_secs, None);
+            if concurrency::release_semaphore(sid, params.limit, params.duration)? {
+                released_key = Some(key);
+            }
+        }
+        if batch_id.is_some() {
+            batch::delete_execution(job_id)?;
+        }
+        Ok((true, released_key, batch_id))
     })?;
 
-    let Some(CancelJobRow { concurrency_key: ckey, concurrency_limit: climit, concurrency_duration_secs: cdur, semaphore_id: sem_id, batch_id }) = row_info
-    else {
-        return Ok(false);
-    };
-
-    if let (Some(key), Some(sid)) = (ckey.as_deref(), sem_id) {
-        let limit = climit.unwrap_or(1).max(1) as u32;
-        let dur = Duration::from_secs(cdur.unwrap_or(180).max(1) as u64);
-        let _ = concurrency::release_and_unblock(key, sid, limit, dur);
+    if deleted {
+        if let Some(key) = unblock_key
+            && let Err(e) = concurrency::unblock_one(&key)
+        {
+            crate::log(format!("[NailsQueue] Failed to unblock next job for concurrency key '{key}': {e}"));
+        }
+        if let Some(bid) = batch_id {
+            batch::try_finish_logged(bid);
+        }
     }
-    if let Some(bid) = batch_id {
-        batch::on_job_resolved(job_id, bid);
-    }
-    Ok(true)
+    Ok(deleted)
 }
 
 // ---------------------------------------------------------------------------
@@ -669,10 +707,88 @@ pub fn list_processes(alive_threshold: Duration) -> Result<Vec<ProcessInfo>> {
     })
 }
 
-/// Removes dead process rows whose `last_heartbeat_at <= now - alive_threshold`
-/// (`SolidQueue::Process::Prunable`).
+struct PrunedClaimRow {
+    job_id: i64,
+    concurrency_key: Option<String>,
+    concurrency_limit: Option<i64>,
+    concurrency_duration_secs: Option<i64>,
+    semaphore_id: Option<i64>,
+    batch_id: Option<i64>,
+}
+
+/// Removes dead process rows whose `last_heartbeat_at <= now - alive_threshold`,
+/// failing any jobs still claimed by those pruned processes, releasing their
+/// held concurrency semaphores, and advancing their batches (`SolidQueue::Process::Prunable`).
 pub fn prune_dead_processes(alive_threshold: Duration) -> Result<usize> {
     ensure_table()?;
-    let cutoff = crate::now() - TimeDelta::from_std(alive_threshold).unwrap_or_else(|_| TimeDelta::minutes(5));
-    with_connection(|c| c.execute("DELETE FROM nails_job_processes WHERE last_heartbeat_at <= ?", &[cutoff.to_value()]))
+    let now = crate::now();
+    let cutoff = now - TimeDelta::from_std(alive_threshold).unwrap_or_else(|_| TimeDelta::minutes(5));
+    let (pruned, unblock_keys, affected_batches) = write_transaction(|| -> Result<(usize, Vec<String>, Vec<i64>)> {
+        let dead_ids: Vec<i64> = with_connection(|c| {
+            c.query("SELECT id FROM nails_job_processes WHERE last_heartbeat_at <= ?", &[cutoff.to_value()])?.iter().map(|r| r.get_index(0)).collect()
+        })?;
+        if dead_ids.is_empty() {
+            return Ok((0, Vec::new(), Vec::new()));
+        }
+
+        let mut unblock_keys = Vec::new();
+        let mut affected_batches = Vec::new();
+        let mut pruned = 0usize;
+
+        for proc_id in dead_ids {
+            let claimed_rows: Vec<PrunedClaimRow> = with_connection(|c| {
+                c.query(
+                    "UPDATE nails_jobs
+                     SET failed_at = ?,
+                         process_id = NULL,
+                         semaphore_id = NULL,
+                         last_error = 'Process was pruned (last heartbeat expired)'
+                     WHERE process_id = ? AND claimed_at IS NOT NULL AND finished_at IS NULL AND failed_at IS NULL
+                     RETURNING id, concurrency_key, concurrency_limit, concurrency_duration_secs, semaphore_id, batch_id",
+                    &[now.to_value(), proc_id.to_value()],
+                )?
+                .iter()
+                .map(|r| {
+                    Ok(PrunedClaimRow {
+                        job_id: r.get_index(0)?,
+                        concurrency_key: r.get_index(1)?,
+                        concurrency_limit: r.get_index(2)?,
+                        concurrency_duration_secs: r.get_index(3)?,
+                        semaphore_id: r.get_index(4)?,
+                        batch_id: r.get_index(5)?,
+                    })
+                })
+                .collect()
+            })?;
+
+            for row in claimed_rows {
+                if let (Some(key), Some(sid)) = (row.concurrency_key, row.semaphore_id) {
+                    let params = ConcurrencyParams::from_db_parts(row.concurrency_limit, row.concurrency_duration_secs, None);
+                    if concurrency::release_semaphore(sid, params.limit, params.duration)? {
+                        unblock_keys.push(key);
+                    }
+                }
+                if let Some(bid) = row.batch_id {
+                    batch::delete_execution(row.job_id)?;
+                    if !affected_batches.contains(&bid) {
+                        affected_batches.push(bid);
+                    }
+                }
+            }
+
+            pruned += with_connection(|c| c.execute("DELETE FROM nails_job_processes WHERE id = ?", &[proc_id.to_value()]))?;
+        }
+
+        Ok((pruned, unblock_keys, affected_batches))
+    })?;
+
+    for key in unblock_keys {
+        if let Err(e) = concurrency::unblock_one(&key) {
+            crate::log(format!("[NailsQueue] Failed to unblock next job for '{key}' after process prune: {e}"));
+        }
+    }
+    for bid in affected_batches {
+        batch::try_finish_logged(bid);
+    }
+    Ok(pruned)
 }

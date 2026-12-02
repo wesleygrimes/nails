@@ -253,6 +253,24 @@ fn notify_terminal_failure(hooks: &[TerminalFailureHook], ctx: &JobCtx, err: &Er
 
 static REGISTRY: RwLock<Option<Arc<Jobs>>> = RwLock::new(None);
 
+thread_local! {
+    static BYPASS_AFTER_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with `EnqueueAfterCommit` deferral temporarily disabled so atomic
+/// transactional enqueue wrappers (such as `enqueue_recurring_task`) can insert
+/// the job and its deduplication record in the same transaction.
+pub(crate) fn without_after_commit_deferral<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BYPASS_AFTER_COMMIT.set(self.0);
+        }
+    }
+    let _restore = Restore(BYPASS_AFTER_COMMIT.replace(true));
+    f()
+}
+
 /// Installs the job registry (automatically registering [`crate::mailer::MailDeliveryJob`]
 /// and [`RecurringCommandJob`]).
 pub fn install(mut jobs: Jobs) {
@@ -304,10 +322,14 @@ pub(crate) fn enqueue_job<J: Job>(
     let job_id = uuid_v4();
 
     let batch_id = batch::current_batch_id();
-    let should_defer = match J::enqueue_after_transaction_commit() {
-        EnqueueAfterCommit::Always => crate::record::has_open_transaction(),
-        EnqueueAfterCommit::Never => false,
-        EnqueueAfterCommit::AdapterDefault => crate::record::has_open_transaction() && adapter.enqueue_after_transaction_commit_default(),
+    let should_defer = if BYPASS_AFTER_COMMIT.get() {
+        false
+    } else {
+        match J::enqueue_after_transaction_commit() {
+            EnqueueAfterCommit::Always => crate::record::has_open_transaction(),
+            EnqueueAfterCommit::Never => false,
+            EnqueueAfterCommit::AdapterDefault => crate::record::has_open_transaction() && adapter.enqueue_after_transaction_commit_default(),
+        }
     };
 
     if should_defer {

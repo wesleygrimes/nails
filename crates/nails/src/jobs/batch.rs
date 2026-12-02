@@ -14,7 +14,7 @@ use crate::error::{Error, Result};
 use crate::jobs::adapter::{enqueue_batch_callback_envelope, ensure_table};
 use crate::jobs::envelope::{JobEnvelope, JobError, uuid_v4};
 use crate::jobs::{Job, PendingJob};
-use crate::record::{has_open_transaction, transaction, with_connection};
+use crate::record::{has_open_transaction, transaction, with_connection, write_transaction};
 
 thread_local! {
     static CURRENT_BATCH_ID: Cell<Option<i64>> = const { Cell::new(None) };
@@ -382,8 +382,10 @@ impl Batch {
             .collect()
         })?;
         for id in unfinalized {
-            if try_finish(id)? {
-                res.finished_batches += 1;
+            match try_finish(id) {
+                Ok(true) => res.finished_batches += 1,
+                Ok(false) => {}
+                Err(e) => crate::log(format!("[NailsQueue] Batch sweeper failed to finalize batch {id}: {e}")),
             }
         }
 
@@ -484,13 +486,18 @@ pub(crate) fn attach_jobs(batch_id: i64, job_ids: &[i64]) -> Result<()> {
 
 /// Re-inserts a tracking row when a failed job belonging to an unfinished batch
 /// is manually retried, without double-counting `total_jobs`.
+///
+/// Updates `updated_at` on `nails_job_batches WHERE finished_at IS NULL` first so
+/// the batch row lock serializes with concurrent Postgres `try_finish` calls,
+/// matching the locking protocol in [`attach_jobs`].
 pub(crate) fn reattach_retried_job(batch_id: i64, job_id: i64) -> Result<()> {
-    let unfinished: i64 =
-        with_connection(|c| c.query_row("SELECT COUNT(*) FROM nails_job_batches WHERE id = ? AND finished_at IS NULL", &[batch_id.to_value()]))?;
-    if unfinished == 0 {
+    let now = crate::now();
+    let updated = with_connection(|c| {
+        c.execute("UPDATE nails_job_batches SET updated_at = ? WHERE id = ? AND finished_at IS NULL", &[now.to_value(), batch_id.to_value()])
+    })?;
+    if updated == 0 {
         return Ok(());
     }
-    let now = crate::now();
     with_connection(|c| {
         c.execute(
             "INSERT INTO nails_job_batch_executions (job_id, batch_id, created_at) VALUES (?, ?, ?) ON CONFLICT (job_id) DO NOTHING",
@@ -500,13 +507,15 @@ pub(crate) fn reattach_retried_job(batch_id: i64, job_id: i64) -> Result<()> {
     })
 }
 
-/// Removes a job's tracking row once it reaches a terminal state and attempts
-/// to finalize its owning batch.
-pub(crate) fn on_job_resolved(job_id: i64, batch_id: i64) {
-    if let Err(e) = with_connection(|c| c.execute("DELETE FROM nails_job_batch_executions WHERE job_id = ?", &[job_id.to_value()])) {
-        crate::log(format!("[NailsQueue] Failed to remove batch execution for job {job_id} in batch {batch_id}: {e}"));
-        return;
-    }
+/// Deletes a job's batch tracking row (meant to be called INSIDE the same
+/// transaction as the terminal `nails_jobs` update or deletion so a concurrent
+/// `retry_failed` can never race with tracking cleanup).
+pub(crate) fn delete_execution(job_id: i64) -> Result<usize> {
+    with_connection(|c| c.execute("DELETE FROM nails_job_batch_executions WHERE job_id = ?", &[job_id.to_value()]))
+}
+
+/// Calls [`try_finish`] after a terminal job transaction commits, logging errors.
+pub(crate) fn try_finish_logged(batch_id: i64) {
     if let Err(e) = try_finish(batch_id) {
         crate::log(format!("[NailsQueue] Failed to finish batch {batch_id}: {e}"));
     }
@@ -543,7 +552,7 @@ pub(crate) fn try_finish(batch_id: i64) -> Result<bool> {
     }
 
     let now = crate::now();
-    let finalized = transaction(|| {
+    let finalized = write_transaction(|| {
         let updated = with_connection(|c| {
             c.execute(
                 "UPDATE nails_job_batches

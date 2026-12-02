@@ -8,10 +8,10 @@ use std::time::Duration;
 use chrono::NaiveDate;
 use nails::db::ToValue;
 use nails::jobs::{
-    Attempts, Backoff, Batch, BatchStatus, ConcurrencyLimit, JobQuery, JobState, Jobs, OnError, Queue, RecurringTaskConfig, RetryPolicy, SupervisorConfig,
-    cancel_job, clear_failed_before, clear_finished_before, create_dynamic_task, delete_dynamic_task, discard_failed, enqueue_recurring_task, list_jobs,
-    list_processes, list_recurring_tasks, load_recurring_config, prune_dead_processes, queue_stats, retry_all_failed, retry_failed, spawn_supervisor,
-    sync_static_tasks, tick_recurring_tasks, work_off,
+    Attempts, Backoff, Batch, BatchStatus, ConcurrencyLimit, EnqueueAfterCommit, JobQuery, JobState, Jobs, OnConflict, OnError, Queue, RecurringTaskConfig,
+    RetryOutcome, RetryPolicy, SupervisorConfig, cancel_job, clear_failed_before, clear_finished_before, create_dynamic_task, delete_dynamic_task,
+    discard_failed, enqueue_recurring_task, list_jobs, list_processes, list_recurring_tasks, load_recurring_config, prune_dead_processes, queue_stats,
+    retry_all_failed, retry_failed, spawn_supervisor, sync_static_tasks, tick_recurring_tasks, work_off,
 };
 use nails::prelude::*;
 use nails::record::with_connection;
@@ -135,10 +135,44 @@ impl Job for OpsTestJob {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+struct DeferredRecurringJob {
+    tag: String,
+}
+
+impl Job for DeferredRecurringJob {
+    fn enqueue_after_transaction_commit() -> EnqueueAfterCommit {
+        EnqueueAfterCommit::Always
+    }
+
+    fn perform(&mut self, _ctx: &mut JobCtx) -> Result<()> {
+        push(format!("deferred_rec:{}", self.tag));
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct DiscardConflictJob {
+    key: String,
+    fail: bool,
+}
+
+impl Job for DiscardConflictJob {
+    fn concurrency(&self) -> Option<ConcurrencyLimit> {
+        Some(ConcurrencyLimit::new(&self.key).limit(1).on_conflict(OnConflict::Discard))
+    }
+
+    fn perform(&mut self, _ctx: &mut JobCtx) -> Result<()> {
+        if self.fail { Err(Error::Other("boom".into())) } else { Ok(()) }
+    }
+}
+
 fn install_jobs() {
     let mut jobs = Jobs::default();
     jobs.register::<MaintenanceJob>()
         .register::<UnitRecurringJob>()
+        .register::<DeferredRecurringJob>()
+        .register::<DiscardConflictJob>()
         .register::<OpsTestJob>()
         .register_command("warm_catalog", |_ctx| {
             CMD_HITS.fetch_add(1, Ordering::SeqCst);
@@ -226,6 +260,22 @@ staging:
 
     assert!(delete_dynamic_task("dyn_ping").unwrap());
     assert!(list_recurring_tasks(Some(false)).unwrap().is_empty());
+    let _ = work_off().unwrap();
+    take_events();
+
+    // Deferred (EnqueueAfterCommit::Always) recurring jobs must still deduplicate atomically.
+    let def_cfg = RecurringTaskConfig::for_job("def_task", "every 5 minutes", &DeferredRecurringJob { tag: "t1".into() }).unwrap();
+    let def_persisted = create_dynamic_task(def_cfg).unwrap();
+    let slot = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap().and_hms_opt(11, 0, 0).unwrap();
+    assert!(enqueue_recurring_task(&def_persisted, slot).unwrap());
+    assert!(!enqueue_recurring_task(&def_persisted, slot).unwrap(), "deferred recurring job must still dedupe on (task_key, run_at)");
+    assert_eq!(work_off().unwrap(), 1);
+    assert_eq!(take_events(), vec!["deferred_rec:t1"]);
+
+    // Missing `schedule:` key in recurring.yml must error instead of being silently skipped.
+    let bad_path = tmp.path().join("bad_recurring.yml");
+    std::fs::write(&bad_path, "production:\n  broken_task:\n    class: UnitRecurringJob\n").unwrap();
+    assert!(load_recurring_config(&bad_path, "production").is_err());
 }
 
 #[test]
@@ -302,16 +352,26 @@ production:
     // After clean shutdown, processes are deregistered.
     assert!(list_processes(Duration::from_secs(60)).unwrap().is_empty());
 
-    // Dead process pruning removes stale rows.
+    // Dead process pruning removes stale rows AND fails jobs still claimed by that dead process.
     let stale_ts = nails::now() - chrono::TimeDelta::minutes(10);
-    with_connection(|c| {
-        c.execute(
-            "INSERT INTO nails_job_processes (kind, name, pid, last_heartbeat_at, created_at) VALUES ('Worker', 'dead-1', 99999, ?, ?)",
+    let dead_proc_id: i64 = with_connection(|c| {
+        c.query_row(
+            "INSERT INTO nails_job_processes (kind, name, pid, last_heartbeat_at, created_at) VALUES ('Worker', 'dead-1', 99999, ?, ?) RETURNING id",
             &[stale_ts.to_value(), stale_ts.to_value()],
         )
     })
     .unwrap();
+    let orphaned_id: i64 =
+        OpsTestJob { label: "orphaned".into(), mode: "ok".into(), lock_key: None }.perform_later().unwrap().provider_job_id().unwrap().parse().unwrap();
+    with_connection(|c| {
+        c.execute("UPDATE nails_jobs SET claimed_at = ?, process_id = ? WHERE id = ?", &[stale_ts.to_value(), dead_proc_id.to_value(), orphaned_id.to_value()])
+    })
+    .unwrap();
     assert_eq!(prune_dead_processes(Duration::from_secs(300)).unwrap(), 1);
+    let failed_after_prune = list_jobs(JobQuery::new().state(JobState::Failed)).unwrap();
+    assert_eq!(failed_after_prune.len(), 1);
+    assert_eq!(failed_after_prune[0].id, orphaned_id);
+    assert!(failed_after_prune[0].last_error.as_deref().unwrap_or("").contains("Process was pruned"));
 }
 
 #[test]
@@ -380,11 +440,31 @@ fn terminal_failure_hook_and_ops_retry_cancel_prune_stats() {
         assert_eq!(work_off().unwrap(), 1);
         assert_eq!(batch.reload().unwrap().status(), BatchStatus::Completed);
 
-        // 4. Separate retention: clear_finished_before vs clear_failed_before.
+        // 4. Queue::clear clears ONLY ready jobs (preserving future-scheduled and blocked jobs).
+        OpsTestJob { label: "ready_q".into(), mode: "ok".into(), lock_key: None }.set().queue("clear_me").perform_later().unwrap();
+        OpsTestJob { label: "future_q".into(), mode: "ok".into(), lock_key: None }
+            .set()
+            .queue("clear_me")
+            .wait(Duration::from_secs(120))
+            .perform_later()
+            .unwrap();
+        assert_eq!(Queue::clear("clear_me").unwrap(), 1, "Queue::clear must clear ready jobs only");
+        assert_eq!(list_jobs(JobQuery::new().queue("clear_me").state(JobState::Scheduled)).unwrap().len(), 1);
+
+        // 5. RetryOutcome distinguishes Retried, Discarded, and NotFailed.
+        assert_eq!(retry_failed(999_999).unwrap(), RetryOutcome::NotFailed);
+        let d_fail_id: i64 = DiscardConflictJob { key: "retry_disc".into(), fail: true }.perform_later().unwrap().provider_job_id().unwrap().parse().unwrap();
+        assert_eq!(work_off().unwrap(), 1);
+        // Hold the slot with a new job so retrying d_fail_id hits OnConflict::Discard.
+        let holder_id: i64 = DiscardConflictJob { key: "retry_disc".into(), fail: false }.perform_later().unwrap().provider_job_id().unwrap().parse().unwrap();
+        assert_eq!(retry_failed(d_fail_id).unwrap(), RetryOutcome::Discarded);
+        assert!(cancel_job(holder_id).unwrap());
+
+        // 6. Separate retention: clear_finished_before vs clear_failed_before.
         let doomed_id: i64 =
             OpsTestJob { label: "old_fail".into(), mode: "fail".into(), lock_key: None }.perform_later().unwrap().provider_job_id().unwrap().parse().unwrap();
         assert_eq!(work_off().unwrap(), 1);
-        assert!(retry_failed(doomed_id).unwrap());
+        assert_eq!(retry_failed(doomed_id).unwrap(), RetryOutcome::Retried);
         assert_eq!(work_off().unwrap(), 1);
 
         travel(Duration::from_secs(10 * 86_400), || {

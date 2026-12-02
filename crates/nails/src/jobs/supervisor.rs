@@ -263,8 +263,13 @@ pub(crate) fn resolve_queues(raw_queues: &[String]) -> Result<ResolvedQueues> {
     }
 
     if include_all {
-        let all = Queue::all_names()?;
-        let eligible: Vec<String> = all.into_iter().filter(|q| !paused.contains(q)).collect();
+        let active: Vec<String> = with_connection(|c| {
+            c.query("SELECT DISTINCT queue FROM nails_jobs WHERE finished_at IS NULL AND failed_at IS NULL AND blocked_until IS NULL ORDER BY queue ASC", &[])?
+                .iter()
+                .map(|r| r.get_index(0))
+                .collect()
+        })?;
+        let eligible: Vec<String> = active.into_iter().filter(|q| !paused.contains(q)).collect();
         return Ok(if eligible.is_empty() { ResolvedQueues::None } else { ResolvedQueues::Exact(eligible) });
     }
 
@@ -278,10 +283,16 @@ pub(crate) fn resolve_queues(raw_queues: &[String]) -> Result<ResolvedQueues> {
             binds.push(format!("{}%", sanitize_like(p)).to_value());
         }
         with_connection(|c| {
-            c.query(&format!("SELECT DISTINCT queue FROM nails_jobs WHERE ({}) ORDER BY queue ASC", likes.join(" OR ")), &binds)?
-                .iter()
-                .map(|r| r.get_index(0))
-                .collect()
+            c.query(
+                &format!(
+                    "SELECT DISTINCT queue FROM nails_jobs WHERE finished_at IS NULL AND failed_at IS NULL AND blocked_until IS NULL AND ({}) ORDER BY queue ASC",
+                    likes.join(" OR ")
+                ),
+                &binds,
+            )?
+            .iter()
+            .map(|r| r.get_index(0))
+            .collect()
         })?
     } else {
         Vec::new()
@@ -355,7 +366,11 @@ pub(crate) fn heartbeat_processes(ids: &[i64]) {
     let now = crate::now();
     let _ = with_connection(|c| {
         for &id in ids {
-            let _ = c.execute("UPDATE nails_job_processes SET last_heartbeat_at = ? WHERE id = ?", &[now.to_value(), id.to_value()]);
+            match c.execute("UPDATE nails_job_processes SET last_heartbeat_at = ? WHERE id = ?", &[now.to_value(), id.to_value()]) {
+                Ok(0) => crate::log(format!("[NailsQueue] Process registration {id} disappeared before heartbeat (pruned externally)")),
+                Ok(_) => {}
+                Err(e) => crate::log(format!("[NailsQueue] Failed to heartbeat process {id}: {e}")),
+            }
         }
         Ok(())
     });
@@ -424,28 +439,66 @@ impl SupervisorHandle {
 }
 
 /// Spawns a coordinated multi-pool supervisor with process registration,
-/// maintenance (concurrency expiry, stalled batches, dead process pruning),
-/// and recurring task scheduling.
+/// isolated process heartbeats, maintenance (concurrency expiry, stalled batches,
+/// dead process pruning, finished-job cleanup), and recurring task scheduling.
 pub fn spawn_supervisor(config: SupervisorConfig) -> Result<SupervisorHandle> {
     ensure_table()?;
     let stopping = Arc::new(AtomicBool::new(false));
     let mut process_ids = Vec::new();
+    let should_run_scheduler = config.run_scheduler && (!config.recurring_tasks.is_empty() || config.scheduler.dynamic_tasks_enabled);
 
-    let sup_name = format!("supervisor-{}-{}", std::process::id(), &uuid_v4()[..8]);
-    let sup_id = register_process("Supervisor", &sup_name, None, serde_json::json!({ "pools": config.workers.len(), "scheduler": config.run_scheduler }))?;
-    process_ids.push(sup_id);
+    struct RegisteredPlans {
+        workers: Vec<(WorkerConfig, i64)>,
+        scheduler_proc_id: Option<i64>,
+    }
 
-    let mut workers = Vec::new();
-    if config.run_workers {
-        for (idx, mut wcfg) in config.workers.into_iter().enumerate() {
-            wcfg.shutdown_timeout = config.shutdown_timeout;
-            let wname = format!("worker-{idx}-{}-{}", std::process::id(), &uuid_v4()[..8]);
-            let qlist = if wcfg.queues.is_empty() { vec!["*".to_string()] } else { wcfg.queues.clone() };
-            let proc_id =
-                register_process("Worker", &wname, Some(sup_id), serde_json::json!({ "queues": qlist, "threads": wcfg.threads, "pool_size": wcfg.threads }))?;
-            process_ids.push(proc_id);
-            workers.push(spawn_worker_for_process(wcfg, Some(proc_id), stopping.clone()));
+    // Register all process rows BEFORE spawning any threads so a DB failure mid-startup
+    // cleans up prior registrations and never leaves detached running worker threads.
+    let register_all = || -> Result<RegisteredPlans> {
+        let sup_name = format!("supervisor-{}-{}", std::process::id(), &uuid_v4()[..8]);
+        let sup_id = register_process("Supervisor", &sup_name, None, serde_json::json!({ "pools": config.workers.len(), "scheduler": config.run_scheduler }))?;
+        process_ids.push(sup_id);
+
+        let mut worker_plans = Vec::new();
+        if config.run_workers {
+            for (idx, wcfg) in config.workers.into_iter().enumerate() {
+                let wname = format!("worker-{idx}-{}-{}", std::process::id(), &uuid_v4()[..8]);
+                let qlist = if wcfg.queues.is_empty() { vec!["*".to_string()] } else { wcfg.queues.clone() };
+                let proc_id = register_process(
+                    "Worker",
+                    &wname,
+                    Some(sup_id),
+                    serde_json::json!({ "queues": qlist, "threads": wcfg.threads, "pool_size": wcfg.threads }),
+                )?;
+                process_ids.push(proc_id);
+                worker_plans.push((wcfg, proc_id));
+            }
         }
+
+        let scheduler_proc_id = if should_run_scheduler {
+            let sname = format!("scheduler-{}-{}", std::process::id(), &uuid_v4()[..8]);
+            let keys: Vec<&str> = config.recurring_tasks.iter().map(|t| t.key.as_str()).collect();
+            let id = register_process("Scheduler", &sname, Some(sup_id), serde_json::json!({ "recurring_schedule": keys }))?;
+            process_ids.push(id);
+            Some(id)
+        } else {
+            None
+        };
+
+        Ok(RegisteredPlans { workers: worker_plans, scheduler_proc_id })
+    };
+
+    let RegisteredPlans { workers: worker_plans, scheduler_proc_id: sched_proc_id } = match register_all() {
+        Ok(plans) => plans,
+        Err(e) => {
+            deregister_processes(&process_ids);
+            return Err(e);
+        }
+    };
+
+    let mut workers = Vec::with_capacity(worker_plans.len());
+    for (wcfg, proc_id) in worker_plans {
+        workers.push(spawn_worker_for_process(wcfg, Some(proc_id), stopping.clone()));
     }
 
     struct NotifyDone(usize, mpsc::Sender<usize>);
@@ -459,12 +512,7 @@ pub fn spawn_supervisor(config: SupervisorConfig) -> Result<SupervisorHandle> {
     let mut aux_threads = Vec::new();
 
     // Recurring scheduler thread (if tasks are configured or dynamic tasks are enabled).
-    if config.run_scheduler && (!config.recurring_tasks.is_empty() || config.scheduler.dynamic_tasks_enabled) {
-        let sname = format!("scheduler-{}-{}", std::process::id(), &uuid_v4()[..8]);
-        let keys: Vec<&str> = config.recurring_tasks.iter().map(|t| t.key.as_str()).collect();
-        let sched_proc_id = register_process("Scheduler", &sname, Some(sup_id), serde_json::json!({ "recurring_schedule": keys }))?;
-        process_ids.push(sched_proc_id);
-
+    if sched_proc_id.is_some() {
         let idx = aux_threads.len();
         let tx = aux_tx.clone();
         let flag = stopping.clone();
@@ -481,20 +529,35 @@ pub fn spawn_supervisor(config: SupervisorConfig) -> Result<SupervisorHandle> {
         aux_threads.push(Some(handle));
     }
 
-    // Maintenance + process heartbeat thread.
+    // Dedicated process heartbeat thread (isolated from slow maintenance sweeps).
+    {
+        let idx = aux_threads.len();
+        let tx = aux_tx.clone();
+        let flag = stopping.clone();
+        let ids_for_hb = process_ids.clone();
+        let hb_interval = config.process_heartbeat_interval;
+        let handle = std::thread::Builder::new()
+            .name("nails-jobs-heartbeat".into())
+            .spawn(move || {
+                let _done = NotifyDone(idx, tx);
+                heartbeat_loop(ids_for_hb, hb_interval, flag);
+            })
+            .expect("spawn heartbeat thread");
+        aux_threads.push(Some(handle));
+    }
+
+    // Maintenance thread (concurrency expiry, stalled batches, dead process pruning, finished cleanup).
     if config.run_maintenance {
         let idx = aux_threads.len();
         let tx = aux_tx;
         let flag = stopping.clone();
-        let ids_for_hb = process_ids.clone();
         let disp = config.dispatcher;
         let alive_threshold = config.process_alive_threshold;
-        let hb_interval = config.process_heartbeat_interval;
         let handle = std::thread::Builder::new()
             .name("nails-jobs-maintenance".into())
             .spawn(move || {
                 let _done = NotifyDone(idx, tx);
-                maintenance_loop(ids_for_hb, disp, alive_threshold, hb_interval, flag);
+                maintenance_loop(disp, alive_threshold, flag);
             })
             .expect("spawn maintenance thread");
         aux_threads.push(Some(handle));
@@ -503,17 +566,27 @@ pub fn spawn_supervisor(config: SupervisorConfig) -> Result<SupervisorHandle> {
     Ok(SupervisorHandle { stopping, workers, aux_threads, aux_done_rx, process_ids, shutdown_timeout: config.shutdown_timeout })
 }
 
-fn maintenance_loop(process_ids: Vec<i64>, disp: DispatcherConfig, alive_threshold: Duration, heartbeat_interval: Duration, stopping: Arc<AtomicBool>) {
-    let mut last_hb = Instant::now();
+fn heartbeat_loop(process_ids: Vec<i64>, heartbeat_interval: Duration, stopping: Arc<AtomicBool>) {
+    let sleep_slice = Duration::from_millis(100);
+    while !stopping.load(Ordering::Acquire) {
+        let mut waited = Duration::ZERO;
+        while waited < heartbeat_interval && !stopping.load(Ordering::Acquire) {
+            let step = sleep_slice.min(heartbeat_interval - waited);
+            std::thread::sleep(step);
+            waited += step;
+        }
+        if !stopping.load(Ordering::Acquire) {
+            heartbeat_processes(&process_ids);
+        }
+    }
+}
+
+fn maintenance_loop(disp: DispatcherConfig, alive_threshold: Duration, stopping: Arc<AtomicBool>) {
     let mut last_maint: Option<Instant> = None;
     let mut last_prune = Instant::now();
     let sleep_slice = Duration::from_millis(100);
 
     while !stopping.load(Ordering::Acquire) {
-        if last_hb.elapsed() >= heartbeat_interval {
-            heartbeat_processes(&process_ids);
-            last_hb = Instant::now();
-        }
         if last_prune.elapsed() >= alive_threshold {
             let _ = prune_dead_processes(alive_threshold);
             last_prune = Instant::now();

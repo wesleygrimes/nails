@@ -11,7 +11,8 @@ use crate::DateTime;
 use crate::db::{Dialect, ToValue};
 use crate::error::Result;
 use crate::jobs::adapter::ensure_table;
-use crate::record::{transaction, with_connection};
+use crate::jobs::envelope::JobEnvelope;
+use crate::record::{with_connection, write_transaction};
 
 /// Default semaphore expiration period (3 minutes, matching Solid Queue).
 pub const DEFAULT_CONCURRENCY_DURATION: Duration = Duration::from_secs(180);
@@ -51,7 +52,7 @@ pub struct ConcurrencyLimit {
     pub group: Option<String>,
     /// Maximum concurrent executions sharing this key (clamped to `>= 1`).
     pub limit: u32,
-    /// Semaphore TTL; expired semaphores can be reclaimed if a worker dies.
+    /// Semaphore TTL; expired semaphores can be reclaimed by maintenance if a worker dies.
     pub duration: Duration,
     pub on_conflict: OnConflict,
 }
@@ -87,42 +88,92 @@ impl ConcurrencyLimit {
     }
 }
 
+/// Normalized concurrency settings decoded from a [`JobEnvelope`] or database row.
+/// Centralizes default limit (`1`) and [`DEFAULT_CONCURRENCY_DURATION`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ConcurrencyParams {
+    pub limit: u32,
+    pub duration: Duration,
+    pub on_conflict: OnConflict,
+}
+
+impl ConcurrencyParams {
+    pub(crate) fn from_envelope(env: &JobEnvelope) -> Self {
+        Self {
+            limit: env.concurrency_limit.unwrap_or(1).max(1),
+            duration: Duration::from_secs(env.concurrency_duration_secs.unwrap_or(DEFAULT_CONCURRENCY_DURATION.as_secs()).max(1)),
+            on_conflict: env.concurrency_on_conflict.unwrap_or_default(),
+        }
+    }
+
+    pub(crate) fn from_db_parts(limit: Option<i64>, dur_secs: Option<i64>, on_conflict: Option<&str>) -> Self {
+        Self {
+            limit: limit.unwrap_or(1).max(1) as u32,
+            duration: Duration::from_secs(dur_secs.unwrap_or(DEFAULT_CONCURRENCY_DURATION.as_secs() as i64).max(1) as u64),
+            on_conflict: OnConflict::parse(on_conflict),
+        }
+    }
+
+    pub(crate) fn blocked_until(self, now: DateTime) -> DateTime {
+        now + duration_delta(self.duration)
+    }
+}
+
+/// Outcome of attempting to acquire a concurrency slot for a job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SlotResolution {
+    /// Acquired slot on semaphore row `id`.
+    Acquired(i64),
+    /// All slots taken and `on_conflict == Block`; hold until `blocked_until`.
+    Blocked(DateTime),
+    /// All slots taken and `on_conflict == Discard`.
+    Discard,
+}
+
 fn duration_delta(duration: Duration) -> TimeDelta {
-    TimeDelta::from_std(duration).unwrap_or_else(|_| TimeDelta::seconds(180))
+    TimeDelta::from_std(duration).unwrap_or_else(|_| TimeDelta::from_std(DEFAULT_CONCURRENCY_DURATION).expect("default concurrency duration"))
+}
+
+/// Attempts to acquire a concurrency slot or decide `Blocked`/`Discard` inside the
+/// caller's transaction (holding the Postgres `FOR UPDATE` row lock or SQLite
+/// `BEGIN IMMEDIATE` write lock across the caller's job state update).
+pub(crate) fn resolve_slot(key: &str, params: ConcurrencyParams, now: DateTime) -> Result<SlotResolution> {
+    match acquire_semaphore(key, params.limit, params.duration)? {
+        Some(id) => Ok(SlotResolution::Acquired(id)),
+        None => match params.on_conflict {
+            OnConflict::Discard => Ok(SlotResolution::Discard),
+            OnConflict::Block => Ok(SlotResolution::Blocked(params.blocked_until(now))),
+        },
+    }
 }
 
 /// Attempts to acquire one concurrency slot for `key`, returning the acquired
 /// semaphore row ID on success or `None` if all slots are taken.
 ///
-/// Mirrors `SolidQueue::Semaphore::Proxy#wait`: expired semaphores are pruned
-/// inline so a crashed worker's expired lock never blocks new work while waiting
-/// for the maintenance timer.
+/// Mirrors `SolidQueue::Semaphore::Proxy#wait`: checks availability without
+/// deleting expired rows inline (reclamation is owned by [`maintain_concurrency`]).
 pub(crate) fn acquire_semaphore(key: &str, limit: u32, duration: Duration) -> Result<Option<i64>> {
     ensure_table()?;
     let limit = limit.max(1) as i64;
     let now = crate::now();
     let expires_at = now + duration_delta(duration);
 
-    transaction(|| {
+    write_transaction(|| {
         with_connection(|c| {
             let lock = if c.dialect() == Dialect::Postgres { " FOR UPDATE" } else { "" };
-            let rows = c.query(&format!("SELECT id, value, expires_at FROM nails_job_semaphores WHERE key = ?{lock}"), &[key.to_value()])?;
+            let rows = c.query(&format!("SELECT id, value FROM nails_job_semaphores WHERE key = ?{lock}"), &[key.to_value()])?;
 
             if let Some(row) = rows.first() {
                 let id: i64 = row.get("id")?;
                 let value: i64 = row.get("value")?;
-                let row_expires_at: DateTime = row.get("expires_at")?;
-                if row_expires_at <= now {
-                    c.execute("DELETE FROM nails_job_semaphores WHERE id = ?", &[id.to_value()])?;
-                } else if value > 0 {
+                if value > 0 {
                     let updated = c.execute(
                         "UPDATE nails_job_semaphores SET value = value - 1, expires_at = ?, updated_at = ? WHERE id = ? AND value > 0",
                         &[expires_at.to_value(), now.to_value(), id.to_value()],
                     )?;
                     return Ok(if updated > 0 { Some(id) } else { None });
-                } else {
-                    return Ok(None);
                 }
+                return Ok(None);
             }
 
             let initial_value = limit - 1;
@@ -137,17 +188,19 @@ pub(crate) fn acquire_semaphore(key: &str, limit: u32, duration: Duration) -> Re
                 return Ok(Some(row.get_index(0)?));
             }
 
-            // Concurrent creator won the race; if limit > 1, try decrementing it.
-            if limit > 1 {
-                let dec = c.query(
-                    "UPDATE nails_job_semaphores
-                     SET value = value - 1, expires_at = ?, updated_at = ?
-                     WHERE key = ? AND value > 0
-                     RETURNING id",
-                    &[expires_at.to_value(), now.to_value(), key.to_value()],
-                )?;
-                if let Some(row) = dec.first() {
-                    return Ok(Some(row.get_index(0)?));
+            // Concurrent creator won the race; lock the row and decrement if limit > 1.
+            let existing = c.query(&format!("SELECT id, value FROM nails_job_semaphores WHERE key = ?{lock}"), &[key.to_value()])?;
+            if let Some(row) = existing.first() {
+                let id: i64 = row.get("id")?;
+                let value: i64 = row.get("value")?;
+                if limit > 1 && value > 0 {
+                    let updated = c.execute(
+                        "UPDATE nails_job_semaphores SET value = value - 1, expires_at = ?, updated_at = ? WHERE id = ? AND value > 0",
+                        &[expires_at.to_value(), now.to_value(), id.to_value()],
+                    )?;
+                    if updated > 0 {
+                        return Ok(Some(id));
+                    }
                 }
             }
             Ok(None)
@@ -173,23 +226,17 @@ pub(crate) fn release_semaphore(semaphore_id: i64, limit: u32, duration: Duratio
     Ok(updated > 0)
 }
 
-/// Releases `semaphore_id` and unblocks the highest-priority blocked job waiting
-/// on `concurrency_key`, if any.
-pub(crate) fn release_and_unblock(concurrency_key: &str, semaphore_id: i64, limit: u32, duration: Duration) -> Result<bool> {
-    if release_semaphore(semaphore_id, limit, duration)? { unblock_one(concurrency_key) } else { Ok(false) }
-}
-
 /// Promotes the highest-priority blocked job for `concurrency_key` to ready by
 /// acquiring a semaphore slot and clearing `blocked_until`.
 /// Mirrors `SolidQueue::BlockedExecution.release_one`.
 pub(crate) fn unblock_one(concurrency_key: &str) -> Result<bool> {
     ensure_table()?;
-    transaction(|| {
-        let candidate: Option<(i64, u32, u64)> = with_connection(|c| {
+    write_transaction(|| {
+        let candidate: Option<(i64, ConcurrencyParams)> = with_connection(|c| {
             let lock = if c.dialect() == Dialect::Postgres { " FOR UPDATE SKIP LOCKED" } else { "" };
             let rows = c.query(
                 &format!(
-                    "SELECT id, concurrency_limit, concurrency_duration_secs
+                    "SELECT id, concurrency_limit, concurrency_duration_secs, concurrency_on_conflict
                      FROM nails_jobs
                      WHERE concurrency_key = ?
                        AND blocked_until IS NOT NULL
@@ -206,14 +253,15 @@ pub(crate) fn unblock_one(concurrency_key: &str) -> Result<bool> {
             let id: i64 = r.get("id")?;
             let limit: Option<i64> = r.get("concurrency_limit")?;
             let dur_secs: Option<i64> = r.get("concurrency_duration_secs")?;
-            Ok(Some((id, limit.unwrap_or(1).max(1) as u32, dur_secs.unwrap_or(180).max(1) as u64)))
+            let on_conflict: Option<String> = r.get("concurrency_on_conflict")?;
+            Ok(Some((id, ConcurrencyParams::from_db_parts(limit, dur_secs, on_conflict.as_deref()))))
         })?;
 
-        let Some((job_id, limit, dur_secs)) = candidate else {
+        let Some((job_id, params)) = candidate else {
             return Ok(false);
         };
 
-        let Some(sem_id) = acquire_semaphore(concurrency_key, limit, Duration::from_secs(dur_secs))? else {
+        let Some(sem_id) = acquire_semaphore(concurrency_key, params.limit, params.duration)? else {
             return Ok(false);
         };
 
@@ -224,7 +272,7 @@ pub(crate) fn unblock_one(concurrency_key: &str) -> Result<bool> {
             )
         })?;
         if updated == 0 {
-            let _ = release_semaphore(sem_id, limit, Duration::from_secs(dur_secs));
+            let _ = release_semaphore(sem_id, params.limit, params.duration);
             return Ok(false);
         }
         Ok(true)
@@ -279,13 +327,12 @@ pub fn maintain_concurrency(batch_size: usize) -> Result<usize> {
     let mut unblocked = 0usize;
     for key in expired_keys {
         let can_release = with_connection(|c| {
-            let rows = c.query("SELECT value, expires_at FROM nails_job_semaphores WHERE key = ?", &[key.to_value()])?;
+            let rows = c.query("SELECT value FROM nails_job_semaphores WHERE key = ?", &[key.to_value()])?;
             match rows.first() {
                 None => Ok(true),
                 Some(r) => {
                     let value: i64 = r.get("value")?;
-                    let expires_at: DateTime = r.get("expires_at")?;
-                    Ok(value > 0 || expires_at <= now)
+                    Ok(value > 0)
                 }
             }
         })?;

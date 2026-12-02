@@ -282,6 +282,7 @@ impl Application {
                 if args.iter().any(|a| a == "--skip-recurring") {
                     cfg.run_scheduler = false;
                 }
+                cfg.validate()?;
                 let pool_desc: Vec<String> = cfg
                     .workers
                     .iter()
@@ -310,15 +311,19 @@ impl Application {
             "jobs:clear" => crate::jobs::clear_finished().map(|n| println!("Cleared {n} finished job(s)")),
             "jobs:retry" => (|| -> crate::Result<()> {
                 match args.get(1).map(String::as_str) {
-                    Some("all") | None => {
+                    Some("all") => {
                         let n = crate::jobs::retry_all_failed(None, None)?;
                         println!("Retried {n} failed job(s)");
                     }
                     Some(raw_id) => {
                         let id: i64 = raw_id.parse().map_err(|_| Error::Other(format!("invalid job id '{raw_id}'")))?;
-                        let retried = crate::jobs::retry_failed(id)?;
-                        println!("{}", if retried { format!("Retried job {id}") } else { format!("Job {id} was not failed") });
+                        match crate::jobs::retry_failed(id)? {
+                            crate::jobs::RetryOutcome::Retried => println!("Retried job {id}"),
+                            crate::jobs::RetryOutcome::Discarded => println!("Job {id} was discarded due to concurrency conflict"),
+                            crate::jobs::RetryOutcome::NotFailed => println!("Job {id} was not failed"),
+                        }
                     }
+                    None => return Err(Error::Other("usage: nails jobs:retry <id|all>".into())),
                 }
                 Ok(())
             })(),
@@ -382,13 +387,24 @@ fn serve(state: Arc<AppState>, bind: &str, port: &str) {
     println!("=> Nails {} application starting in {env} http://{addr}", crate::VERSION);
     println!("=> Run `nails server --help` for more startup options");
 
-    // Like SOLID_QUEUE_IN_PUMA: run a job worker inside the server in
-    // development, or anywhere NAILS_JOBS_IN_SERVER=1.
+    // Like SOLID_QUEUE_IN_PUMA: run the full job supervisor (worker pools,
+    // recurring scheduler, concurrency/batch maintenance, and heartbeats)
+    // inside the server in development, or anywhere NAILS_JOBS_IN_SERVER=1.
     let in_server = std::env::var("NAILS_JOBS_IN_SERVER").map(|v| v == "1").unwrap_or(env == "development");
-    let worker = if in_server {
-        let handle = crate::jobs::spawn_worker();
-        println!("* Job worker running in-process");
-        Some(handle)
+    let supervisor = if in_server {
+        match crate::jobs::SupervisorConfig::load(&state.root, &env, None, None).and_then(|cfg| {
+            cfg.validate()?;
+            crate::jobs::spawn_supervisor(cfg)
+        }) {
+            Ok(handle) => {
+                println!("* Job supervisor running in-process");
+                Some(handle)
+            }
+            Err(e) => {
+                eprintln!("* Failed to start in-process job supervisor: {e}");
+                std::process::exit(1);
+            }
+        }
     } else {
         None
     };
@@ -418,9 +434,9 @@ fn serve(state: Arc<AppState>, bind: &str, port: &str) {
     });
     drop(runtime);
     // Drain HTTP first so in-flight requests finish enqueuing, then drain active jobs.
-    if let Some(worker) = worker {
+    if let Some(supervisor) = supervisor {
         crate::jobs::spawn_second_signal_exit();
-        worker.shutdown();
+        supervisor.shutdown();
     }
     println!("- Goodbye!");
 }
