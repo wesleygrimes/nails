@@ -9,9 +9,21 @@
 //! }
 //! ```
 //!
-//! Calling [`install`] configures [`DatabaseAdapter`], registers
-//! [`RecurringCommandJob`], and wires the `nails jobs*` CLI commands, schema
-//! preparation, and in-server supervisor into [`nails::Application`].
+//! Or configure recurring commands and a default IANA timezone via [`install_with`]:
+//! ```ignore
+//! pub fn register(jobs: &mut nails::Jobs) {
+//!     nails_queue::install_with(jobs, |q| {
+//!         q.time_zone("America/Toronto")?;
+//!         q.register_command("clear_old_sessions", |_ctx| Ok(()));
+//!         Ok(())
+//!     })
+//!     .expect("valid nails-queue configuration");
+//! }
+//! ```
+//!
+//! Calling [`install`] or [`install_with`] configures [`DatabaseAdapter`],
+//! registers [`RecurringCommandJob`], and wires the `nails jobs*` CLI commands,
+//! schema preparation, and in-server supervisor into [`nails::Application`].
 
 pub mod adapter;
 pub mod batch;
@@ -23,14 +35,17 @@ pub(crate) mod schema;
 pub mod supervisor;
 pub mod worker;
 
+use std::any::Any;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use nails::error::{Error, Result};
-use nails::jobs::{Job, JobBackend, Jobs, ShutdownHandle};
+use nails::jobs::backend::{JobBackend, ShutdownHandle, active_backend};
+use nails::jobs::{Job, JobCtx, JobError, Jobs};
 
 pub use adapter::DatabaseAdapter;
-pub use batch::{Batch, BatchBuilder, BatchProgress, BatchStatus, BatchSweepResult, JobCtxBatchExt};
+pub use batch::{Batch, BatchAlreadyFinished, BatchBuilder, BatchProgress, BatchStatus, BatchSweepResult, JobCtxBatchExt};
 pub use concurrency::maintain_concurrency;
 pub use nails::jobs::{ConcurrencyLimit, DEFAULT_CONCURRENCY_DURATION, OnConflict};
 pub use ops::{
@@ -45,14 +60,90 @@ pub use schedule::{Schedule, TimeZone};
 pub use supervisor::{DispatcherConfig, SchedulerConfig, SupervisorConfig, SupervisorHandle, run_supervisor, spawn_supervisor};
 pub use worker::{WorkerConfig, WorkerHandle, clear_finished, spawn_worker_with, status, work, work_off, work_off_queues, work_with};
 
+/// Focused imports for application job files using `nails-queue` batches and
+/// concurrency limits (`use nails_queue::prelude::*;`).
+pub mod prelude {
+    pub use crate::batch::{Batch, BatchBuilder, BatchProgress, BatchStatus, JobCtxBatchExt};
+    pub use nails::jobs::{ConcurrencyLimit, OnConflict};
+}
+
+type CommandFn = Arc<dyn Fn(&mut JobCtx) -> Result<()> + Send + Sync>;
+
+/// Queue-specific configuration owned by [`SolidQueueBackend`] (swaps atomically
+/// with [`nails::jobs::install`]).
+#[derive(Default)]
+pub struct QueueConfig {
+    commands: HashMap<String, CommandFn>,
+    time_zone: Option<String>,
+}
+
+impl QueueConfig {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the default IANA timezone (or fixed offset) for recurring schedules
+    /// without an explicit zone, validating it eagerly via [`TimeZone::load`].
+    pub fn time_zone(&mut self, tz: &str) -> Result<&mut Self> {
+        let trimmed = tz.trim();
+        if trimmed.is_empty() {
+            self.time_zone = None;
+            return Ok(self);
+        }
+        TimeZone::load(trimmed)?;
+        self.time_zone = Some(trimmed.to_string());
+        Ok(self)
+    }
+
+    /// Registers a named Rust closure callable from `config/recurring.yml`
+    /// `command:` entries via [`RecurringCommandJob`].
+    pub fn register_command(&mut self, name: impl Into<String>, f: impl Fn(&mut JobCtx) -> Result<()> + Send + Sync + 'static) -> &mut Self {
+        self.commands.insert(name.into(), Arc::new(f));
+        self
+    }
+
+    pub(crate) fn configured_time_zone(&self) -> Option<&str> {
+        self.time_zone.as_deref()
+    }
+
+    pub(crate) fn has_command(&self, name: &str) -> bool {
+        self.commands.contains_key(name)
+    }
+
+    pub(crate) fn run_command(&self, name: &str, ctx: &mut JobCtx) -> Result<()> {
+        let cmd = self.commands.get(name).ok_or_else(|| {
+            Error::Job(JobError::UnknownJobClass(format!("unregistered recurring command '{name}' (register it with nails_queue::install_with)")))
+        })?;
+        cmd(ctx)
+    }
+}
+
 /// Configures `jobs` to use the RDBMS-backed [`DatabaseAdapter`], registers
 /// [`RecurringCommandJob`], and installs the `nails jobs*` CLI & in-server
-/// supervisor backend.
+/// supervisor backend with default [`QueueConfig`].
 pub fn install(jobs: &mut Jobs) -> &mut Jobs {
+    install_config(jobs, QueueConfig::default())
+}
+
+/// Like [`install`], with a closure to configure [`QueueConfig`] (default
+/// recurring timezone and named recurring commands).
+pub fn install_with(jobs: &mut Jobs, configure: impl FnOnce(&mut QueueConfig) -> Result<()>) -> Result<&mut Jobs> {
+    let mut config = QueueConfig::default();
+    configure(&mut config)?;
+    Ok(install_config(jobs, config))
+}
+
+fn install_config(jobs: &mut Jobs, config: QueueConfig) -> &mut Jobs {
     if !jobs.is_registered(RecurringCommandJob::name()) {
         jobs.register::<RecurringCommandJob>();
     }
-    jobs.adapter(Arc::new(DatabaseAdapter::default())).backend(Arc::new(SolidQueueBackend))
+    jobs.adapter(Arc::new(DatabaseAdapter::default())).backend(Arc::new(SolidQueueBackend::new(config)))
+}
+
+pub(crate) fn active_config() -> Arc<QueueConfig> {
+    active_backend()
+        .and_then(|b| b.as_any().downcast_ref::<SolidQueueBackend>().map(|sq| sq.config.clone()))
+        .unwrap_or_else(|| Arc::new(QueueConfig::default()))
 }
 
 impl ShutdownHandle for SupervisorHandle {
@@ -61,12 +152,24 @@ impl ShutdownHandle for SupervisorHandle {
     }
 }
 
-/// [`JobBackend`] wiring `nails jobs*` commands, table creation, and the
-/// in-process development/production supervisor into `nails::Application`.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct SolidQueueBackend;
+/// [`JobBackend`] wiring `nails jobs*` commands, table creation, recurring
+/// configuration, and the in-process supervisor into `nails::Application`.
+#[derive(Default, Clone)]
+pub struct SolidQueueBackend {
+    config: Arc<QueueConfig>,
+}
+
+impl SolidQueueBackend {
+    pub fn new(config: QueueConfig) -> Self {
+        Self { config: Arc::new(config) }
+    }
+}
 
 impl JobBackend for SolidQueueBackend {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
     fn prepare_schema(&self) -> Result<()> {
         schema::ensure_table()
     }

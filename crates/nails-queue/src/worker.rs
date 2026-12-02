@@ -17,9 +17,8 @@ use crate::supervisor::{DEFAULT_PROCESS_ALIVE_THRESHOLD, ResolvedQueues, resolve
 use nails::DateTime;
 use nails::db::{Dialect, ToValue, Value};
 use nails::error::{Error, Result};
-use nails::jobs::adapter::{block_on_shutdown_signal, spawn_second_signal_exit};
-use nails::jobs::envelope::{JobEnvelope, StoppingFn, test_stopping_reason};
-use nails::jobs::registry::{ExecutionOutcome, execute_envelope};
+use nails::jobs::JobEnvelope;
+use nails::jobs::backend::{ExecutionOutcome, StoppingFn, block_on_shutdown_signal, execute_envelope, spawn_second_signal_exit, test_stopping_reason};
 use nails::record::{with_connection, write_transaction};
 
 thread_local! {
@@ -197,7 +196,7 @@ fn claim_next_filtered(filter: &ClaimFilter<'_>) -> Result<Option<Claimed>> {
                             )
                         })?;
                         if updated > 0
-                            && let Some(bid) = claimed.envelope.batch_id
+                            && let Some(bid) = batch::envelope_batch_id(&claimed.envelope)
                         {
                             batch::delete_execution(claimed.id)?;
                             return Ok(ClaimSlotOutcome::Skip(Some(bid)));
@@ -307,7 +306,7 @@ fn run_claimed(claimed: Claimed, worker_stopping: Option<Arc<AtomicBool>>) -> Re
     let semaphore_id = claimed.semaphore_id;
     let concurrency_key = claimed.envelope.concurrency_key.clone();
     let concurrency_params = ConcurrencyParams::from_envelope(&claimed.envelope);
-    let batch_id = claimed.envelope.batch_id;
+    let batch_id = batch::envelope_batch_id(&claimed.envelope);
 
     let claim_lost = Arc::new(AtomicBool::new(false));
     let claim_lost_for_stop = claim_lost.clone();
@@ -468,12 +467,7 @@ pub fn work_off_queues(queues: &[String]) -> Result<usize> {
 }
 
 /// Internal test runner used by `nails::testing::perform_enqueued_jobs*` and `assert_performed_*`.
-pub(crate) fn work_off_filtered(
-    filter: &ClaimFilter<'_>,
-    propagate_errors: bool,
-    max_jobs: usize,
-    mut on_performed: impl FnMut(i64, JobEnvelope),
-) -> Result<usize> {
+pub(crate) fn work_off_filtered(filter: &ClaimFilter<'_>, propagate_errors: bool, max_jobs: usize, mut on_performed: impl FnMut(JobEnvelope)) -> Result<usize> {
     if !with_connection(|c| c.table_exists("nails_jobs"))? {
         return Ok(0);
     }
@@ -490,11 +484,10 @@ pub(crate) fn work_off_filtered(
         let Some(job) = claim_next_filtered(filter)? else {
             break;
         };
-        let row_id = job.id;
         let recorded = job.envelope.clone();
         let failed = run_claimed(job, None)?;
         count += 1;
-        on_performed(row_id, recorded);
+        on_performed(recorded);
         if propagate_errors && let Some(err) = failed {
             return Err(Error::Other(err));
         }

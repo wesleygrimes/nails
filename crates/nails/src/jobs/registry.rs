@@ -1,8 +1,8 @@
 //! Job registry, enqueue/perform lifecycle, callbacks, middleware, and Rails-format logging.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
 use chrono::TimeDelta;
@@ -22,7 +22,6 @@ type NextPerformFn<'a> = Box<dyn FnOnce(&mut JobCtx) -> Result<()> + 'a>;
 type JobRunnerFn = Box<dyn Fn(JobEnvelope, &'static str, Option<StoppingFn>, &[Middleware], &[TerminalFailureHook]) -> ExecutionOutcome + Send + Sync>;
 type EnqueueJsonFn = Box<dyn Fn(serde_json::Value, Option<String>, Option<i32>) -> Result<EnqueuedJob> + Send + Sync>;
 type ValidateJsonFn = Box<dyn Fn(&serde_json::Value) -> Result<()> + Send + Sync>;
-type CommandFn = Arc<dyn Fn(&mut JobCtx) -> Result<()> + Send + Sync>;
 type TerminalFailureHook = Arc<dyn Fn(&JobCtx, &Error) + Send + Sync>;
 
 /// Stateless continuation passed to [`Job::around_perform`]. Call `next.run(self, ctx)`
@@ -78,13 +77,11 @@ struct RegisteredJob {
 /// The job registry and Active Job configuration installed at boot via `Application::jobs`.
 pub struct Jobs {
     handlers: HashMap<&'static str, RegisteredJob>,
-    commands: HashMap<String, CommandFn>,
     middleware: Vec<Middleware>,
     terminal_failure_hooks: Vec<TerminalFailureHook>,
     queue_prefix: Option<String>,
     queue_delimiter: String,
     default_priority: i32,
-    time_zone: Option<String>,
     adapter: Arc<dyn QueueAdapter>,
     has_explicit_adapter: bool,
     backend: Option<Arc<dyn JobBackend>>,
@@ -94,13 +91,11 @@ impl Default for Jobs {
     fn default() -> Self {
         Self {
             handlers: HashMap::new(),
-            commands: HashMap::new(),
             middleware: Vec::new(),
             terminal_failure_hooks: Vec::new(),
             queue_prefix: None,
             queue_delimiter: "_".into(),
             default_priority: 0,
-            time_zone: None,
             adapter: Arc::new(InlineAdapter),
             has_explicit_adapter: false,
             backend: None,
@@ -149,12 +144,6 @@ impl Jobs {
         self
     }
 
-    /// Registers a named Rust closure callable from recurring `command:` entries.
-    pub fn register_command(&mut self, name: impl Into<String>, f: impl Fn(&mut JobCtx) -> Result<()> + Send + Sync + 'static) -> &mut Self {
-        self.commands.insert(name.into(), Arc::new(f));
-        self
-    }
-
     /// Registers app-wide middleware invoked around every job execution
     /// (Rust equivalent of `ActiveJob::Callbacks` `:execute` / `ApplicationJob`).
     pub fn around_perform(&mut self, f: impl Fn(&mut JobCtx, NextPerform<'_>) -> Result<()> + Send + Sync + 'static) -> &mut Self {
@@ -167,13 +156,6 @@ impl Jobs {
     /// deserialization failure, max reclaims exceeded, or panic).
     pub fn on_terminal_failure(&mut self, f: impl Fn(&JobCtx, &Error) + Send + Sync + 'static) -> &mut Self {
         self.terminal_failure_hooks.push(Arc::new(f));
-        self
-    }
-
-    /// Sets the default IANA timezone for recurring schedules without an explicit zone.
-    pub fn time_zone(&mut self, tz: impl Into<String>) -> &mut Self {
-        let tz = tz.into();
-        self.time_zone = if tz.is_empty() { None } else { Some(tz) };
         self
     }
 
@@ -227,10 +209,6 @@ impl Jobs {
         self.handlers.contains_key(name)
     }
 
-    pub fn configured_time_zone(&self) -> Option<&str> {
-        self.time_zone.as_deref()
-    }
-
     pub fn qualified_queue(&self, part: &str) -> String {
         match &self.queue_prefix {
             Some(prefix) if !prefix.is_empty() => format!("{prefix}{}{part}", self.queue_delimiter),
@@ -240,17 +218,6 @@ impl Jobs {
 
     pub(crate) fn configured_default_priority(&self) -> i32 {
         self.default_priority
-    }
-
-    pub fn has_command(&self, name: &str) -> bool {
-        self.commands.contains_key(name)
-    }
-
-    pub fn run_command(&self, name: &str, ctx: &mut JobCtx) -> Result<()> {
-        let cmd = self.commands.get(name).ok_or_else(|| {
-            Error::Job(JobError::UnknownJobClass(format!("unregistered recurring command '{name}' (register it with jobs.register_command)")))
-        })?;
-        cmd(ctx)
     }
 
     pub fn validate_job_json(&self, class_name: &str, args: &serde_json::Value) -> Result<()> {
@@ -327,10 +294,25 @@ pub fn active_backend() -> Option<Arc<dyn JobBackend>> {
 }
 
 /// Prepares the active [`JobBackend`]'s schema, if one is installed.
-pub fn prepare_schema() -> Result<()> {
+pub(crate) fn prepare_schema() -> Result<()> {
     match active_backend() {
         Some(backend) => backend.prepare_schema(),
         None => Ok(()),
+    }
+}
+
+fn warn_unsupported_concurrency(adapter: &dyn QueueAdapter, envelope: &JobEnvelope) {
+    if envelope.concurrency_key.is_none() || adapter.supports_concurrency() {
+        return;
+    }
+    static WARNED: OnceLock<Mutex<HashSet<(&'static str, String)>>> = OnceLock::new();
+    let seen = WARNED.get_or_init(|| Mutex::new(HashSet::new()));
+    if seen.lock().unwrap_or_else(|e| e.into_inner()).insert((adapter.name(), envelope.job_class.clone())) {
+        crate::log(format!(
+            "[ActiveJob] Adapter '{}' does not support concurrency limits; ignoring concurrency limit for {} (warning logged once per adapter/job).",
+            adapter.name(),
+            envelope.job_class
+        ));
     }
 }
 
@@ -350,17 +332,11 @@ pub(crate) fn enqueue_job<J: Job>(
     let adapter = registry.active_adapter();
     let queue_name = registry.qualified_queue(queue.as_deref().unwrap_or_else(|| job.queue()));
     let priority = resolve_priority(priority, job.priority(), registry.configured_default_priority());
-    let ctx = EnqueueCtx {
-        job_id: uuid_v4(),
-        job_class: J::name(),
-        queue_name,
-        priority,
-        scheduled_at,
-        metadata,
-        batch_id: adapter.current_batch_id(),
-        callback_batch_id: None,
-        status: None,
-    };
+    // Capture adapter-owned extensions synchronously before any `after_commit` deferral
+    // so ambient thread-local state (such as a `nails-queue` batch context) is preserved.
+    let mut extensions = BTreeMap::new();
+    adapter.capture_extensions(&mut extensions);
+    let ctx = EnqueueCtx { job_id: uuid_v4(), job_class: J::name(), queue_name, priority, scheduled_at, metadata, extensions, status: None };
     let should_defer = if BYPASS_AFTER_COMMIT.get() {
         false
     } else {
@@ -410,8 +386,8 @@ fn enqueue_now<J: Job>(mut job: J, mut ctx: EnqueueCtx, adapter: Arc<dyn QueueAd
     let mut envelope = JobEnvelope::build_for(&job, ctx.queue_name.clone(), ctx.priority, ctx.metadata.clone())?;
     envelope.job_id = ctx.job_id.clone();
     envelope.scheduled_at = ctx.scheduled_at;
-    envelope.batch_id = ctx.batch_id;
-    envelope.callback_batch_id = ctx.callback_batch_id;
+    envelope.extensions = ctx.extensions.clone();
+    warn_unsupported_concurrency(adapter.as_ref(), &envelope);
 
     let outcome = match ctx.scheduled_at {
         Some(at) => adapter.enqueue_at(&envelope, at)?,
@@ -439,7 +415,6 @@ pub fn perform_all_later(jobs: impl IntoIterator<Item = PendingJob>) -> Result<V
     let adapter = registry.active_adapter();
     let in_tx = crate::record::has_open_transaction();
     let default_defer = adapter.enqueue_after_transaction_commit_default();
-    let current_batch = adapter.current_batch_id();
 
     let mut immediate: Vec<(usize, PendingJob)> = Vec::new();
     let mut deferred: Vec<(usize, PendingJob)> = Vec::new();
@@ -448,9 +423,8 @@ pub fn perform_all_later(jobs: impl IntoIterator<Item = PendingJob>) -> Result<V
     for (idx, mut pending) in jobs.into_iter().enumerate() {
         pending.envelope.queue_name = registry.qualified_queue(&pending.envelope.queue_name);
         pending.envelope.priority = resolve_priority(pending.priority, None, registry.configured_default_priority());
-        if pending.envelope.batch_id.is_none() {
-            pending.envelope.batch_id = current_batch;
-        }
+        adapter.capture_extensions(&mut pending.envelope.extensions);
+        warn_unsupported_concurrency(adapter.as_ref(), &pending.envelope);
         let defer = match pending.after_commit {
             EnqueueAfterCommit::Always => in_tx,
             EnqueueAfterCommit::Never => false,

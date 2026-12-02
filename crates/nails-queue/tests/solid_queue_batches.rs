@@ -7,11 +7,12 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use nails::db::ToValue;
-use nails::jobs::{Attempts, Backoff, EnqueueAfterCommit, JobError, Jobs, OnError, RetryPolicy, perform_all_later};
+use nails::jobs::{Attempts, Backoff, EnqueueAfterCommit, Jobs, OnError, RetryPolicy, perform_all_later};
 use nails::prelude::*;
 use nails::record::with_connection;
 use nails::testing::{freeze_time, travel};
-use nails_queue::{Batch, BatchStatus, JobCtxBatchExt, work_off};
+use nails_queue::prelude::*;
+use nails_queue::{BatchAlreadyFinished, work_off};
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
@@ -65,7 +66,9 @@ impl Job for BatchWorkerJob {
     }
 
     fn perform(&mut self, ctx: &mut JobCtx) -> Result<()> {
-        push(format!("work:{}:batch={:?}:exec={}", self.label, ctx.batch_id, ctx.executions));
+        // Clearing user metadata must never clobber backend-owned batch correlation.
+        ctx.metadata.clear();
+        push(format!("work:{}:batch={:?}:exec={}", self.label, ctx.batch_id(), ctx.executions));
         if self.retry_once && ctx.executions == 1 {
             return Err(Error::Other("retry once".into()));
         }
@@ -83,9 +86,10 @@ struct BatchCallbackJob {
 
 impl Job for BatchCallbackJob {
     fn perform(&mut self, ctx: &mut JobCtx) -> Result<()> {
-        let batch = ctx.batch()?.expect("callback job must resolve its batch");
-        assert!(ctx.batch_id.is_none(), "callback job must never belong to the batch itself");
-        assert_eq!(ctx.callback_batch_id, Some(batch.id));
+        let batch = Batch::for_ctx(ctx)?.expect("Batch::for_ctx must resolve callback batch");
+        assert_eq!(ctx.batch()?.map(|b| b.id), Some(batch.id));
+        assert!(ctx.batch_id().is_none(), "callback job must never belong to the batch itself");
+        assert_eq!(ctx.callback_batch_id(), Some(batch.id));
         push(format!("cb:{}:status={:?}:meta_kind={}", self.kind, batch.status(), batch.metadata["kind"].as_str().unwrap_or("")));
         Ok(())
     }
@@ -102,7 +106,7 @@ impl Job for DeferredBatchJob {
     }
 
     fn perform(&mut self, ctx: &mut JobCtx) -> Result<()> {
-        push(format!("deferred:{}:batch={:?}", self.label, ctx.batch_id));
+        push(format!("deferred:{}:batch={:?}", self.label, ctx.batch_id()));
         Ok(())
     }
 }
@@ -158,14 +162,14 @@ fn batch_tracks_progress_and_fires_on_success_and_on_finish() {
         assert!(ev.contains(&"cb:finish:status=Completed:meta_kind=wrap_generation".to_string()), "ev={ev:?}");
         assert!(!ev.iter().any(|e| e.starts_with("cb:failure")), "on_failure must not run on succeeded batch");
 
-        // Adding to a finished batch fails with JobError::BatchAlreadyFinished.
+        // Adding to a finished batch fails with BatchAlreadyFinished.
         let err = done
             .add(|_| {
                 BatchWorkerJob { label: "late".into(), fail: false, retry_once: false }.perform_later()?;
                 Ok(())
             })
             .unwrap_err();
-        assert!(matches!(err, Error::Job(JobError::BatchAlreadyFinished(_))), "got: {err:?}");
+        assert!(err.is::<BatchAlreadyFinished>(), "got: {err:?}");
     });
 }
 

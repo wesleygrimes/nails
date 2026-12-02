@@ -264,12 +264,14 @@ impl Application {
                 serve(state, &bind, &port);
                 Ok(())
             }
-            cmd if cmd == "jobs" || cmd.starts_with("jobs:") => match crate::jobs::active_backend().and_then(|b| b.run_command(cmd, &args, &root, &env)) {
-                Some(res) => res,
-                None => Err(Error::Other(format!(
-                    "command '{cmd}' requires a queue backend (add `nails-queue` and call `nails_queue::install(jobs)` in `app/jobs/mod.rs`)"
-                ))),
-            },
+            cmd if cmd == "jobs" || cmd.starts_with("jobs:") => {
+                match crate::jobs::backend::active_backend().and_then(|b| b.run_command(cmd, &args, &root, &env)) {
+                    Some(res) => res,
+                    None => Err(Error::Other(format!(
+                        "command '{cmd}' requires a queue backend (add `nails-queue` and call `nails_queue::install(jobs)` in `app/jobs/mod.rs`)"
+                    ))),
+                }
+            }
             "db:migrate" => migration::migrate(&self.migrations).and_then(|_| migration::dump_schema(&root.join("db/schema.sql"))),
             "db:rollback" => {
                 let steps = step_arg(&args);
@@ -323,7 +325,7 @@ fn serve(state: Arc<AppState>, bind: &str, port: &str) {
     // inside the server in development, or anywhere NAILS_JOBS_IN_SERVER=1.
     let in_server = std::env::var("NAILS_JOBS_IN_SERVER").map(|v| v == "1").unwrap_or(env == "development");
     let supervisor = if in_server {
-        if let Some(backend) = crate::jobs::active_backend() {
+        if let Some(backend) = crate::jobs::backend::active_backend() {
             match backend.spawn_in_server(&state.root, &env) {
                 Ok(handle) => {
                     if handle.is_some() {
@@ -361,7 +363,7 @@ fn serve(state: Arc<AppState>, bind: &str, port: &str) {
         println!("* Listening on http://{addr}");
         println!("Use Ctrl-C to stop");
         let shutdown = async {
-            crate::jobs::wait_for_shutdown_signal().await;
+            crate::jobs::backend::wait_for_shutdown_signal().await;
             println!("\n- Gracefully stopping, waiting for requests to finish");
         };
         axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(shutdown).await.expect("server");
@@ -369,7 +371,7 @@ fn serve(state: Arc<AppState>, bind: &str, port: &str) {
     drop(runtime);
     // Drain HTTP first so in-flight requests finish enqueuing, then drain active jobs.
     if let Some(supervisor) = supervisor {
-        crate::jobs::spawn_second_signal_exit();
+        crate::jobs::backend::spawn_second_signal_exit();
         supervisor.shutdown();
     }
     println!("- Goodbye!");

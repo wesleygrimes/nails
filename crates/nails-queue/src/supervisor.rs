@@ -18,9 +18,7 @@ use crate::schema::{WHERE_UNBLOCKED_OPEN, ensure_table};
 use crate::worker::{ShutdownSignal, WorkerConfig, WorkerHandle, clear_finished, spawn_worker_for_process};
 use nails::db::ToValue;
 use nails::error::{Error, Result};
-use nails::jobs::adapter::{block_on_shutdown_signal, spawn_second_signal_exit};
-use nails::jobs::envelope::uuid_v4;
-use nails::jobs::registry::current_registry;
+use nails::jobs::backend::{block_on_shutdown_signal, spawn_second_signal_exit, uuid_v4};
 use nails::record::with_connection;
 
 /// Default threshold after which a silent process row is considered dead (5 minutes).
@@ -133,7 +131,7 @@ impl SupervisorConfig {
             }
         }
         if self.run_scheduler {
-            let default_tz = current_registry().configured_time_zone().map(str::to_string);
+            let default_tz = crate::active_config().configured_time_zone().map(str::to_string);
             let mut errors = Vec::new();
             for task in &self.recurring_tasks {
                 if let Err(e) = task.validate(default_tz.as_deref()) {

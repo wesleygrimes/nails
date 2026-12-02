@@ -544,6 +544,35 @@ fn jobs_mail_and_fixtures() {
     let get = |i| row[0].get_index::<String>(i).unwrap();
     assert_eq!([get(0), get(1), get(2), get(3)], ["2030-01-08 12:00:00", "2030-01-10 13:00:00", "2030-01-10 12:00:00", "2030-01-10"]);
 
+    // Error::is<E>() works for both Error::Custom and Error::Job(JobError).
+    #[derive(Debug)]
+    struct CustomRateLimit;
+    impl std::fmt::Display for CustomRateLimit {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("rate limited")
+        }
+    }
+    impl std::error::Error for CustomRateLimit {}
+    assert!(Error::custom(CustomRateLimit).is::<CustomRateLimit>());
+    assert!(!Error::custom(CustomRateLimit).is::<JobError>());
+    assert!(Error::Job(JobError::Enqueue("boom".into())).is::<JobError>());
+
+    // Capability flags on built-in adapters.
+    assert!(!nails::jobs::QueueAdapter::supports_concurrency(&TestAdapter::new()));
+    assert!(!nails::jobs::QueueAdapter::supports_concurrency(&nails::jobs::InlineAdapter));
+
+    // Non-testable adapters (such as InlineAdapter) fail loudly on nails::testing job assertions
+    // instead of passing vacuously.
+    let mut inline_jobs = Jobs::default();
+    inline_jobs.adapter(std::sync::Arc::new(nails::jobs::InlineAdapter));
+    nails::jobs::install(inline_jobs);
+    let panic_payload = catch_unwind(AssertUnwindSafe(|| {
+        assert_no_enqueued_jobs(|| ());
+    }))
+    .unwrap_err();
+    let msg = panic_payload.downcast_ref::<String>().map(String::as_str).or_else(|| panic_payload.downcast_ref::<&str>().copied()).unwrap_or("");
+    assert!(msg.contains("Inline"), "expected adapter name in panic message, got: {msg}");
+
     std::fs::write(dir.join("events.yml"), "bad:\n  starts_at: {{ yesterday }}\n").unwrap();
     let error = load_fixtures(&dir).unwrap_err().to_string();
     assert!(error.contains("unknown placeholder {{ yesterday }}"), "{error}");

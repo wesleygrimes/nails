@@ -1,17 +1,19 @@
 //! Active Job with a lean [`QueueAdapter`] boundary, resumable multi-step
-//! [`continuation`]s, typed [`retry`] and discard policies, per-job
-//! [`concurrency`] configuration, and an in-memory [`TestAdapter`].
+//! continuations, typed retry and discard policies, per-job concurrency
+//! configuration, and an in-memory [`TestAdapter`].
 //!
 //! For a persistent SQLite/PostgreSQL queue with workers, semaphores, tracked
 //! batches, recurring schedules, and a multi-pool supervisor, install the
 //! companion `nails-queue` crate (`nails_queue::install(jobs)`).
+//!
+//! Queue backend crate authors should import SPI traits and hooks from [`backend`].
 
-pub mod adapter;
-pub mod concurrency;
-pub mod continuation;
-pub mod envelope;
-pub mod registry;
-pub mod retry;
+mod adapter;
+mod concurrency;
+mod continuation;
+mod envelope;
+mod registry;
+mod retry;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -27,21 +29,27 @@ use crate::DateTime;
 use crate::error::{Error, Result};
 use crate::record::Model;
 
-pub use adapter::{
-    InlineAdapter, JobBackend, QueueAdapter, ShutdownHandle, TestAdapter, TestJobFilter, block_on_shutdown_signal, spawn_second_signal_exit,
-    wait_for_shutdown_signal,
-};
+pub use adapter::{InlineAdapter, QueueAdapter, TestAdapter};
 pub use concurrency::{ConcurrencyLimit, DEFAULT_CONCURRENCY_DURATION, OnConflict};
 pub use continuation::{Advanceable, ContinuationConfig, ContinuationState, Step};
-pub use envelope::{
-    Callback, EnqueueAfterCommit, EnqueueCtx, EnqueueResult, EnqueueStatus, EnqueuedJob, JobCtx, JobEnvelope, JobError, StoppingFn, TestStoppingPredicate,
-    default_job_name, test_stopping_reason, uuid_v4, with_test_stopping,
-};
-pub use registry::{
-    ExecutionOutcome, Jobs, NextPerform, Perform, active_adapter, active_backend, current_registry, execute_envelope, install, perform_all_later,
-    prepare_schema, without_after_commit_deferral,
-};
+pub use envelope::{Callback, EnqueueAfterCommit, EnqueueCtx, EnqueueResult, EnqueueStatus, EnqueuedJob, JobCtx, JobEnvelope, JobError, default_job_name};
+pub use registry::{Jobs, NextPerform, Perform, active_adapter, install, perform_all_later};
 pub use retry::{Attempts, Backoff, DEFAULT_JITTER, DEFAULT_RETRY_WAIT, OnError, RetryPolicy};
+
+pub(crate) use registry::prepare_schema;
+
+/// Service Provider Interface (SPI) for queue backend crates (such as `nails-queue`).
+///
+/// Application code should import from `nails::prelude::*` or `nails::jobs::*`
+/// rather than this module.
+pub mod backend {
+    pub use super::adapter::{
+        JobBackend, QueueWatermark, ShutdownHandle, TestJobFilter, TestableQueueAdapter, block_on_shutdown_signal, spawn_second_signal_exit,
+        wait_for_shutdown_signal,
+    };
+    pub use super::envelope::{StoppingFn, TestStoppingPredicate, test_stopping_reason, uuid_v4, with_test_stopping};
+    pub use super::registry::{ExecutionOutcome, active_backend, current_registry, execute_envelope, without_after_commit_deferral};
+}
 
 /// A background job. Its struct fields are its typed arguments (serialized as JSON).
 ///
@@ -240,7 +248,7 @@ impl<J: Job> JobBuilder<J> {
         let priority = self.priority.or_else(|| self.job.priority());
         let mut envelope = JobEnvelope::build_for(&self.job, queue_name, priority.unwrap_or(0), self.metadata)?;
         envelope.scheduled_at = self.scheduled_at;
-        envelope.batch_id = active_adapter().current_batch_id();
+        active_adapter().capture_extensions(&mut envelope.extensions);
         Ok(PendingJob { job_class: J::name(), after_commit: J::enqueue_after_transaction_commit(), priority, envelope })
     }
 }

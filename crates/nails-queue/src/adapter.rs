@@ -12,8 +12,8 @@ use crate::worker::{ClaimFilter, work_off_filtered};
 use nails::DateTime;
 use nails::db::{ToValue, Value};
 use nails::error::Result;
-use nails::jobs::adapter::{QueueAdapter, TestJobFilter};
-use nails::jobs::envelope::{EnqueueResult, JobEnvelope, test_stopping_reason};
+use nails::jobs::backend::{QueueWatermark, TestJobFilter, TestableQueueAdapter, test_stopping_reason};
+use nails::jobs::{EnqueueResult, JobEnvelope, QueueAdapter};
 use nails::record::{with_connection, write_transaction};
 
 /// Nails' default Solid Queue-style database adapter backed by `nails_jobs`
@@ -65,7 +65,7 @@ impl QueueAdapter for DatabaseAdapter {
             }
         }
 
-        let needs_tx = jobs.len() > 500 || !concurrency_due.is_empty() || jobs.iter().any(|j| j.batch_id.is_some());
+        let needs_tx = jobs.len() > 500 || !concurrency_due.is_empty() || jobs.iter().any(|j| batch::envelope_batch_id(j).is_some());
         let run = || -> Result<Vec<Result<EnqueueResult>>> {
             let mut results: Vec<Option<Result<EnqueueResult>>> = (0..jobs.len()).map(|_| None).collect();
 
@@ -75,7 +75,7 @@ impl QueueAdapter for DatabaseAdapter {
                 let slice: Vec<&JobEnvelope> = chunk.iter().map(|(_, j)| *j).collect();
                 let ids = insert_rows_batch(&slice)?;
                 for ((idx, job), id) in chunk.iter().zip(ids) {
-                    if let Some(bid) = job.batch_id {
+                    if let Some(bid) = batch::envelope_batch_id(job) {
                         batch_groups.entry(bid).or_default().push(id);
                     }
                     results[*idx] = Some(Ok(EnqueueResult::Enqueued(Some(id.to_string()))));
@@ -104,6 +104,10 @@ impl QueueAdapter for DatabaseAdapter {
         false
     }
 
+    fn supports_concurrency(&self) -> bool {
+        true
+    }
+
     fn is_stopping(&self, job: Option<&JobEnvelope>) -> Option<String> {
         if self.stopping.load(Ordering::Acquire) {
             return Some("stopping".into());
@@ -111,20 +115,26 @@ impl QueueAdapter for DatabaseAdapter {
         test_stopping_reason(job)
     }
 
-    fn current_batch_id(&self) -> Option<i64> {
-        batch::current_batch_id()
+    fn capture_extensions(&self, extensions: &mut BTreeMap<String, String>) {
+        batch::capture_batch_extension(extensions);
     }
 
-    fn queue_watermark(&self) -> i64 {
-        schema::max_job_id()
+    fn as_testable(&self) -> Option<&dyn TestableQueueAdapter> {
+        Some(self)
+    }
+}
+
+impl TestableQueueAdapter for DatabaseAdapter {
+    fn queue_watermark(&self) -> QueueWatermark {
+        QueueWatermark::new(schema::max_job_id().max(0) as u64)
     }
 
     fn enqueued_envelopes_matching(&self, filter: &TestJobFilter) -> Result<Vec<JobEnvelope>> {
         schema::select_open_envelopes_matching(filter)
     }
 
-    fn enqueued_envelopes_after(&self, watermark: i64, class_name: Option<&str>) -> Result<Vec<JobEnvelope>> {
-        schema::select_enqueued_envelopes_after(watermark, class_name)
+    fn enqueued_envelopes_after(&self, watermark: QueueWatermark, class_name: Option<&str>) -> Result<Vec<JobEnvelope>> {
+        schema::select_enqueued_envelopes_after(watermark.as_u64() as i64, class_name)
     }
 
     fn last_failed_error(&self) -> Option<String> {
@@ -134,17 +144,17 @@ impl QueueAdapter for DatabaseAdapter {
     fn work_off_for_test(
         &self,
         filter: &TestJobFilter,
-        min_id: Option<i64>,
+        after: Option<QueueWatermark>,
         propagate_errors: bool,
         max_jobs: usize,
-        on_performed: &mut dyn FnMut(i64, JobEnvelope),
+        on_performed: &mut dyn FnMut(JobEnvelope),
     ) -> Result<usize> {
         let claim_filter = ClaimFilter {
             queues: &filter.queues,
             only_classes: &filter.only_classes,
             except_classes: &filter.except_classes,
             due_before: filter.due_before,
-            min_id,
+            min_id: after.map(|w| w.as_u64() as i64),
             process_id: None,
         };
         work_off_filtered(&claim_filter, propagate_errors, max_jobs, on_performed)
@@ -180,14 +190,14 @@ fn insert_single_job(job: &JobEnvelope, at: DateTime) -> Result<EnqueueResult> {
                 SlotResolution::Discard => return Ok(EnqueueResult::Discarded),
             };
             let id = insert_row(job, at, sem_id, blocked_until)?;
-            if let Some(bid) = job.batch_id {
+            if let Some(bid) = batch::envelope_batch_id(job) {
                 batch::attach_jobs(bid, &[id])?;
             }
             Ok(EnqueueResult::Enqueued(Some(id.to_string())))
         });
     }
 
-    if let Some(bid) = job.batch_id {
+    if let Some(bid) = batch::envelope_batch_id(job) {
         return write_transaction(|| {
             let id = insert_row(job, at, None, None)?;
             batch::attach_jobs(bid, &[id])?;
@@ -239,8 +249,8 @@ fn insert_rows_with_slots(rows: &[(&JobEnvelope, DateTime, Option<i64>, Option<D
         binds.push(c_conflict.to_value());
         binds.push(semaphore_id.to_value());
         binds.push(blocked_until.to_value());
-        binds.push(job.batch_id.to_value());
-        binds.push(job.callback_batch_id.to_value());
+        binds.push(batch::envelope_batch_id(job).to_value());
+        binds.push(batch::envelope_callback_batch_id(job).to_value());
         binds.push(at.to_value());
         binds.push(now.to_value());
     }

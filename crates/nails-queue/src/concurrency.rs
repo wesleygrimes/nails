@@ -10,10 +10,10 @@ use crate::schema::{WHERE_OPEN, ensure_table};
 use nails::DateTime;
 use nails::db::{Dialect, ToValue};
 use nails::error::Result;
-use nails::jobs::envelope::JobEnvelope;
+use nails::jobs::JobEnvelope;
 use nails::record::{with_connection, write_transaction};
 
-pub use nails::jobs::concurrency::{ConcurrencyLimit, DEFAULT_CONCURRENCY_DURATION, OnConflict};
+pub use nails::jobs::{ConcurrencyLimit, DEFAULT_CONCURRENCY_DURATION, OnConflict};
 
 /// Normalized concurrency settings decoded from a [`JobEnvelope`] or database row.
 /// Centralizes default limit (`1`) and [`DEFAULT_CONCURRENCY_DURATION`].

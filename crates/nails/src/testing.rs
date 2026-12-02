@@ -19,7 +19,8 @@ use crate::db::{Connection, Value};
 use crate::app::{AppState, Application};
 use crate::controller::{Request, Response};
 use crate::error::{Error, Result};
-use crate::jobs::{JobEnvelope, TestJobFilter};
+use crate::jobs::JobEnvelope;
+use crate::jobs::backend::{QueueWatermark, TestJobFilter, TestableQueueAdapter, with_test_stopping};
 use crate::record::{Model, ToParam, with_connection};
 
 pub use serde_json::json;
@@ -56,7 +57,9 @@ impl Drop for TestTransaction {
         if self.open {
             IN_TEST_TRANSACTION.set(IN_TEST_TRANSACTION.get().saturating_sub(1));
             let _ = with_connection(|c| c.rollback());
-            let _ = crate::jobs::active_adapter().clear_for_test();
+            if let Some(testable) = crate::jobs::active_adapter().as_testable() {
+                let _ = testable.clear_for_test();
+            }
             crate::mailer::clear_deliveries();
             PERFORMED_LOG.with(|log| log.borrow_mut().clear());
         }
@@ -321,40 +324,63 @@ impl JobFilter {
     }
 }
 
-fn last_job_id() -> i64 {
-    crate::jobs::active_adapter().queue_watermark()
+#[track_caller]
+fn with_testable_adapter<T>(f: impl FnOnce(&dyn TestableQueueAdapter) -> T) -> T {
+    let adapter = crate::jobs::active_adapter();
+    let testable = adapter.as_testable().unwrap_or_else(|| {
+        panic!(
+            "nails::testing job helpers require a testable QueueAdapter (such as TestAdapter or nails_queue::DatabaseAdapter), \
+             but the active adapter is '{}'",
+            adapter.name()
+        )
+    });
+    f(testable)
 }
 
-fn perform_filtered_jobs(filter: &JobFilter, min_id: Option<i64>, propagate_errors: bool, max_jobs: usize) -> Result<usize> {
+#[track_caller]
+fn last_job_id() -> QueueWatermark {
+    with_testable_adapter(|t| t.queue_watermark())
+}
+
+#[track_caller]
+fn perform_filtered_jobs(filter: &JobFilter, after: Option<QueueWatermark>, propagate_errors: bool, max_jobs: usize) -> Result<usize> {
     let test_filter = filter.to_test_filter();
-    crate::jobs::active_adapter().work_off_for_test(&test_filter, min_id, propagate_errors, max_jobs, &mut |row_id, recorded| {
-        PERFORMED.set(PERFORMED.get() + 1);
-        PERFORMED_LOG.with(|log| log.borrow_mut().push((row_id, recorded)));
+    with_testable_adapter(|t| {
+        t.work_off_for_test(&test_filter, after, propagate_errors, max_jobs, &mut |recorded| {
+            PERFORMED.set(PERFORMED.get() + 1);
+            PERFORMED_LOG.with(|log| log.borrow_mut().push(recorded));
+        })
     })
 }
 
+#[track_caller]
 fn enqueued_jobs_matching(filter: &JobFilter) -> i64 {
-    crate::jobs::active_adapter().enqueued_envelopes_matching(&filter.to_test_filter()).map(|v| v.len() as i64).unwrap_or(0)
+    with_testable_adapter(|t| t.enqueued_envelopes_matching(&filter.to_test_filter()).expect("enqueued jobs").len() as i64)
 }
 
 /// Returns all open (unfinished, unfailed) job envelopes currently queued in
 /// the active adapter.
+#[track_caller]
 pub fn pending_job_envelopes() -> Vec<JobEnvelope> {
-    crate::jobs::active_adapter().enqueued_envelopes_matching(&TestJobFilter::default()).unwrap_or_default()
+    with_testable_adapter(|t| t.enqueued_envelopes_matching(&TestJobFilter::default()).expect("pending job envelopes"))
 }
 
 /// Returns the most recent terminal job failure message recorded by the active
 /// adapter, if any.
+#[track_caller]
 pub fn last_failed_job_error() -> Option<String> {
-    crate::jobs::active_adapter().last_failed_error()
+    with_testable_adapter(|t| t.last_failed_error())
 }
 
 /// Clears any in-memory test queue state on the active adapter.
 pub fn clear_enqueued_jobs() {
-    let _ = crate::jobs::active_adapter().clear_for_test();
+    if let Some(t) = crate::jobs::active_adapter().as_testable() {
+        let _ = t.clear_for_test();
+    }
 }
 
 /// Jobs waiting in the queue right now.
+#[track_caller]
 pub fn enqueued_jobs() -> i64 {
     enqueued_jobs_matching(&JobFilter::new())
 }
@@ -391,7 +417,7 @@ pub fn assert_enqueued_with<J: crate::Job, T>(matches: impl Fn(&J) -> bool, bloc
     let before = last_job_id();
     let result = block();
     let name = crate::jobs::job_name::<J>();
-    let envelopes = crate::jobs::active_adapter().enqueued_envelopes_after(before, Some(name)).expect("enqueued jobs");
+    let envelopes = with_testable_adapter(|t| t.enqueued_envelopes_after(before, Some(name)).expect("enqueued jobs"));
     let found = envelopes.iter().any(|env| serde_json::from_value::<J>(env.arguments.clone()).is_ok_and(|job| matches(&job)));
     let args: Vec<_> = envelopes.iter().map(|e| &e.arguments).collect();
     assert!(found, "No matching {name} was enqueued. Enqueued {name} arguments: {args:?}");
@@ -406,7 +432,7 @@ pub fn assert_enqueued_envelope_with<J: crate::Job, T>(matches: impl Fn(&JobEnve
     let before = last_job_id();
     let result = block();
     let name = crate::jobs::job_name::<J>();
-    let envelopes = crate::jobs::active_adapter().enqueued_envelopes_after(before, Some(name)).expect("enqueued job envelopes");
+    let envelopes = with_testable_adapter(|t| t.enqueued_envelopes_after(before, Some(name)).expect("enqueued job envelopes"));
     let found = envelopes.iter().any(|env| serde_json::from_value::<J>(env.arguments.clone()).is_ok_and(|job| matches(env, &job)));
     assert!(found, "No matching {name} envelope was enqueued. Enqueued {name} envelopes: {envelopes:?}");
     result
@@ -414,23 +440,26 @@ pub fn assert_enqueued_envelope_with<J: crate::Job, T>(matches: impl Fn(&JobEnve
 
 thread_local! {
     static PERFORMED: Cell<usize> = const { Cell::new(0) };
-    static PERFORMED_LOG: RefCell<Vec<(i64, JobEnvelope)>> = const { RefCell::new(Vec::new()) };
+    static PERFORMED_LOG: RefCell<Vec<JobEnvelope>> = const { RefCell::new(Vec::new()) };
 }
 
 /// `perform_enqueued_jobs`: runs every due job on this thread, propagating
 /// unhandled terminal job failures and panics.
+#[track_caller]
 pub fn perform_enqueued_jobs() -> usize {
     perform_filtered_jobs(&JobFilter::new(), None, true, 1000).expect("perform enqueued jobs")
 }
 
 /// Runs every due job on this thread without propagating terminal job failures
-/// (recording `failed_at` and `last_error` in `nails_jobs` instead).
+/// (recording terminal failure metadata instead).
+#[track_caller]
 pub fn perform_enqueued_jobs_allowing_errors() -> usize {
     perform_filtered_jobs(&JobFilter::new(), None, false, 1000).expect("perform enqueued jobs")
 }
 
 /// Runs due jobs matching `filter`, leaving non-matching rows untouched.
 /// Propagates unhandled terminal job failures.
+#[track_caller]
 pub fn perform_enqueued_jobs_with(filter: JobFilter) -> usize {
     perform_filtered_jobs(&filter, None, true, 1000).expect("perform enqueued jobs")
 }
@@ -465,7 +494,7 @@ pub fn assert_performed_jobs_with<T>(n: usize, filter: JobFilter, block: impl Fn
     let result = block();
     perform_filtered_jobs(&filter, Some(before_id), true, 1000).expect("perform enqueued jobs");
 
-    let ran = PERFORMED_LOG.with(|l| l.borrow()[before_log..].iter().filter(|(_, env)| filter.matches_envelope(env)).count());
+    let ran = PERFORMED_LOG.with(|l| l.borrow()[before_log..].iter().filter(|env| filter.matches_envelope(env)).count());
     assert_eq!(ran, n, "expected {n} performed jobs matching {filter:?}, but {ran} ran");
     result
 }
@@ -480,8 +509,7 @@ pub fn assert_performed_with<J: crate::Job, T>(matches: impl Fn(&J) -> bool, blo
     perform_filtered_jobs(&JobFilter::new(), Some(before_id), true, 1000).expect("perform enqueued jobs");
 
     let name = crate::jobs::job_name::<J>();
-    let envelopes: Vec<JobEnvelope> =
-        PERFORMED_LOG.with(|l| l.borrow()[before_log..].iter().filter(|(_, env)| env.job_class == name).map(|(_, env)| env.clone()).collect());
+    let envelopes: Vec<JobEnvelope> = PERFORMED_LOG.with(|l| l.borrow()[before_log..].iter().filter(|env| env.job_class == name).cloned().collect());
 
     let found = envelopes.iter().any(|env| serde_json::from_value::<J>(env.arguments.clone()).is_ok_and(|job| matches(&job)));
     let args: Vec<_> = envelopes.iter().map(|e| &e.arguments).collect();
@@ -546,7 +574,7 @@ pub fn interrupt_job_during_step<J: crate::Job, C: serde::Serialize, T>(step_nam
         }
         Some(format!("test interrupt during step '{step_name}'"))
     });
-    crate::jobs::with_test_stopping(predicate, block)
+    with_test_stopping(predicate, block)
 }
 
 /// `interrupt_job_after_step(step_name) { ... }`: triggers a cooperative
@@ -566,7 +594,7 @@ pub fn interrupt_job_after_step<J: crate::Job, T>(step_name: &str, block: impl F
             None
         }
     });
-    crate::jobs::with_test_stopping(predicate, block)
+    with_test_stopping(predicate, block)
 }
 
 /// `assert_changes -> { post.title }, from: "a", to: "b" do ... end`

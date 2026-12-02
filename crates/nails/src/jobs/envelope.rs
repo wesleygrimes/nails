@@ -33,8 +33,6 @@ pub enum JobError {
     Checkpoint(String),
     /// `ActiveJob::Continuation::ResumeLimitError`
     ResumeLimit(String),
-    /// `SolidQueue::Batch::AlreadyFinished`
-    BatchAlreadyFinished(String),
     /// Adapter does not support the requested operation (e.g. `InlineAdapter::enqueue_at`).
     Unsupported(String),
 }
@@ -50,7 +48,6 @@ impl JobError {
             JobError::InvalidStep(_) => "ActiveJob::Continuation::InvalidStepError",
             JobError::Checkpoint(_) => "ActiveJob::Continuation::CheckpointError",
             JobError::ResumeLimit(_) => "ActiveJob::Continuation::ResumeLimitError",
-            JobError::BatchAlreadyFinished(_) => "SolidQueue::Batch::AlreadyFinished",
             JobError::Unsupported(_) => "NotImplementedError",
         }
     }
@@ -66,7 +63,6 @@ impl fmt::Display for JobError {
             | JobError::InvalidStep(m)
             | JobError::Checkpoint(m)
             | JobError::ResumeLimit(m)
-            | JobError::BatchAlreadyFinished(m)
             | JobError::Unsupported(m) => f.write_str(m),
             JobError::Interrupted { reason } => write!(f, "Job interrupted ({reason})"),
         }
@@ -187,10 +183,9 @@ pub struct JobEnvelope {
     pub concurrency_duration_secs: Option<u64>,
     #[serde(default)]
     pub concurrency_on_conflict: Option<OnConflict>,
+    /// Adapter-owned correlation/extension fields (kept separate from user-mutable `metadata`).
     #[serde(default)]
-    pub batch_id: Option<i64>,
-    #[serde(default)]
-    pub callback_batch_id: Option<i64>,
+    pub extensions: BTreeMap<String, String>,
 }
 
 impl JobEnvelope {
@@ -222,8 +217,7 @@ impl JobEnvelope {
             concurrency_limit,
             concurrency_duration_secs,
             concurrency_on_conflict,
-            batch_id: None,
-            callback_batch_id: None,
+            extensions: BTreeMap::new(),
         })
     }
 }
@@ -237,9 +231,15 @@ pub struct EnqueueCtx {
     pub priority: i32,
     pub scheduled_at: Option<DateTime>,
     pub metadata: BTreeMap<String, String>,
-    pub batch_id: Option<i64>,
-    pub callback_batch_id: Option<i64>,
+    pub(crate) extensions: BTreeMap<String, String>,
     pub status: Option<EnqueueStatus>,
+}
+
+impl EnqueueCtx {
+    /// Reads a backend-owned extension value captured for this enqueue.
+    pub fn extension(&self, key: &str) -> Option<&str> {
+        self.extensions.get(key).map(String::as_str)
+    }
 }
 
 /// Callback checked at continuation checkpoints to ask whether the worker or
@@ -287,8 +287,7 @@ pub struct JobCtx {
     pub enqueued_at: Option<DateTime>,
     pub scheduled_at: Option<DateTime>,
     pub metadata: BTreeMap<String, String>,
-    pub batch_id: Option<i64>,
-    pub callback_batch_id: Option<i64>,
+    extensions: BTreeMap<String, String>,
     pub(crate) exception_executions: BTreeMap<String, u32>,
     pub(crate) continuation: ContinuationRunner,
     pub(crate) stopping: Option<StoppingFn>,
@@ -310,13 +309,17 @@ impl JobCtx {
             enqueued_at: envelope.enqueued_at,
             scheduled_at: envelope.scheduled_at,
             metadata: envelope.metadata.clone(),
-            batch_id: envelope.batch_id,
-            callback_batch_id: envelope.callback_batch_id,
+            extensions: envelope.extensions.clone(),
             exception_executions: envelope.exception_executions.clone(),
             continuation: ContinuationRunner::new(state, envelope.job_class.clone(), envelope.job_id.clone()),
             stopping,
             adapter_name,
         }
+    }
+
+    /// Reads a backend-owned extension value (such as `nails-queue` batch correlation).
+    pub fn extension(&self, key: &str) -> Option<&str> {
+        self.extensions.get(key).map(String::as_str)
     }
 
     /// Name of the active queue adapter running this job (e.g. `"NailsQueue"`, `"Inline"`).
@@ -357,8 +360,7 @@ impl JobCtx {
             concurrency_limit: None,
             concurrency_duration_secs: None,
             concurrency_on_conflict: None,
-            batch_id: self.batch_id,
-            callback_batch_id: self.callback_batch_id,
+            extensions: self.extensions.clone(),
         }
     }
 

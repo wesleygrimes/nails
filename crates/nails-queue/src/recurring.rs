@@ -13,13 +13,12 @@ use crate::worker::ShutdownSignal;
 use nails::DateTime;
 use nails::db::{Row, ToValue};
 use nails::error::{Error, Result};
-use nails::jobs::Job;
-use nails::jobs::envelope::{EnqueueStatus, JobCtx};
-use nails::jobs::registry::{current_registry, without_after_commit_deferral};
+use nails::jobs::backend::{current_registry, without_after_commit_deferral};
+use nails::jobs::{EnqueueStatus, Job, JobCtx};
 use nails::record::{transaction, with_connection, write_transaction};
 
 /// Built-in job that runs named Rust commands registered with
-/// [`nails::jobs::Jobs::register_command`], replacing Solid Queue's `eval`-based
+/// [`crate::QueueConfig::register_command`], replacing Solid Queue's `eval`-based
 /// `SolidQueue::RecurringJob`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecurringCommandJob {
@@ -32,7 +31,7 @@ impl Job for RecurringCommandJob {
     }
 
     fn perform(&mut self, ctx: &mut JobCtx) -> Result<()> {
-        current_registry().run_command(&self.command, ctx)
+        crate::active_config().run_command(&self.command, ctx)
     }
 }
 
@@ -108,9 +107,9 @@ impl RecurringTaskConfig {
             registry.validate_job_json(class_name, &self.arguments)?;
         }
         if let Some(command) = &self.command
-            && !registry.has_command(command)
+            && !crate::active_config().has_command(command)
         {
-            return Err(Error::Other(format!("recurring task '{}': unregistered command '{command}' (register it with jobs.register_command)", self.key)));
+            return Err(Error::Other(format!("recurring task '{}': unregistered command '{command}' (register it with nails_queue::install_with)", self.key)));
         }
         Ok(parsed)
     }
@@ -256,7 +255,7 @@ pub fn sync_static_tasks(tasks: &[RecurringTaskConfig]) -> Result<Vec<RecurringT
 pub fn create_dynamic_task(mut task: RecurringTaskConfig) -> Result<RecurringTask> {
     ensure_table()?;
     task.is_static = false;
-    let default_tz = current_registry().configured_time_zone().map(str::to_string);
+    let default_tz = crate::active_config().configured_time_zone().map(str::to_string);
     task.validate(default_tz.as_deref())?;
     let now = nails::now();
     let args = task.arguments.to_string();
@@ -413,7 +412,7 @@ pub fn enqueue_recurring_task(task: &RecurringTask, run_at: DateTime) -> Result<
 /// Ideal for deterministic tests using `nails::testing::travel_to`.
 pub fn tick_recurring_tasks(now: DateTime) -> Result<usize> {
     let tasks = list_recurring_tasks(None)?;
-    let default_tz = current_registry().configured_time_zone().map(str::to_string);
+    let default_tz = crate::active_config().configured_time_zone().map(str::to_string);
     let mut enqueued = 0usize;
     let probe = now - chrono::TimeDelta::seconds(1);
     for task in &tasks {
@@ -434,7 +433,7 @@ pub fn tick_recurring_tasks(now: DateTime) -> Result<usize> {
 
 /// Background scheduler loop run by [`crate::supervisor::spawn_supervisor`].
 pub(crate) fn scheduler_loop(static_tasks: Vec<RecurringTaskConfig>, dynamic_tasks_enabled: bool, polling_interval: Duration, stopping: ShutdownSignal) {
-    let default_tz = current_registry().configured_time_zone().map(str::to_string);
+    let default_tz = crate::active_config().configured_time_zone().map(str::to_string);
     let valid_static: Vec<RecurringTaskConfig> = static_tasks
         .into_iter()
         .filter(|t| match t.validate(default_tz.as_deref()) {

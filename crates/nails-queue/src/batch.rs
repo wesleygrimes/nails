@@ -3,6 +3,8 @@
 //! stalled-batch sweeper (`SolidQueue::Batch` & `SolidQueue::BatchExecution`).
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::fmt;
 use std::time::Duration;
 
 use chrono::TimeDelta;
@@ -13,23 +15,83 @@ use crate::schema::ensure_table;
 use nails::DateTime;
 use nails::db::{Row, ToValue};
 use nails::error::{Error, Result};
-use nails::jobs::envelope::{JobCtx, JobEnvelope, JobError, uuid_v4};
-use nails::jobs::{Job, PendingJob};
+use nails::jobs::backend::uuid_v4;
+use nails::jobs::{Job, JobCtx, JobEnvelope, JobError, PendingJob};
 use nails::record::{has_open_transaction, transaction, with_connection, write_transaction};
 
-/// Extension trait adding [`Batch`] lookup to [`nails::JobCtx`] (`ActiveJob::BatchId#batch`).
+pub(crate) const BATCH_ID_EXT: &str = "nails_queue.batch_id";
+pub(crate) const CALLBACK_BATCH_ID_EXT: &str = "nails_queue.callback_batch_id";
+
+/// Error returned when adding jobs to a [`Batch`] that has already finished
+/// (`SolidQueue::Batch::AlreadyFinished`), wrapped in [`nails::Error::Custom`].
+/// Match via `err.is::<BatchAlreadyFinished>()` or `err.downcast_ref::<BatchAlreadyFinished>()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchAlreadyFinished(pub String);
+
+impl fmt::Display for BatchAlreadyFinished {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BatchAlreadyFinished {}
+
+pub(crate) fn parse_ext_i64(val: Option<&str>) -> Option<i64> {
+    val.and_then(|s| s.parse::<i64>().ok())
+}
+
+pub(crate) fn envelope_batch_id(env: &JobEnvelope) -> Option<i64> {
+    parse_ext_i64(env.extensions.get(BATCH_ID_EXT).map(String::as_str))
+}
+
+pub(crate) fn envelope_callback_batch_id(env: &JobEnvelope) -> Option<i64> {
+    parse_ext_i64(env.extensions.get(CALLBACK_BATCH_ID_EXT).map(String::as_str))
+}
+
+pub(crate) fn set_envelope_batch_id(env: &mut JobEnvelope, id: i64) {
+    env.extensions.insert(BATCH_ID_EXT.to_string(), id.to_string());
+}
+
+pub(crate) fn set_envelope_callback_batch_id(env: &mut JobEnvelope, id: i64) {
+    env.extensions.insert(CALLBACK_BATCH_ID_EXT.to_string(), id.to_string());
+}
+
+pub(crate) fn clear_envelope_batch_ids(env: &mut JobEnvelope) {
+    env.extensions.remove(BATCH_ID_EXT);
+    env.extensions.remove(CALLBACK_BATCH_ID_EXT);
+}
+
+pub(crate) fn capture_batch_extension(extensions: &mut BTreeMap<String, String>) {
+    if let Some(id) = current_batch_id() {
+        extensions.entry(BATCH_ID_EXT.to_string()).or_insert_with(|| id.to_string());
+    }
+}
+
+/// Extension trait adding [`Batch`] lookup and batch ID accessors to
+/// [`nails::JobCtx`] (`ActiveJob::BatchId#batch`).
 pub trait JobCtxBatchExt {
     /// Loads the owning or callback [`Batch`] for this job, checking
-    /// `callback_batch_id` before `batch_id`.
+    /// `callback_batch_id` before `batch_id`. Delegates to [`Batch::for_ctx`].
     fn batch(&self) -> Result<Option<Batch>>;
+
+    /// The owning batch ID for a member job, if any.
+    fn batch_id(&self) -> Option<i64>;
+
+    /// The observed batch ID for an `on_finish` / `on_success` / `on_failure` callback job.
+    fn callback_batch_id(&self) -> Option<i64>;
 }
 
 impl JobCtxBatchExt for JobCtx {
     fn batch(&self) -> Result<Option<Batch>> {
-        match self.callback_batch_id.or(self.batch_id) {
-            Some(id) => Batch::find(id),
-            None => Ok(None),
-        }
+        Batch::for_ctx(self)
+    }
+
+    fn batch_id(&self) -> Option<i64> {
+        parse_ext_i64(self.extension(BATCH_ID_EXT))
+    }
+
+    fn callback_batch_id(&self) -> Option<i64> {
+        parse_ext_i64(self.extension(CALLBACK_BATCH_ID_EXT))
     }
 }
 
@@ -109,8 +171,7 @@ pub struct BatchBuilder {
 fn prepare_callback_envelope(pending: PendingJob) -> JobEnvelope {
     // Callbacks are never part of the batch they observe.
     let mut envelope = pending.into_resolved_envelope();
-    envelope.batch_id = None;
-    envelope.callback_batch_id = None;
+    clear_envelope_batch_ids(&mut envelope);
     envelope
 }
 
@@ -206,6 +267,15 @@ impl Batch {
         BatchBuilder::default()
     }
 
+    /// Loads the owning or callback [`Batch`] for `ctx`, checking callback
+    /// correlation before membership (matching `ActiveJob::BatchId#batch`).
+    pub fn for_ctx(ctx: &JobCtx) -> Result<Option<Self>> {
+        match ctx.callback_batch_id().or_else(|| ctx.batch_id()) {
+            Some(id) => Self::find(id),
+            None => Ok(None),
+        }
+    }
+
     pub fn find(id: i64) -> Result<Option<Self>> {
         ensure_table()?;
         with_connection(|c| {
@@ -239,11 +309,11 @@ impl Batch {
     }
 
     /// Adds more jobs to an unfinished batch, failing with
-    /// [`JobError::BatchAlreadyFinished`] if the batch already finished.
+    /// [`BatchAlreadyFinished`] (via [`Error::custom`]) if the batch already finished.
     pub fn add(&self, f: impl FnOnce(&Batch) -> Result<()>) -> Result<Batch> {
         let fresh = self.reload()?;
         if fresh.is_finished() {
-            return Err(Error::Job(JobError::BatchAlreadyFinished(format!("Can't enqueue into already finished batch {}", self.id))));
+            return Err(Error::custom(BatchAlreadyFinished(format!("Can't enqueue into already finished batch {}", self.id))));
         }
         let nested_in_outer_tx = has_open_transaction();
         let id = self.id;
@@ -486,7 +556,7 @@ pub(crate) fn attach_jobs(batch_id: i64, job_ids: &[i64]) -> Result<()> {
         )
     })?;
     if updated == 0 {
-        return Err(Error::Job(JobError::BatchAlreadyFinished(format!("Can't add jobs into an already finished batch {batch_id}"))));
+        return Err(Error::custom(BatchAlreadyFinished(format!("Can't add jobs into an already finished batch {batch_id}"))));
     }
     with_connection(|c| {
         for &job_id in job_ids {
@@ -636,8 +706,8 @@ pub(crate) fn try_finish(batch_id: i64) -> Result<bool> {
 fn enqueue_callback_json(batch_id: i64, raw: &str) -> Result<()> {
     let mut envelope: JobEnvelope = serde_json::from_str(raw).map_err(|e| Error::Job(JobError::Deserialization(format!("invalid batch callback job: {e}"))))?;
     envelope.job_id = uuid_v4();
-    envelope.batch_id = None;
-    envelope.callback_batch_id = Some(batch_id);
+    clear_envelope_batch_ids(&mut envelope);
+    set_envelope_callback_batch_id(&mut envelope, batch_id);
     envelope.enqueued_at = Some(nails::now());
     enqueue_batch_callback_envelope(&envelope)
 }

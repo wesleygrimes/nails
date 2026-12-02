@@ -1,8 +1,10 @@
-//! Active Job queue adapter contract ([`QueueAdapter`]), backend lifecycle hooks
-//! ([`JobBackend`]), synchronous [`InlineAdapter`], and thread-local in-memory
-//! [`TestAdapter`].
+//! Active Job queue adapter contract ([`QueueAdapter`]), optional test-inspection
+//! trait ([`TestableQueueAdapter`]), backend lifecycle hooks ([`JobBackend`]),
+//! synchronous [`InlineAdapter`], and thread-local in-memory [`TestAdapter`].
 
+use std::any::Any;
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::DateTime;
@@ -10,8 +12,24 @@ use crate::error::{Error, Result};
 use crate::jobs::envelope::{EnqueueResult, JobEnvelope, JobError};
 use crate::jobs::registry::{ExecutionOutcome, execute_envelope};
 
-/// Filter criteria shared by [`crate::testing`] helpers and [`QueueAdapter`]
-/// test-inspection hooks.
+/// Opaque queue watermark returned by [`TestableQueueAdapter::queue_watermark`]
+/// so test assertions (`assert_enqueued_with`, `assert_performed_jobs`) can scope
+/// to jobs enqueued after a point in time without assuming SQL row IDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub struct QueueWatermark(u64);
+
+impl QueueWatermark {
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+/// Filter criteria shared by [`crate::testing`] helpers and
+/// [`TestableQueueAdapter`] inspection hooks.
 #[derive(Debug, Clone, Default)]
 pub struct TestJobFilter {
     pub queues: Vec<String>,
@@ -37,6 +55,42 @@ impl TestJobFilter {
             return false;
         }
         true
+    }
+}
+
+/// Optional test-inspection and synchronous draining contract implemented by
+/// queue adapters that support [`crate::testing`] helpers (`TestAdapter`,
+/// `nails_queue::DatabaseAdapter`).
+pub trait TestableQueueAdapter: Send + Sync {
+    /// Monotonic high-water mark before a test block (`assert_enqueued_with`,
+    /// `assert_performed_jobs`).
+    fn queue_watermark(&self) -> QueueWatermark;
+
+    /// Open (unfinished, unfailed) job envelopes matching `filter`.
+    fn enqueued_envelopes_matching(&self, filter: &TestJobFilter) -> Result<Vec<JobEnvelope>>;
+
+    /// Envelopes enqueued after `watermark`, optionally restricted to `class_name`.
+    fn enqueued_envelopes_after(&self, watermark: QueueWatermark, class_name: Option<&str>) -> Result<Vec<JobEnvelope>>;
+
+    /// Most recent terminal failure message recorded by this adapter (for tests).
+    fn last_failed_error(&self) -> Option<String>;
+
+    /// Drains due jobs matching `filter` synchronously on the current thread for
+    /// [`crate::testing::perform_enqueued_jobs`] and friends.
+    fn work_off_for_test(
+        &self,
+        filter: &TestJobFilter,
+        after: Option<QueueWatermark>,
+        propagate_errors: bool,
+        max_jobs: usize,
+        on_performed: &mut dyn FnMut(JobEnvelope),
+    ) -> Result<usize>;
+
+    /// Resets any thread-local in-memory test state when a test transaction ends.
+    /// Database-backed adapters inherit the default no-op because test
+    /// transactions roll back automatically.
+    fn clear_for_test(&self) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -68,58 +122,27 @@ pub trait QueueAdapter: Send + Sync + 'static {
         true
     }
 
+    /// Whether this adapter enforces [`crate::jobs::Job::concurrency`] limits.
+    /// Adapters that return `false` trigger a one-time warning when a job with
+    /// concurrency limits is enqueued.
+    fn supports_concurrency(&self) -> bool {
+        false
+    }
+
     /// Cooperative shutdown / test-interruption signal checked at continuation checkpoints.
     fn is_stopping(&self, _job: Option<&JobEnvelope>) -> Option<String> {
         None
     }
 
-    /// Optional thread-local batch ID stamped onto newly built envelopes (used
-    /// by backends that support tracked batches, such as `nails-queue`).
-    fn current_batch_id(&self) -> Option<i64> {
+    /// Captures adapter-specific ambient context (such as a thread-local batch ID
+    /// in `nails-queue`) into `extensions` synchronously at enqueue time — before
+    /// any `after_commit` deferral.
+    fn capture_extensions(&self, _extensions: &mut BTreeMap<String, String>) {}
+
+    /// Opts this adapter into [`crate::testing`] inspection and synchronous
+    /// draining (`assert_enqueued_jobs`, `perform_enqueued_jobs`, etc.).
+    fn as_testable(&self) -> Option<&dyn TestableQueueAdapter> {
         None
-    }
-
-    // -----------------------------------------------------------------------
-    // Optional test-inspection hooks used by `nails::testing`
-    // -----------------------------------------------------------------------
-
-    /// Monotonic high-water mark before a test block (`assert_enqueued_with`,
-    /// `assert_performed_jobs`).
-    fn queue_watermark(&self) -> i64 {
-        0
-    }
-
-    /// Open (unfinished, unfailed) job envelopes matching `filter`.
-    fn enqueued_envelopes_matching(&self, _filter: &TestJobFilter) -> Result<Vec<JobEnvelope>> {
-        Ok(Vec::new())
-    }
-
-    /// Envelopes enqueued after `watermark`, optionally restricted to `class_name`.
-    fn enqueued_envelopes_after(&self, _watermark: i64, _class_name: Option<&str>) -> Result<Vec<JobEnvelope>> {
-        Ok(Vec::new())
-    }
-
-    /// Most recent terminal failure message recorded by this adapter (for tests).
-    fn last_failed_error(&self) -> Option<String> {
-        None
-    }
-
-    /// Drains due jobs matching `filter` synchronously on the current thread for
-    /// [`crate::testing::perform_enqueued_jobs`] and friends.
-    fn work_off_for_test(
-        &self,
-        _filter: &TestJobFilter,
-        _min_id: Option<i64>,
-        _propagate_errors: bool,
-        _max_jobs: usize,
-        _on_performed: &mut dyn FnMut(i64, JobEnvelope),
-    ) -> Result<usize> {
-        Ok(0)
-    }
-
-    /// Resets any thread-local in-memory test state when a test transaction ends.
-    fn clear_for_test(&self) -> Result<()> {
-        Ok(())
     }
 }
 
@@ -132,6 +155,10 @@ pub trait ShutdownHandle: Send {
 /// Optional CLI, schema, and in-server supervisor hooks registered by a queue
 /// backend crate (such as `nails-queue`).
 pub trait JobBackend: Send + Sync + 'static {
+    /// Downcast hook so a backend crate can retrieve its own installed configuration
+    /// atomically from [`crate::jobs::backend::active_backend`].
+    fn as_any(&self) -> &dyn Any;
+
     /// Ensures backend tables or schema exist (called on boot, `db:prepare`, and test setup).
     fn prepare_schema(&self) -> Result<()> {
         Ok(())
@@ -196,7 +223,7 @@ impl QueueAdapter for InlineAdapter {
 
 #[derive(Clone)]
 struct TestQueuedJob {
-    id: i64,
+    id: u64,
     envelope: JobEnvelope,
     scheduled_at: DateTime,
     claimed: bool,
@@ -207,7 +234,7 @@ struct TestQueuedJob {
 
 #[derive(Default)]
 struct TestQueueState {
-    next_id: i64,
+    next_id: u64,
     jobs: Vec<TestQueuedJob>,
 }
 
@@ -262,8 +289,14 @@ impl QueueAdapter for TestAdapter {
         false
     }
 
-    fn queue_watermark(&self) -> i64 {
-        TEST_QUEUE.with(|q| q.borrow().next_id)
+    fn as_testable(&self) -> Option<&dyn TestableQueueAdapter> {
+        Some(self)
+    }
+}
+
+impl TestableQueueAdapter for TestAdapter {
+    fn queue_watermark(&self) -> QueueWatermark {
+        QueueWatermark::new(TEST_QUEUE.with(|q| q.borrow().next_id))
     }
 
     fn enqueued_envelopes_matching(&self, filter: &TestJobFilter) -> Result<Vec<JobEnvelope>> {
@@ -272,9 +305,10 @@ impl QueueAdapter for TestAdapter {
         }))
     }
 
-    fn enqueued_envelopes_after(&self, watermark: i64, class_name: Option<&str>) -> Result<Vec<JobEnvelope>> {
+    fn enqueued_envelopes_after(&self, watermark: QueueWatermark, class_name: Option<&str>) -> Result<Vec<JobEnvelope>> {
+        let min_id = watermark.as_u64();
         Ok(TEST_QUEUE.with(|q| {
-            q.borrow().jobs.iter().filter(|j| j.id > watermark && class_name.is_none_or(|c| j.envelope.job_class == c)).map(|j| j.envelope.clone()).collect()
+            q.borrow().jobs.iter().filter(|j| j.id > min_id && class_name.is_none_or(|c| j.envelope.job_class == c)).map(|j| j.envelope.clone()).collect()
         }))
     }
 
@@ -285,15 +319,16 @@ impl QueueAdapter for TestAdapter {
     fn work_off_for_test(
         &self,
         filter: &TestJobFilter,
-        min_id: Option<i64>,
+        after: Option<QueueWatermark>,
         propagate_errors: bool,
         max_jobs: usize,
-        on_performed: &mut dyn FnMut(i64, JobEnvelope),
+        on_performed: &mut dyn FnMut(JobEnvelope),
     ) -> Result<usize> {
+        let min_id = after.map(QueueWatermark::as_u64);
         let mut count = 0;
         while count < max_jobs {
             let cutoff = filter.due_before.unwrap_or_else(crate::now);
-            let next: Option<(i64, JobEnvelope)> = TEST_QUEUE.with(|q| {
+            let next: Option<(u64, JobEnvelope)> = TEST_QUEUE.with(|q| {
                 let mut state = q.borrow_mut();
                 let best_idx = state
                     .jobs
@@ -355,7 +390,7 @@ impl QueueAdapter for TestAdapter {
                 }
             });
             count += 1;
-            on_performed(row_id, recorded);
+            on_performed(recorded);
             if propagate_errors && let Some(err) = failed_err {
                 return Err(Error::Other(err));
             }

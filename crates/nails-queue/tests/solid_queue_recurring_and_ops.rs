@@ -169,17 +169,20 @@ impl Job for DiscardConflictJob {
 
 fn install_jobs() {
     let mut jobs = Jobs::default();
-    nails_queue::install(&mut jobs);
+    nails_queue::install_with(&mut jobs, |q| {
+        q.register_command("warm_catalog", |_ctx| {
+            CMD_HITS.fetch_add(1, Ordering::SeqCst);
+            push("cmd:warm_catalog");
+            Ok(())
+        });
+        Ok(())
+    })
+    .unwrap();
     jobs.register::<MaintenanceJob>()
         .register::<UnitRecurringJob>()
         .register::<DeferredRecurringJob>()
         .register::<DiscardConflictJob>()
         .register::<OpsTestJob>()
-        .register_command("warm_catalog", |_ctx| {
-            CMD_HITS.fetch_add(1, Ordering::SeqCst);
-            push("cmd:warm_catalog");
-            Ok(())
-        })
         .on_terminal_failure(|ctx, err| {
             terminal_failures().lock().unwrap().push(format!("{}:{}", ctx.job_class, err));
         });
@@ -189,6 +192,11 @@ fn install_jobs() {
 #[test]
 fn recurring_yml_anchors_dedupe_dynamic_tasks_and_commands() {
     let _g = lock_and_reset();
+    // Eager timezone validation on QueueConfig rejects invalid zones immediately.
+    let mut bad_cfg = nails_queue::QueueConfig::new();
+    assert!(bad_cfg.time_zone("Not/A_Real_Zone").is_err());
+    assert!(bad_cfg.time_zone("America/Toronto").is_ok());
+
     install_jobs();
 
     let tmp = tempfile::tempdir().unwrap();

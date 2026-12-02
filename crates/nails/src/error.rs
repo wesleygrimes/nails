@@ -59,12 +59,21 @@ impl Error {
         Error::Custom { type_name: std::any::type_name::<E>(), error: Box::new(error) }
     }
 
-    /// Downcasts a wrapped [`Error::Custom`] error to its concrete type.
+    /// Downcasts a wrapped error to its concrete type `E` (matching [`Error::Custom`],
+    /// [`Error::Job`], and [`Error::Template`]).
     pub fn downcast_ref<E: std::error::Error + 'static>(&self) -> Option<&E> {
         match self {
             Error::Custom { error, .. } => error.downcast_ref::<E>(),
+            Error::Job(e) => (e as &dyn std::any::Any).downcast_ref::<E>(),
+            Error::Template(e) => (e as &dyn std::any::Any).downcast_ref::<E>(),
             _ => None,
         }
+    }
+
+    /// Returns `true` if this error wraps a concrete error of type `E` (equivalent
+    /// to `self.downcast_ref::<E>().is_some()`).
+    pub fn is<E: std::error::Error + 'static>(&self) -> bool {
+        self.downcast_ref::<E>().is_some()
     }
 
     pub fn status(&self) -> u16 {

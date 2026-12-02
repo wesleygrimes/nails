@@ -104,9 +104,9 @@ pub mod health {
 /// Everything a controller or model file needs: `use nails::prelude::*;`
 pub mod prelude {
     pub use crate::{
-        Association, Backoff, Callbacks, Comparison, Controller, Ctx, Date, DateTime, Decimal, Disposition, EnqueueCtx, EnqueuedJob, Error, Errors,
-        GeneratesTokenFor, Job, JobCtx, JobError, Loaded, Mail, Model, Numericality, OnError, Params, RecordRef, Relation, Response, Result, RetryPolicy,
-        Routes, ToParam, Validations, context, transaction,
+        Association, Backoff, Callbacks, Comparison, ConcurrencyLimit, Controller, Ctx, Date, DateTime, Decimal, Disposition, EnqueueCtx, EnqueuedJob, Error,
+        Errors, GeneratesTokenFor, Job, JobCtx, JobError, Loaded, Mail, Model, Numericality, OnConflict, OnError, Params, RecordRef, Relation, Response,
+        Result, RetryPolicy, Routes, ToParam, Validations, context, transaction,
     };
 }
 

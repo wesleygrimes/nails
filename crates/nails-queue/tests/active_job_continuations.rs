@@ -9,7 +9,8 @@ use std::time::Duration;
 use chrono::NaiveDate;
 use nails::Jobs;
 use nails::db::ToValue;
-use nails::jobs::{Attempts, ContinuationConfig, ContinuationState, ExecutionOutcome, JobEnvelope, execute_envelope};
+use nails::jobs::backend::{ExecutionOutcome, execute_envelope};
+use nails::jobs::{Attempts, ContinuationConfig, ContinuationState, JobEnvelope};
 use nails::prelude::*;
 use nails::record::with_connection;
 use nails::testing::travel;
@@ -100,8 +101,7 @@ fn make_envelope<J: Job>(job: &J) -> JobEnvelope {
         concurrency_limit: None,
         concurrency_duration_secs: None,
         concurrency_on_conflict: None,
-        batch_id: None,
-        callback_batch_id: None,
+        extensions: BTreeMap::new(),
     }
 }
 

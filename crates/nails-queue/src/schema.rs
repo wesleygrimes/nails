@@ -3,13 +3,13 @@
 
 use std::collections::BTreeMap;
 
+use crate::batch;
 use crate::concurrency::OnConflict;
 use nails::DateTime;
 use nails::db::{Connection, Dialect, Row, ToValue, Value};
 use nails::error::Result;
-use nails::jobs::adapter::TestJobFilter;
-use nails::jobs::continuation::ContinuationState;
-use nails::jobs::envelope::JobEnvelope;
+use nails::jobs::backend::TestJobFilter;
+use nails::jobs::{ContinuationState, JobEnvelope};
 use nails::record::with_connection;
 
 /// Column projection matching [`row_to_envelope`] (shared by worker claiming and test helpers).
@@ -310,7 +310,7 @@ pub(crate) fn row_to_envelope(r: &Row) -> Result<JobEnvelope> {
     let batch_id: Option<i64> = r.get("batch_id").unwrap_or(None);
     let callback_batch_id: Option<i64> = r.get("callback_batch_id").unwrap_or(None);
 
-    Ok(JobEnvelope {
+    let mut envelope = JobEnvelope {
         job_id,
         provider_job_id: Some(id.to_string()),
         job_class: r.get("class_name")?,
@@ -329,9 +329,15 @@ pub(crate) fn row_to_envelope(r: &Row) -> Result<JobEnvelope> {
         concurrency_limit: concurrency_limit.map(|v| v.max(1) as u32),
         concurrency_duration_secs: concurrency_duration_secs.map(|v| v.max(1) as u64),
         concurrency_on_conflict: concurrency_on_conflict.as_deref().map(|s| OnConflict::parse(Some(s))),
-        batch_id,
-        callback_batch_id,
-    })
+        extensions: BTreeMap::new(),
+    };
+    if let Some(bid) = batch_id {
+        batch::set_envelope_batch_id(&mut envelope, bid);
+    }
+    if let Some(cbid) = callback_batch_id {
+        batch::set_envelope_callback_batch_id(&mut envelope, cbid);
+    }
+    Ok(envelope)
 }
 
 /// Returns the current highest `nails_jobs.id` (or `0` if empty/missing).
