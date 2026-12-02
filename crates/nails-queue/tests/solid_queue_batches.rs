@@ -7,10 +7,11 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use nails::db::ToValue;
-use nails::jobs::{Attempts, Backoff, Batch, BatchStatus, EnqueueAfterCommit, JobError, Jobs, OnError, RetryPolicy, perform_all_later, work_off};
+use nails::jobs::{Attempts, Backoff, EnqueueAfterCommit, JobError, Jobs, OnError, RetryPolicy, perform_all_later};
 use nails::prelude::*;
 use nails::record::with_connection;
 use nails::testing::{freeze_time, travel};
+use nails_queue::{Batch, BatchStatus, JobCtxBatchExt, work_off};
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
@@ -108,6 +109,7 @@ impl Job for DeferredBatchJob {
 
 fn install_jobs() {
     let mut jobs = Jobs::default();
+    nails_queue::install(&mut jobs);
     jobs.register::<BatchWorkerJob>().register::<BatchCallbackJob>().register::<DeferredBatchJob>();
     nails::jobs::install(jobs);
 }

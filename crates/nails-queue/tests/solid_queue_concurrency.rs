@@ -7,12 +7,11 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use nails::db::ToValue;
-use nails::jobs::{
-    Attempts, Backoff, ConcurrencyLimit, EnqueueStatus, Jobs, OnConflict, OnError, RetryPolicy, maintain_concurrency, perform_all_later, work_off,
-};
+use nails::jobs::{Attempts, Backoff, ConcurrencyLimit, EnqueueStatus, Jobs, OnConflict, OnError, RetryPolicy, perform_all_later};
 use nails::prelude::*;
 use nails::record::with_connection;
 use nails::testing::{freeze_time, travel};
+use nails_queue::{SupervisorConfig, WorkerConfig, maintain_concurrency, spawn_supervisor, work_off};
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
@@ -98,6 +97,7 @@ impl Job for RetryingLimitedJob {
 
 fn install_jobs() {
     let mut jobs = Jobs::default();
+    nails_queue::install(&mut jobs);
     jobs.register::<SerialJob>().register::<RetryingLimitedJob>();
     nails::jobs::install(jobs);
 }
@@ -323,11 +323,12 @@ fn multi_threaded_sqlite_concurrency_contention_has_no_busy_snapshot_or_lost_wak
     CONTENDED_DONE.store(0, Ordering::SeqCst);
 
     let mut jobs = Jobs::default();
+    nails_queue::install(&mut jobs);
     jobs.register::<ContendedJob>();
     nails::jobs::install(jobs);
 
-    let sup = nails::jobs::spawn_supervisor(nails::jobs::SupervisorConfig {
-        workers: vec![nails::jobs::WorkerConfig {
+    let sup = spawn_supervisor(SupervisorConfig {
+        workers: vec![WorkerConfig {
             queues: vec!["default".into()],
             threads: 4,
             poll_interval: Duration::from_millis(10),

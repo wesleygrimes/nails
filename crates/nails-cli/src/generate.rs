@@ -538,10 +538,19 @@ fn job(root: &Path, name: &str, args: &[String]) -> Result<(), String> {
         std::fs::write(&main_path, updated).map_err(|e| e.to_string())?;
     }
     let cargo_path = root.join("Cargo.toml");
-    let cargo = std::fs::read_to_string(&cargo_path).map_err(|e| e.to_string())?;
+    let mut cargo = std::fs::read_to_string(&cargo_path).map_err(|e| e.to_string())?;
+    let mut cargo_changed = false;
     if !cargo.contains("\nserde") {
-        let updated = cargo.replacen("[dependencies]\n", "[dependencies]\nserde = { version = \"1\", features = [\"derive\"] }\n", 1);
-        std::fs::write(&cargo_path, updated).map_err(|e| e.to_string())?;
+        cargo = cargo.replacen("[dependencies]\n", "[dependencies]\nserde = { version = \"1\", features = [\"derive\"] }\n", 1);
+        cargo_changed = true;
+    }
+    if !cargo.contains("\nnails-queue") {
+        let queue_path = crate::queue_crate_path().display().to_string();
+        cargo = cargo.replacen("[dependencies]\n", &format!("[dependencies]\nnails-queue = {{ path = \"{queue_path}\" }}\n"), 1);
+        cargo_changed = true;
+    }
+    if cargo_changed {
+        std::fs::write(&cargo_path, cargo).map_err(|e| e.to_string())?;
     }
 
     println!("      \x1b[1;32minvoke\x1b[0m  job");

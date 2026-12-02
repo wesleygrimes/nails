@@ -5,15 +5,16 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::DateTime;
-use crate::db::{ToValue, Value};
-use crate::error::Result;
-use crate::jobs::adapter::QueueAdapter;
-use crate::jobs::envelope::{EnqueueResult, JobEnvelope};
-use crate::jobs::solid_queue::batch;
-use crate::jobs::solid_queue::concurrency::{self, ConcurrencyParams, SlotResolution};
-use crate::jobs::solid_queue::schema::ensure_table;
-use crate::record::{with_connection, write_transaction};
+use crate::batch;
+use crate::concurrency::{self, ConcurrencyParams, SlotResolution};
+use crate::schema::{self, ensure_table};
+use crate::worker::{ClaimFilter, work_off_filtered};
+use nails::DateTime;
+use nails::db::{ToValue, Value};
+use nails::error::Result;
+use nails::jobs::adapter::{QueueAdapter, TestJobFilter};
+use nails::jobs::envelope::{EnqueueResult, JobEnvelope, test_stopping_reason};
+use nails::record::{with_connection, write_transaction};
 
 /// Nails' default Solid Queue-style database adapter backed by `nails_jobs`
 /// (SQLite and Postgres).
@@ -38,7 +39,7 @@ impl QueueAdapter for DatabaseAdapter {
     }
 
     fn enqueue(&self, job: &JobEnvelope) -> Result<EnqueueResult> {
-        let at = job.scheduled_at.unwrap_or_else(crate::now);
+        let at = job.scheduled_at.unwrap_or_else(nails::now);
         insert_single_job(job, at)
     }
 
@@ -51,7 +52,7 @@ impl QueueAdapter for DatabaseAdapter {
             return Ok(vec![]);
         }
         ensure_table()?;
-        let now = crate::now();
+        let now = nails::now();
 
         let mut unlimited: Vec<(usize, &JobEnvelope)> = Vec::new();
         let mut concurrency_due: Vec<(usize, &JobEnvelope)> = Vec::new();
@@ -107,43 +108,55 @@ impl QueueAdapter for DatabaseAdapter {
         if self.stopping.load(Ordering::Acquire) {
             return Some("stopping".into());
         }
-        check_test_stopping(job)
+        test_stopping_reason(job)
+    }
+
+    fn current_batch_id(&self) -> Option<i64> {
+        batch::current_batch_id()
+    }
+
+    fn queue_watermark(&self) -> i64 {
+        schema::max_job_id()
+    }
+
+    fn enqueued_envelopes_matching(&self, filter: &TestJobFilter) -> Result<Vec<JobEnvelope>> {
+        schema::select_open_envelopes_matching(filter)
+    }
+
+    fn enqueued_envelopes_after(&self, watermark: i64, class_name: Option<&str>) -> Result<Vec<JobEnvelope>> {
+        schema::select_enqueued_envelopes_after(watermark, class_name)
+    }
+
+    fn last_failed_error(&self) -> Option<String> {
+        schema::last_failed_error()
+    }
+
+    fn work_off_for_test(
+        &self,
+        filter: &TestJobFilter,
+        min_id: Option<i64>,
+        propagate_errors: bool,
+        max_jobs: usize,
+        on_performed: &mut dyn FnMut(i64, JobEnvelope),
+    ) -> Result<usize> {
+        let claim_filter = ClaimFilter {
+            queues: &filter.queues,
+            only_classes: &filter.only_classes,
+            except_classes: &filter.except_classes,
+            due_before: filter.due_before,
+            min_id,
+            process_id: None,
+        };
+        work_off_filtered(&claim_filter, propagate_errors, max_jobs, on_performed)
     }
 }
 
 /// Inserts a batch callback job directly into `nails_jobs` inside the caller's
 /// finalization transaction (mirroring `SolidQueue::Batch::Callbacks`).
 pub(crate) fn enqueue_batch_callback_envelope(job: &JobEnvelope) -> Result<()> {
-    let at = job.scheduled_at.unwrap_or_else(crate::now);
+    let at = job.scheduled_at.unwrap_or_else(nails::now);
     let _ = insert_single_job(job, at)?;
     Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Test-only stopping predicate (`interrupt_job_during_step` / `after_step`)
-// ---------------------------------------------------------------------------
-
-type TestStoppingPredicate = Arc<dyn Fn(&JobEnvelope) -> Option<String> + Send + Sync>;
-
-thread_local! {
-    static TEST_STOPPING: std::cell::RefCell<Option<TestStoppingPredicate>> = const { std::cell::RefCell::new(None) };
-}
-
-pub(crate) fn with_test_stopping<T>(predicate: TestStoppingPredicate, block: impl FnOnce() -> T) -> T {
-    struct Restore(Option<TestStoppingPredicate>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            TEST_STOPPING.with(|slot| *slot.borrow_mut() = self.0.take());
-        }
-    }
-    let prev = TEST_STOPPING.with(|slot| slot.borrow_mut().replace(predicate));
-    let _restore = Restore(prev);
-    block()
-}
-
-pub(crate) fn check_test_stopping(job: Option<&JobEnvelope>) -> Option<String> {
-    let job = job?;
-    TEST_STOPPING.with(|slot| slot.borrow().as_ref().and_then(|f| f(job)))
 }
 
 // ---------------------------------------------------------------------------
@@ -152,7 +165,7 @@ pub(crate) fn check_test_stopping(job: Option<&JobEnvelope>) -> Option<String> {
 
 fn insert_single_job(job: &JobEnvelope, at: DateTime) -> Result<EnqueueResult> {
     ensure_table()?;
-    let now = crate::now();
+    let now = nails::now();
     let due_now = at <= now;
 
     if let Some(key) = &job.concurrency_key
@@ -192,7 +205,7 @@ fn insert_row(job: &JobEnvelope, at: DateTime, semaphore_id: Option<i64>, blocke
 }
 
 fn insert_rows_batch(jobs: &[&JobEnvelope]) -> Result<Vec<i64>> {
-    let now = crate::now();
+    let now = nails::now();
     let entries: Vec<(&JobEnvelope, DateTime, Option<i64>, Option<DateTime>)> = jobs.iter().map(|&j| (j, j.scheduled_at.unwrap_or(now), None, None)).collect();
     insert_rows_with_slots(&entries)
 }
@@ -201,7 +214,7 @@ fn insert_rows_with_slots(rows: &[(&JobEnvelope, DateTime, Option<i64>, Option<D
     let mut placeholders = Vec::with_capacity(rows.len());
     let mut binds: Vec<Value> = Vec::with_capacity(rows.len() * 20);
     for &(job, at, semaphore_id, blocked_until) in rows {
-        let now = job.enqueued_at.unwrap_or_else(crate::now);
+        let now = job.enqueued_at.unwrap_or_else(nails::now);
         let args = job.arguments.to_string();
         let exc = serde_json::to_string(&job.exception_executions).unwrap_or_else(|_| "{}".into());
         let cont = job.continuation.as_ref().and_then(|c| serde_json::to_string(c).ok());

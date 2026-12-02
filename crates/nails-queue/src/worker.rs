@@ -9,18 +9,18 @@ use std::time::{Duration, Instant};
 
 use chrono::TimeDelta;
 
-use crate::DateTime;
-use crate::db::{Dialect, ToValue, Value};
-use crate::error::{Error, Result};
-use crate::jobs::envelope::{JobEnvelope, StoppingFn};
-use crate::jobs::registry::{ExecutionOutcome, execute_envelope};
-use crate::jobs::solid_queue::adapter::check_test_stopping;
-use crate::jobs::solid_queue::batch;
-use crate::jobs::solid_queue::concurrency::{self, ConcurrencyParams, SlotResolution};
-use crate::jobs::solid_queue::ops;
-use crate::jobs::solid_queue::schema::{JOB_ENVELOPE_COLUMNS, WHERE_CLAIMED, WHERE_UNBLOCKED_OPEN, ensure_table, row_to_envelope};
-use crate::jobs::solid_queue::supervisor::{DEFAULT_PROCESS_ALIVE_THRESHOLD, ResolvedQueues, resolve_queues};
-use crate::record::{with_connection, write_transaction};
+use crate::batch;
+use crate::concurrency::{self, ConcurrencyParams, SlotResolution};
+use crate::ops;
+use crate::schema::{JOB_ENVELOPE_COLUMNS, WHERE_CLAIMED, WHERE_UNBLOCKED_OPEN, ensure_table, row_to_envelope};
+use crate::supervisor::{DEFAULT_PROCESS_ALIVE_THRESHOLD, ResolvedQueues, resolve_queues};
+use nails::DateTime;
+use nails::db::{Dialect, ToValue, Value};
+use nails::error::{Error, Result};
+use nails::jobs::adapter::{block_on_shutdown_signal, spawn_second_signal_exit};
+use nails::jobs::envelope::{JobEnvelope, StoppingFn, test_stopping_reason};
+use nails::jobs::registry::{ExecutionOutcome, execute_envelope};
+use nails::record::{with_connection, write_transaction};
 
 thread_local! {
     /// True while running inside `testing::perform_enqueued_jobs()` so we skip
@@ -112,17 +112,17 @@ fn heartbeat(id: i64, claim_generation: i64, claim_lost: Arc<AtomicBool>, stop: 
         match with_connection(|c| {
             c.execute(
                 "UPDATE nails_jobs SET claimed_at = ? WHERE id = ? AND claim_generation = ?",
-                &[crate::now().to_value(), id.to_value(), claim_generation.to_value()],
+                &[nails::now().to_value(), id.to_value(), claim_generation.to_value()],
             )
         }) {
             Ok(1) => {}
             Ok(_) => {
                 claim_lost.store(true, Ordering::Release);
-                crate::log(format!("[NailsQueue] Lost claim on job {id} (generation {claim_generation}); stopping heartbeat"));
+                nails::log(format!("[NailsQueue] Lost claim on job {id} (generation {claim_generation}); stopping heartbeat"));
                 return;
             }
             Err(e) => {
-                crate::log(format!("[NailsQueue] Could not renew the claim on job {id}: {e}"));
+                nails::log(format!("[NailsQueue] Could not renew the claim on job {id}: {e}"));
             }
         }
     }
@@ -143,7 +143,7 @@ pub(crate) struct ClaimFilter<'a> {
 /// hold a semaphore slot, acquires the semaphore or blocks/discards the row cleanly.
 fn claim_next_filtered(filter: &ClaimFilter<'_>) -> Result<Option<Claimed>> {
     loop {
-        let now = crate::now();
+        let now = nails::now();
         let stale = now - claim_timeout();
         let cutoff = filter.due_before.unwrap_or(now);
 
@@ -323,10 +323,10 @@ fn run_claimed(claimed: Claimed, worker_stopping: Option<Arc<AtomicBool>>) -> Re
         if worker_stopping.as_ref().is_some_and(|f| f.load(Ordering::Acquire)) {
             return Some("stopping".into());
         }
-        check_test_stopping(env)
+        test_stopping_reason(env)
     });
 
-    let use_heartbeat = !IN_TEST_PERFORM.get() && !crate::testing::in_test_transaction();
+    let use_heartbeat = !IN_TEST_PERFORM.get() && !nails::testing::in_test_transaction();
     let outcome = if use_heartbeat {
         std::thread::scope(|s| {
             let (running, stop) = mpsc::channel();
@@ -340,7 +340,7 @@ fn run_claimed(claimed: Claimed, worker_stopping: Option<Arc<AtomicBool>>) -> Re
         execute_envelope(claimed.envelope, "NailsQueue", Some(stopping))
     };
 
-    let now = crate::now();
+    let now = nails::now();
     // Commit fenced transition, semaphore slot release, and batch execution deletion atomically.
     let (updated, is_terminal, released_semaphore, failed_err) = write_transaction(|| -> Result<(usize, bool, bool, Option<String>)> {
         let (updated, is_terminal, failed_err) = match &outcome {
@@ -353,7 +353,7 @@ fn run_claimed(claimed: Claimed, worker_stopping: Option<Arc<AtomicBool>>) -> Re
                 };
                 let updated = with_connection(|c| c.execute(sql, &[now.to_value(), meta.to_value(), id.to_value(), generation.to_value()]))?;
                 if updated == 0 {
-                    crate::log(format!("[NailsQueue] Skipped finishing job {id}: claim generation {generation} was superseded"));
+                    nails::log(format!("[NailsQueue] Skipped finishing job {id}: claim generation {generation} was superseded"));
                 }
                 (updated, true, None)
             }
@@ -366,7 +366,7 @@ fn run_claimed(claimed: Claimed, worker_stopping: Option<Arc<AtomicBool>>) -> Re
                     )
                 })?;
                 if updated == 0 {
-                    crate::log(format!("[NailsQueue] Skipped discarding job {id}: claim generation {generation} was superseded"));
+                    nails::log(format!("[NailsQueue] Skipped discarding job {id}: claim generation {generation} was superseded"));
                 }
                 (updated, true, None)
             }
@@ -409,7 +409,7 @@ fn run_claimed(claimed: Claimed, worker_stopping: Option<Arc<AtomicBool>>) -> Re
                     )
                 })?;
                 if updated == 0 {
-                    crate::log(format!("[NailsQueue] Skipped rescheduling job {id}: claim generation {generation} was superseded"));
+                    nails::log(format!("[NailsQueue] Skipped rescheduling job {id}: claim generation {generation} was superseded"));
                 }
                 (updated, false, None)
             }
@@ -422,7 +422,7 @@ fn run_claimed(claimed: Claimed, worker_stopping: Option<Arc<AtomicBool>>) -> Re
                     )
                 })?;
                 if updated == 0 {
-                    crate::log(format!("[NailsQueue] Skipped failing job {id}: claim generation {generation} was superseded"));
+                    nails::log(format!("[NailsQueue] Skipped failing job {id}: claim generation {generation} was superseded"));
                     (0, true, None)
                 } else {
                     (updated, true, Some(error.clone()))
@@ -447,7 +447,7 @@ fn run_claimed(claimed: Claimed, worker_stopping: Option<Arc<AtomicBool>>) -> Re
             && let Some(key) = concurrency_key.as_deref()
             && let Err(e) = concurrency::unblock_one(key)
         {
-            crate::log(format!("[NailsQueue] Failed to unblock next job for concurrency key '{key}': {e}"));
+            nails::log(format!("[NailsQueue] Failed to unblock next job for concurrency key '{key}': {e}"));
         }
         if is_terminal && let Some(bid) = batch_id {
             batch::try_finish_logged(bid);
@@ -559,7 +559,7 @@ impl WorkerHandle {
         while remaining_threads > 0 {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                crate::log(format!("[NailsQueue] Shutdown timeout ({timeout:?}) reached with {remaining_threads} worker thread(s) still running"));
+                nails::log(format!("[NailsQueue] Shutdown timeout ({timeout:?}) reached with {remaining_threads} worker thread(s) still running"));
                 break;
             }
             match self.done_rx.recv_timeout(left) {
@@ -570,7 +570,7 @@ impl WorkerHandle {
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {
-                    crate::log(format!("[NailsQueue] Shutdown timeout ({timeout:?}) reached with {remaining_threads} worker thread(s) still running"));
+                    nails::log(format!("[NailsQueue] Shutdown timeout ({timeout:?}) reached with {remaining_threads} worker thread(s) still running"));
                     break;
                 }
                 Err(RecvTimeoutError::Disconnected) => break,
@@ -584,14 +584,14 @@ fn worker_loop(queues: Vec<String>, interval: Duration, stopping: ShutdownSignal
     while !stopping.is_stopping() {
         if clear_old && cleared.is_none_or(|at| at.elapsed() >= Duration::from_secs(300)) {
             if let Err(e) = clear_finished() {
-                crate::log(format!("[NailsQueue] Could not clear finished jobs: {e}"));
+                nails::log(format!("[NailsQueue] Could not clear finished jobs: {e}"));
             }
             cleared = Some(Instant::now());
         }
         match claim_next(&queues, None, process_id) {
             Ok(Some(job)) => {
                 if let Err(e) = run_claimed(job, Some(stopping.stop_flag())) {
-                    crate::log(format!("[NailsQueue] Worker error: {e}"));
+                    nails::log(format!("[NailsQueue] Worker error: {e}"));
                 }
             }
             Ok(None) => {
@@ -600,7 +600,7 @@ fn worker_loop(queues: Vec<String>, interval: Duration, stopping: ShutdownSignal
                 }
             }
             Err(e) => {
-                crate::log(format!("[NailsQueue] Worker error: {e}"));
+                nails::log(format!("[NailsQueue] Worker error: {e}"));
                 if stopping.wait_timeout(interval) {
                     break;
                 }
@@ -642,24 +642,10 @@ pub(crate) fn spawn_worker_for_process(config: WorkerConfig, process_id: Option<
     WorkerHandle { stopping, threads, done_rx, shutdown_timeout: config.shutdown_timeout }
 }
 
-/// Spawns a lightweight signal watcher during graceful shutdown drain so a
-/// second `SIGINT`/`SIGTERM` force-exits instead of waiting for `shutdown_timeout`.
-pub(crate) fn spawn_second_signal_exit() {
-    let _ = std::thread::Builder::new().name("nails-force-exit".into()).spawn(|| {
-        if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
-            rt.block_on(wait_for_shutdown_signal());
-            eprintln!("\n- Force stopping");
-            std::process::exit(130);
-        }
-    });
-}
-
 /// Runs a standalone worker process, draining cleanly on `SIGINT`/`SIGTERM`.
 pub fn work_with(config: WorkerConfig) {
     let handle = spawn_worker_with(config);
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio signal runtime");
-    runtime.block_on(wait_for_shutdown_signal());
-    drop(runtime);
+    block_on_shutdown_signal();
     println!("\n- Gracefully stopping job worker, waiting for active jobs to finish");
     spawn_second_signal_exit();
     handle.shutdown();
@@ -671,28 +657,12 @@ pub fn work(interval: Duration) {
     work_with(WorkerConfig { poll_interval: interval, ..WorkerConfig::default() });
 }
 
-pub(crate) async fn wait_for_shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = term.recv() => {}
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
-}
-
 /// Counts by state (derived from [`ops::queue_stats`] plus stale-claim reporting),
 /// queue breakdown, and online processes for `nails jobs:status`.
 pub fn status() -> Result<()> {
     ensure_table()?;
     let queues = ops::queue_stats()?;
-    let stale_cutoff = crate::now() - claim_timeout();
+    let stale_cutoff = nails::now() - claim_timeout();
     let stale: u64 = with_connection(|c| {
         let count: i64 = c.query_row(&format!("SELECT COUNT(*) FROM nails_jobs WHERE {WHERE_CLAIMED} AND claimed_at <= ?"), &[stale_cutoff.to_value()])?;
         Ok(count.max(0) as u64)

@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use chrono::{Datelike, FixedOffset, LocalResult, NaiveDate, NaiveDateTime, Offset, TimeDelta, TimeZone as ChronoTimeZone, Timelike};
 
-use crate::DateTime;
-use crate::error::{Error, Result};
+use nails::DateTime;
+use nails::error::{Error, Result};
 
 /// A parsed recurring schedule, either a fixed interval or a calendar cron
 /// expression evaluated in a [`TimeZone`].

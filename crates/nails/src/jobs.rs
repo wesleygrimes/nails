@@ -1,13 +1,17 @@
 //! Active Job with a lean [`QueueAdapter`] boundary, resumable multi-step
-//! [`continuation`]s, typed [`retry`] and discard policies, and the built-in
-//! [`solid_queue`] RDBMS backend (`DatabaseAdapter`).
+//! [`continuation`]s, typed [`retry`] and discard policies, per-job
+//! [`concurrency`] configuration, and an in-memory [`TestAdapter`].
+//!
+//! For a persistent SQLite/PostgreSQL queue with workers, semaphores, tracked
+//! batches, recurring schedules, and a multi-pool supervisor, install the
+//! companion `nails-queue` crate (`nails_queue::install(jobs)`).
 
 pub mod adapter;
+pub mod concurrency;
 pub mod continuation;
 pub mod envelope;
 pub mod registry;
 pub mod retry;
-pub mod solid_queue;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -23,16 +27,21 @@ use crate::DateTime;
 use crate::error::{Error, Result};
 use crate::record::Model;
 
-pub use adapter::{InlineAdapter, QueueAdapter};
+pub use adapter::{
+    InlineAdapter, JobBackend, QueueAdapter, ShutdownHandle, TestAdapter, TestJobFilter, block_on_shutdown_signal, spawn_second_signal_exit,
+    wait_for_shutdown_signal,
+};
+pub use concurrency::{ConcurrencyLimit, DEFAULT_CONCURRENCY_DURATION, OnConflict};
 pub use continuation::{Advanceable, ContinuationConfig, ContinuationState, Step};
-pub use envelope::{Callback, EnqueueAfterCommit, EnqueueCtx, EnqueueResult, EnqueueStatus, EnqueuedJob, JobCtx, JobEnvelope, JobError, default_job_name};
-pub use registry::{ExecutionOutcome, Jobs, NextPerform, Perform, active_adapter, execute_envelope, install, perform_all_later};
+pub use envelope::{
+    Callback, EnqueueAfterCommit, EnqueueCtx, EnqueueResult, EnqueueStatus, EnqueuedJob, JobCtx, JobEnvelope, JobError, StoppingFn, TestStoppingPredicate,
+    default_job_name, test_stopping_reason, uuid_v4, with_test_stopping,
+};
+pub use registry::{
+    ExecutionOutcome, Jobs, NextPerform, Perform, active_adapter, active_backend, current_registry, execute_envelope, install, perform_all_later,
+    prepare_schema, without_after_commit_deferral,
+};
 pub use retry::{Attempts, Backoff, DEFAULT_JITTER, DEFAULT_RETRY_WAIT, OnError, RetryPolicy};
-pub use solid_queue::*;
-
-pub(crate) use solid_queue::adapter::with_test_stopping;
-pub(crate) use solid_queue::schema::{ensure_table, select_enqueued_envelopes_after};
-pub(crate) use solid_queue::worker::{ClaimFilter, spawn_second_signal_exit, wait_for_shutdown_signal, work_off_filtered};
 
 /// A background job. Its struct fields are its typed arguments (serialized as JSON).
 ///
@@ -231,7 +240,7 @@ impl<J: Job> JobBuilder<J> {
         let priority = self.priority.or_else(|| self.job.priority());
         let mut envelope = JobEnvelope::build_for(&self.job, queue_name, priority.unwrap_or(0), self.metadata)?;
         envelope.scheduled_at = self.scheduled_at;
-        envelope.batch_id = solid_queue::batch::current_batch_id();
+        envelope.batch_id = active_adapter().current_batch_id();
         Ok(PendingJob { job_class: J::name(), after_commit: J::enqueue_after_transaction_commit(), priority, envelope })
     }
 }
@@ -242,6 +251,17 @@ pub struct PendingJob {
     pub(crate) after_commit: EnqueueAfterCommit,
     pub(crate) priority: Option<i32>,
     pub(crate) envelope: JobEnvelope,
+}
+
+impl PendingJob {
+    /// Resolves queue prefixing and default priority against the active registry
+    /// and returns the ready-to-enqueue [`JobEnvelope`].
+    pub fn into_resolved_envelope(mut self) -> JobEnvelope {
+        let registry = registry::current_registry();
+        self.envelope.queue_name = registry.qualified_queue(&self.envelope.queue_name);
+        self.envelope.priority = self.priority.unwrap_or_else(|| registry.configured_default_priority());
+        self.envelope
+    }
 }
 
 /// Typed database record reference (`GlobalID` equivalent).

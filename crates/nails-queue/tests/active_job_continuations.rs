@@ -13,6 +13,7 @@ use nails::jobs::{Attempts, ContinuationConfig, ContinuationState, ExecutionOutc
 use nails::prelude::*;
 use nails::record::with_connection;
 use nails::testing::travel;
+use nails_queue::work_off;
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
@@ -52,6 +53,7 @@ fn setup() {
         let db = tmp.path().join("continuations.sqlite3");
         nails::record::establish_connection(&db);
         let mut jobs = Jobs::default();
+        nails_queue::install(&mut jobs);
         jobs.register::<LinearJob>()
             .register::<RangeCursorJob>()
             .register::<SparseIdCursorJob>()
@@ -166,7 +168,7 @@ fn multi_step_job_runs_to_completion_in_one_execution() {
     let run = next_run();
 
     let id: i64 = LinearJob { run }.perform_later().unwrap().provider_job_id().unwrap().parse().unwrap();
-    assert_eq!(nails::jobs::work_off().unwrap(), 1);
+    assert_eq!(work_off().unwrap(), 1);
     assert_eq!(db_job_state(id), (1, 0, true, false, None));
     assert_eq!(events(run), vec!["perform(resumptions=0)", "step_one(resumed=false)", "step_two(resumed=false)", "step_three(resumed=false)"]);
 }
@@ -456,15 +458,15 @@ fn mutated_self_fields_persist_across_db_resumptions() {
         StatefulAttributesJob { run, accumulated: vec!["init".into()], checksum: 1 }.perform_later().unwrap().provider_job_id().unwrap().parse().unwrap();
 
     // Execution 1: runs `gather`, isolates before `transform`.
-    assert_eq!(nails::jobs::work_off().unwrap(), 1);
+    assert_eq!(work_off().unwrap(), 1);
     assert_eq!(db_job_state(id), (1, 0, false, false, Some("Job interrupted (isolating)".into())));
 
     // Execution 2: skips `gather`, runs `transform` with persisted `accumulated`/`checksum`, isolates before `finalize`.
-    travel(Duration::from_secs(2), || assert_eq!(nails::jobs::work_off().unwrap(), 1));
+    travel(Duration::from_secs(2), || assert_eq!(work_off().unwrap(), 1));
     assert_eq!(db_job_state(id), (2, 1, false, false, Some("Job interrupted (isolating)".into())));
 
     // Execution 3: skips `gather` & `transform`, runs `finalize` seeing mutations from both earlier steps!
-    travel(Duration::from_secs(4), || assert_eq!(nails::jobs::work_off().unwrap(), 1));
+    travel(Duration::from_secs(4), || assert_eq!(work_off().unwrap(), 1));
     let (attempts, _resumptions, finished, failed, _) = db_job_state(id);
     assert_eq!((attempts, finished, failed), (3, true, false));
     assert_eq!(events(run), vec!["[\"init\", \"alpha\", \"beta\"]:31", "final_resumptions=2"]);

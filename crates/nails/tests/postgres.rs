@@ -8,11 +8,10 @@
 //! connection config is process-global.
 #![cfg(feature = "postgres")]
 
-use nails::db::{Config, Dialect, ToValue, Value};
+use nails::db::{Config, Dialect, ToValue};
 use nails::migration::{self, Migration, Schema};
 use nails::prelude::*;
 use nails::record::with_connection;
-use serde::{Deserialize, Serialize};
 
 #[nails::model]
 #[derive(Debug, Clone, Default)]
@@ -271,22 +270,6 @@ fn postgres() {
     assert_eq!(nails::rate_limit::hit("sessions#create:1.2.3.4", minute).unwrap(), 1);
     assert_eq!(nails::rate_limit::hit("sessions#create:1.2.3.4", minute).unwrap(), 2);
 
-    // Active Job on Postgres: legacy 11-column upgrade + dual partial indexes,
-    // FOR UPDATE SKIP LOCKED competing claims, claim_generation fencing, and tx atomicity.
-    test_postgres_active_job();
-
-    // Clearing finished jobs keeps recent and failed ones.
-    nails::jobs::clear_finished().unwrap();
-    let old = (nails::now() - std::time::Duration::from_secs(2 * 86_400)).to_value();
-    let now = nails::now().to_value();
-    for (finished, failed) in [(&old, &Value::Null), (&now, &Value::Null), (&Value::Null, &old)] {
-        let sql = "INSERT INTO nails_jobs (queue, class_name, arguments, scheduled_at, finished_at, failed_at, created_at) VALUES ('default', 'CountJob', '{}', ?, ?, ?, ?)";
-        with_connection(|c| c.execute(sql, &[old.clone(), finished.clone(), failed.clone(), old.clone()])).unwrap();
-    }
-    assert_eq!(nails::jobs::clear_finished().unwrap(), 1);
-    let left: i64 = with_connection(|c| c.query_row("SELECT COUNT(*) FROM nails_jobs", &[])).unwrap();
-    assert_eq!(left, 2);
-
     // Rollback and the schema dump.
     migration::rollback(&migrations(), 1).unwrap();
     assert!(!with_connection(|c| c.table_exists("taggings")).unwrap());
@@ -296,168 +279,4 @@ fn postgres() {
     assert!(dump.contains("CREATE TABLE public.posts"), "{dump}");
     assert!(dump.contains("price numeric(10,2) DEFAULT 0 NOT NULL"), "{dump}");
     assert!(dump.contains("-- Schema version: 2"));
-}
-
-#[derive(Serialize, Deserialize)]
-struct PgWorkJob {
-    id: i64,
-}
-
-static PG_WORK_LOG: std::sync::Mutex<Vec<i64>> = std::sync::Mutex::new(Vec::new());
-static PG_BARRIER: std::sync::OnceLock<std::sync::Barrier> = std::sync::OnceLock::new();
-
-impl Job for PgWorkJob {
-    fn perform(&mut self, _ctx: &mut JobCtx) -> Result<()> {
-        PG_WORK_LOG.lock().unwrap().push(self.id);
-        if let Some(b) = PG_BARRIER.get() {
-            b.wait();
-        }
-        Ok(())
-    }
-}
-
-fn test_postgres_active_job() {
-    let mut jobs = nails::Jobs::default();
-    jobs.register::<PgWorkJob>();
-    nails::jobs::install(jobs);
-
-    // 1. Legacy 11-column Postgres nails_jobs table upgrades cleanly with both partial indexes.
-    std::thread::spawn(|| {
-        with_connection(|c| {
-            c.execute_batch(
-                "DROP TABLE IF EXISTS nails_jobs;
-                 CREATE TABLE nails_jobs (
-                     id bigserial PRIMARY KEY,
-                     queue varchar NOT NULL,
-                     class_name varchar NOT NULL,
-                     arguments text NOT NULL,
-                     attempts integer NOT NULL DEFAULT 0,
-                     scheduled_at timestamp(6) NOT NULL,
-                     claimed_at timestamp(6),
-                     finished_at timestamp(6),
-                     failed_at timestamp(6),
-                     last_error text,
-                     created_at timestamp(6) NOT NULL
-                 );
-                 CREATE INDEX index_nails_jobs_for_polling ON nails_jobs (queue, scheduled_at, id);",
-            )?;
-            Ok(())
-        })
-        .unwrap();
-
-        PgWorkJob { id: 10 }.perform_later().unwrap();
-
-        let cols = with_connection(|c| c.columns("nails_jobs")).unwrap();
-        for expected in ["job_id", "priority", "claim_generation", "reclaims", "exception_executions", "continuation", "resumptions", "metadata"] {
-            assert!(cols.iter().any(|c| c == expected), "missing upgraded Postgres column {expected}; cols={cols:?}");
-        }
-        let indexes: Vec<String> = with_connection(|c| {
-            c.query("SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'nails_jobs'", &[])?
-                .iter()
-                .map(|r| r.get_index(0))
-                .collect()
-        })
-        .unwrap();
-        assert!(!indexes.iter().any(|i| i == "index_nails_jobs_for_polling"), "legacy index should be dropped; indexes={indexes:?}");
-        assert!(indexes.iter().any(|i| i == "index_nails_jobs_for_polling_v3"), "v3 queue index should exist; indexes={indexes:?}");
-        assert!(indexes.iter().any(|i| i == "index_nails_jobs_for_polling_all_v3"), "v3 all-queues index should exist; indexes={indexes:?}");
-    })
-    .join()
-    .unwrap();
-
-    // 2. FOR UPDATE SKIP LOCKED lets two concurrent workers claim distinct jobs without overlap.
-    with_connection(|c| c.execute("DELETE FROM nails_jobs", &[])).unwrap();
-    PG_WORK_LOG.lock().unwrap().clear();
-    let _ = PG_BARRIER.set(std::sync::Barrier::new(2));
-    PgWorkJob { id: 1 }.perform_later().unwrap();
-    PgWorkJob { id: 2 }.perform_later().unwrap();
-
-    std::thread::scope(|s| {
-        let w1 = s.spawn(|| nails::jobs::work_off().unwrap());
-        let w2 = s.spawn(|| nails::jobs::work_off().unwrap());
-        assert_eq!(w1.join().unwrap() + w2.join().unwrap(), 2);
-    });
-    let mut ran = PG_WORK_LOG.lock().unwrap().clone();
-    ran.sort();
-    assert_eq!(ran, vec![1, 2], "both jobs must run exactly once across competing Postgres workers");
-
-    // 3. In-transaction enqueue commits and rolls back atomically on Postgres.
-    with_connection(|c| c.execute("DELETE FROM nails_jobs", &[])).unwrap();
-    let _ = transaction(|| -> Result<()> {
-        PgWorkJob { id: 99 }.perform_later()?;
-        Err(Error::Other("rollback job".into()))
-    });
-    let after_rollback: i64 = with_connection(|c| c.query_row("SELECT COUNT(*) FROM nails_jobs", &[])).unwrap();
-    assert_eq!(after_rollback, 0);
-
-    transaction(|| -> Result<()> {
-        PgWorkJob { id: 100 }.perform_later()?;
-        Ok(())
-    })
-    .unwrap();
-    let after_commit: i64 = with_connection(|c| c.query_row("SELECT COUNT(*) FROM nails_jobs", &[])).unwrap();
-    assert_eq!(after_commit, 1);
-
-    // 4. Solid Queue semaphores, batches (including try_finish + callback), recurring dedupe, and queue pauses on Postgres.
-    #[derive(serde::Serialize, serde::Deserialize)]
-    struct PgSolidJob {
-        id: i64,
-        key: Option<String>,
-    }
-    impl nails::jobs::Job for PgSolidJob {
-        fn concurrency(&self) -> Option<nails::jobs::ConcurrencyLimit> {
-            self.key.as_ref().map(|k| nails::jobs::ConcurrencyLimit::new(k).limit(1))
-        }
-        fn perform(&mut self, _ctx: &mut nails::jobs::JobCtx) -> Result<()> {
-            Ok(())
-        }
-    }
-    let mut pg_sq_jobs = nails::jobs::Jobs::default();
-    pg_sq_jobs.register::<PgWorkJob>().register::<PgSolidJob>();
-    nails::jobs::install(pg_sq_jobs);
-
-    with_connection(|c| c.execute("DELETE FROM nails_jobs", &[])).unwrap();
-    let batch = nails::jobs::Batch::builder()
-        .description("pg batch")
-        .metadata(serde_json::json!({ "env": "pg" }))
-        .on_finish(PgSolidJob { id: 299, key: None })
-        .unwrap()
-        .enqueue(|_| {
-            PgSolidJob { id: 201, key: Some("pg-lock".into()) }.perform_later()?;
-            PgSolidJob { id: 202, key: Some("pg-lock".into()) }.perform_later()?;
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(batch.progress().unwrap().total, 2);
-
-    nails::jobs::Queue::pause("default").unwrap();
-    assert_eq!(nails::jobs::work_off().unwrap(), 0, "paused queue must skip claiming on Postgres");
-    nails::jobs::Queue::resume("default").unwrap();
-
-    // Work off both concurrency-limited batch jobs (exercising FOR UPDATE, release, SKIP LOCKED unblock_one,
-    // and try_finish READ COMMITTED second-statement check + on_finish callback).
-    assert_eq!(nails::jobs::work_off().unwrap(), 3);
-    assert_eq!(batch.reload().unwrap().status(), nails::jobs::BatchStatus::Completed);
-
-    let task_cfg = nails::jobs::RecurringTaskConfig::for_job("pg_tick", "every 5 minutes", &PgSolidJob { id: 300, key: None }).unwrap();
-    let persisted = nails::jobs::sync_static_tasks(&[task_cfg]).unwrap();
-    let run_at = nails::now();
-    assert!(nails::jobs::enqueue_recurring_task(&persisted[0], run_at).unwrap());
-    assert!(!nails::jobs::enqueue_recurring_task(&persisted[0], run_at).unwrap(), "duplicate Postgres recurring execution must dedupe");
-
-    with_connection(|c| {
-        for table in [
-            "nails_job_recurring_executions",
-            "nails_job_recurring_tasks",
-            "nails_job_batch_executions",
-            "nails_job_batches",
-            "nails_job_semaphores",
-            "nails_job_pauses",
-            "nails_jobs",
-        ] {
-            c.execute(&format!("DELETE FROM {table}"), &[])?;
-        }
-        Ok(())
-    })
-    .unwrap();
 }

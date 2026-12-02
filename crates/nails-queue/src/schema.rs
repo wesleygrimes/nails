@@ -3,13 +3,14 @@
 
 use std::collections::BTreeMap;
 
-use crate::DateTime;
-use crate::db::{Connection, Dialect, Row, ToValue};
-use crate::error::Result;
-use crate::jobs::continuation::ContinuationState;
-use crate::jobs::envelope::JobEnvelope;
-use crate::jobs::solid_queue::concurrency::OnConflict;
-use crate::record::with_connection;
+use crate::concurrency::OnConflict;
+use nails::DateTime;
+use nails::db::{Connection, Dialect, Row, ToValue, Value};
+use nails::error::Result;
+use nails::jobs::adapter::TestJobFilter;
+use nails::jobs::continuation::ContinuationState;
+use nails::jobs::envelope::JobEnvelope;
+use nails::record::with_connection;
 
 /// Column projection matching [`row_to_envelope`] (shared by worker claiming and test helpers).
 pub(crate) const JOB_ENVELOPE_COLUMNS: &str = "id, job_id, queue, priority, class_name, arguments, attempts, claim_generation, reclaims, \
@@ -18,7 +19,7 @@ pub(crate) const JOB_ENVELOPE_COLUMNS: &str = "id, job_id, queue, priority, clas
     semaphore_id, batch_id, callback_batch_id, scheduled_at, created_at";
 
 /// Shared SQL predicates defining mutually exclusive open job states.
-/// Ranking matches [`crate::jobs::solid_queue::ops::JobState`]:
+/// Ranking matches [`crate::ops::JobState`]:
 /// `Finished` > `Failed` > `Claimed` > `Blocked` > `Scheduled` > `Ready`.
 pub(crate) const WHERE_OPEN: &str = "finished_at IS NULL AND failed_at IS NULL";
 pub(crate) const WHERE_UNBLOCKED_OPEN: &str = "finished_at IS NULL AND failed_at IS NULL AND blocked_until IS NULL";
@@ -273,7 +274,7 @@ pub(crate) fn ensure_table() -> Result<()> {
         Ok(())
     })?;
     // Only cache readiness outside explicit transactions (Postgres DDL rolls back!).
-    if !crate::record::has_open_transaction() {
+    if !nails::record::has_open_transaction() {
         TABLE_READY.set(true);
     }
     Ok(())
@@ -333,13 +334,87 @@ pub(crate) fn row_to_envelope(r: &Row) -> Result<JobEnvelope> {
     })
 }
 
-/// Loads all `nails_jobs` envelopes for `class_name` inserted after `after_id` (used by test helpers).
-pub(crate) fn select_enqueued_envelopes_after(after_id: i64, class_name: &str) -> Result<Vec<JobEnvelope>> {
+/// Returns the current highest `nails_jobs.id` (or `0` if empty/missing).
+pub(crate) fn max_job_id() -> i64 {
+    with_connection(|c| {
+        if !c.table_exists("nails_jobs")? {
+            return Ok(0);
+        }
+        c.query_row("SELECT COALESCE(MAX(id), 0) FROM nails_jobs", &[])
+    })
+    .unwrap_or(0)
+}
+
+/// Loads all open (`finished_at IS NULL AND failed_at IS NULL`) envelopes matching `filter`.
+pub(crate) fn select_open_envelopes_matching(filter: &TestJobFilter) -> Result<Vec<JobEnvelope>> {
     with_connection(|c| {
         if !c.table_exists("nails_jobs")? {
             return Ok(vec![]);
         }
-        let sql = format!("SELECT {JOB_ENVELOPE_COLUMNS} FROM nails_jobs WHERE id > ? AND class_name = ? ORDER BY id");
-        c.query(&sql, &[after_id.to_value(), class_name.to_value()])?.iter().map(row_to_envelope).collect()
+        let mut sql = format!("SELECT {JOB_ENVELOPE_COLUMNS} FROM nails_jobs WHERE {WHERE_OPEN}");
+        let mut binds: Vec<Value> = Vec::new();
+        if !filter.only_classes.is_empty() {
+            let marks = vec!["?"; filter.only_classes.len()].join(", ");
+            sql.push_str(&format!(" AND class_name IN ({marks})"));
+            for name in &filter.only_classes {
+                binds.push(name.to_value());
+            }
+        }
+        if !filter.except_classes.is_empty() {
+            let marks = vec!["?"; filter.except_classes.len()].join(", ");
+            sql.push_str(&format!(" AND class_name NOT IN ({marks})"));
+            for name in &filter.except_classes {
+                binds.push(name.to_value());
+            }
+        }
+        if !filter.queues.is_empty() {
+            let marks = vec!["?"; filter.queues.len()].join(", ");
+            sql.push_str(&format!(" AND queue IN ({marks})"));
+            for queue in &filter.queues {
+                binds.push(queue.to_value());
+            }
+        }
+        if let Some(at) = filter.due_before {
+            sql.push_str(" AND scheduled_at <= ?");
+            binds.push(at.to_value());
+        }
+        sql.push_str(" ORDER BY id");
+        c.query(&sql, &binds)?.iter().map(row_to_envelope).collect()
     })
+}
+
+/// Loads all `nails_jobs` envelopes inserted after `after_id`, optionally filtered by `class_name`.
+pub(crate) fn select_enqueued_envelopes_after(after_id: i64, class_name: Option<&str>) -> Result<Vec<JobEnvelope>> {
+    with_connection(|c| {
+        if !c.table_exists("nails_jobs")? {
+            return Ok(vec![]);
+        }
+        let rows = match class_name {
+            Some(name) => {
+                let sql = format!("SELECT {JOB_ENVELOPE_COLUMNS} FROM nails_jobs WHERE id > ? AND class_name = ? ORDER BY id");
+                c.query(&sql, &[after_id.to_value(), name.to_value()])?
+            }
+            None => {
+                let sql = format!("SELECT {JOB_ENVELOPE_COLUMNS} FROM nails_jobs WHERE id > ? ORDER BY id");
+                c.query(&sql, &[after_id.to_value()])?
+            }
+        };
+        rows.iter().map(row_to_envelope).collect()
+    })
+}
+
+/// Returns the most recent terminal `last_error` from `nails_jobs`.
+pub(crate) fn last_failed_error() -> Option<String> {
+    with_connection(|c| {
+        if !c.table_exists("nails_jobs")? {
+            return Ok(None);
+        }
+        let rows = c.query("SELECT last_error FROM nails_jobs WHERE failed_at IS NOT NULL ORDER BY id DESC LIMIT 1", &[])?;
+        match rows.first() {
+            Some(r) => r.get_index(0),
+            None => Ok(None),
+        }
+    })
+    .ok()
+    .flatten()
 }

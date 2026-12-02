@@ -7,15 +7,15 @@ use std::time::Duration;
 
 use chrono::NaiveDate;
 use nails::db::ToValue;
-use nails::jobs::{
-    Attempts, Backoff, Batch, BatchStatus, ConcurrencyLimit, EnqueueAfterCommit, JobQuery, JobState, Jobs, OnConflict, OnError, Queue, RecurringTaskConfig,
-    RetryOutcome, RetryPolicy, SupervisorConfig, cancel_job, clear_failed_before, clear_finished_before, create_dynamic_task, delete_dynamic_task,
-    discard_failed, enqueue_recurring_task, list_jobs, list_processes, list_recurring_tasks, load_recurring_config, prune_dead_processes, queue_stats,
-    retry_all_failed, retry_failed, spawn_supervisor, sync_static_tasks, tick_recurring_tasks, work_off,
-};
+use nails::jobs::{Attempts, Backoff, ConcurrencyLimit, EnqueueAfterCommit, Jobs, OnConflict, OnError, RetryPolicy};
 use nails::prelude::*;
 use nails::record::with_connection;
 use nails::testing::{freeze_time, travel, travel_to};
+use nails_queue::{
+    Batch, BatchStatus, JobQuery, JobState, Queue, RecurringTaskConfig, RetryOutcome, SupervisorConfig, cancel_job, clear_failed_before, clear_finished_before,
+    create_dynamic_task, delete_dynamic_task, discard_failed, enqueue_recurring_task, list_jobs, list_processes, list_recurring_tasks, load_recurring_config,
+    prune_dead_processes, queue_stats, retry_all_failed, retry_failed, spawn_supervisor, sync_static_tasks, tick_recurring_tasks, work_off,
+};
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
@@ -169,6 +169,7 @@ impl Job for DiscardConflictJob {
 
 fn install_jobs() {
     let mut jobs = Jobs::default();
+    nails_queue::install(&mut jobs);
     jobs.register::<MaintenanceJob>()
         .register::<UnitRecurringJob>()
         .register::<DeferredRecurringJob>()

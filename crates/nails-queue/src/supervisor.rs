@@ -10,19 +10,18 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use crate::db::ToValue;
-use crate::error::{Error, Result};
-use crate::jobs::envelope::uuid_v4;
-use crate::jobs::registry::current_registry;
-use crate::jobs::solid_queue::batch::Batch;
-use crate::jobs::solid_queue::concurrency::maintain_concurrency;
-use crate::jobs::solid_queue::ops::{Queue, prune_dead_processes};
-use crate::jobs::solid_queue::recurring::{RecurringTaskConfig, load_recurring_config, scheduler_loop};
-use crate::jobs::solid_queue::schema::{WHERE_UNBLOCKED_OPEN, ensure_table};
-use crate::jobs::solid_queue::worker::{
-    ShutdownSignal, WorkerConfig, WorkerHandle, clear_finished, spawn_second_signal_exit, spawn_worker_for_process, wait_for_shutdown_signal,
-};
-use crate::record::with_connection;
+use crate::batch::Batch;
+use crate::concurrency::maintain_concurrency;
+use crate::ops::{Queue, prune_dead_processes};
+use crate::recurring::{RecurringTaskConfig, load_recurring_config, scheduler_loop};
+use crate::schema::{WHERE_UNBLOCKED_OPEN, ensure_table};
+use crate::worker::{ShutdownSignal, WorkerConfig, WorkerHandle, clear_finished, spawn_worker_for_process};
+use nails::db::ToValue;
+use nails::error::{Error, Result};
+use nails::jobs::adapter::{block_on_shutdown_signal, spawn_second_signal_exit};
+use nails::jobs::envelope::uuid_v4;
+use nails::jobs::registry::current_registry;
+use nails::record::with_connection;
 
 /// Default threshold after which a silent process row is considered dead (5 minutes).
 pub const DEFAULT_PROCESS_ALIVE_THRESHOLD: Duration = Duration::from_secs(300);
@@ -353,7 +352,7 @@ fn sanitize_like(s: &str) -> String {
 
 pub(crate) fn register_process(kind: &str, name: &str, supervisor_id: Option<i64>, metadata: serde_json::Value) -> Result<i64> {
     ensure_table()?;
-    let now = crate::now();
+    let now = nails::now();
     let pid = std::process::id() as i64;
     let hostname = std::env::var("HOSTNAME").or_else(|_| std::env::var("HOST")).ok();
     with_connection(|c| {
@@ -379,13 +378,13 @@ pub(crate) fn heartbeat_processes(ids: &[i64]) {
     if ids.is_empty() {
         return;
     }
-    let now = crate::now();
+    let now = nails::now();
     let _ = with_connection(|c| {
         for &id in ids {
             match c.execute("UPDATE nails_job_processes SET last_heartbeat_at = ? WHERE id = ?", &[now.to_value(), id.to_value()]) {
-                Ok(0) => crate::log(format!("[NailsQueue] Process registration {id} disappeared before heartbeat (pruned externally)")),
+                Ok(0) => nails::log(format!("[NailsQueue] Process registration {id} disappeared before heartbeat (pruned externally)")),
                 Ok(_) => {}
-                Err(e) => crate::log(format!("[NailsQueue] Failed to heartbeat process {id}: {e}")),
+                Err(e) => nails::log(format!("[NailsQueue] Failed to heartbeat process {id}: {e}")),
             }
         }
         Ok(())
@@ -601,15 +600,15 @@ fn maintenance_loop(disp: DispatcherConfig, alive_threshold: Duration, stopping:
             if disp.concurrency_maintenance
                 && let Err(e) = maintain_concurrency(disp.batch_size)
             {
-                crate::log(format!("[NailsQueue] Concurrency maintenance error: {e}"));
+                nails::log(format!("[NailsQueue] Concurrency maintenance error: {e}"));
             }
             if disp.batch_maintenance
                 && let Err(e) = Batch::sweep_stalled(disp.batch_stalled_for, disp.batch_size)
             {
-                crate::log(format!("[NailsQueue] Batch sweeper error: {e}"));
+                nails::log(format!("[NailsQueue] Batch sweeper error: {e}"));
             }
             if let Err(e) = clear_finished() {
-                crate::log(format!("[NailsQueue] Could not clear finished jobs: {e}"));
+                nails::log(format!("[NailsQueue] Could not clear finished jobs: {e}"));
             }
             last_maint = Some(Instant::now());
         }
@@ -624,9 +623,7 @@ fn maintenance_loop(disp: DispatcherConfig, alive_threshold: Duration, stopping:
 /// with second-signal force exit (`nails jobs`).
 pub fn run_supervisor(config: SupervisorConfig) -> Result<()> {
     let handle = spawn_supervisor(config)?;
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio signal runtime");
-    runtime.block_on(wait_for_shutdown_signal());
-    drop(runtime);
+    block_on_shutdown_signal();
     println!("\n- Gracefully stopping job supervisor, waiting for active jobs to finish");
     spawn_second_signal_exit();
     handle.shutdown();

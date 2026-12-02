@@ -123,10 +123,13 @@ impl Application {
         self
     }
 
-    fn install_registries(&self) {
+    fn install_registries(&self, for_test: bool) {
         let mut jobs = Jobs::default();
         if let Some(register) = self.jobs {
             register(&mut jobs);
+        }
+        if for_test && !jobs.has_explicit_adapter() {
+            jobs.adapter(Arc::new(crate::jobs::TestAdapter::new()));
         }
         crate::jobs::install(jobs);
         let mut previews = crate::mailer::MailerPreviews::default();
@@ -141,6 +144,7 @@ impl Application {
     pub(crate) fn boot_for_test(self) -> Arc<AppState> {
         let root = std::env::current_dir().expect("current directory");
         crate::log_to_file(root.join("log/test.log"));
+        self.install_registries(true);
         let config = crate::db::Config::load_file(&root, "test").unwrap_or_else(|e| panic!("{e}"));
         if let crate::db::Config::Postgres(_) = config {
             // One shared database: schema and fixtures load once and are
@@ -154,7 +158,7 @@ impl Application {
         let fixtures = root.join("test/fixtures");
         crate::record::on_connect(move || {
             migration::migrate(&migrations)?;
-            crate::jobs::ensure_table()?;
+            crate::jobs::prepare_schema()?;
             crate::rate_limit::ensure_table()?;
             crate::testing::load_fixtures(&fixtures)
         });
@@ -168,6 +172,7 @@ impl Application {
     pub(crate) fn boot_for_system_test(self) -> Arc<AppState> {
         let root = std::env::current_dir().expect("current directory");
         crate::log_to_file(root.join("log/test.log"));
+        self.install_registries(true);
         let config = crate::db::Config::load_file(&root, "test").unwrap_or_else(|e| panic!("{e}"));
         if let crate::db::Config::Postgres(_) = config {
             recreate_test_database(&config, &self.migrations);
@@ -179,14 +184,13 @@ impl Application {
         }
         crate::record::establish_connection(&db);
         migration::migrate(&self.migrations)
-            .and_then(|_| crate::jobs::ensure_table())
+            .and_then(|_| crate::jobs::prepare_schema())
             .and_then(|_| crate::rate_limit::ensure_table())
             .expect("load schema into the system test database");
         self.test_state(root)
     }
 
     fn test_state(self, root: PathBuf) -> Arc<AppState> {
-        self.install_registries();
         let state = Arc::new(AppState {
             name: self.name.clone(),
             cookie_encryption_key: cookie_keys(b"test-secret").0,
@@ -213,9 +217,9 @@ impl Application {
             std::process::exit(1);
         });
         crate::record::establish(db.clone());
-        self.install_registries();
+        self.install_registries(false);
         if serving {
-            let _ = crate::jobs::ensure_table();
+            let _ = crate::jobs::prepare_schema();
         }
 
         let secret = if serving { secret_key_base(&root, &env) } else { vec![] };
@@ -260,85 +264,12 @@ impl Application {
                 serve(state, &bind, &port);
                 Ok(())
             }
-            "jobs" => (|| -> crate::Result<()> {
-                let config_path = flag(&args, &["-c", "--config"]).map(PathBuf::from);
-                let recurring_path = flag(&args, &["-r", "--recurring"]).map(PathBuf::from);
-                let mut cfg = crate::jobs::SupervisorConfig::load(&root, &env, config_path.as_deref(), recurring_path.as_deref())?;
-                if let Some(q_arg) = flag(&args, &["-q", "--queues"]) {
-                    let queues: Vec<String> = q_arg.split(',').map(str::trim).filter(|q| !q.is_empty()).map(str::to_string).collect();
-                    let threads = flag(&args, &["-t", "--threads"]).and_then(|s| s.parse::<usize>().ok()).filter(|&n| n > 0).unwrap_or(1);
-                    cfg.workers = vec![crate::jobs::WorkerConfig { queues, threads, ..crate::jobs::WorkerConfig::default() }];
-                } else if let Some(threads) = flag(&args, &["-t", "--threads"]).and_then(|s| s.parse::<usize>().ok()).filter(|&n| n > 0)
-                    && let Some(first) = cfg.workers.first_mut()
-                {
-                    first.threads = threads;
-                }
-                if args.iter().any(|a| a == "--only-work") {
-                    cfg.run_scheduler = false;
-                }
-                if args.iter().any(|a| a == "--only-recurring") {
-                    cfg.run_workers = false;
-                }
-                if args.iter().any(|a| a == "--skip-recurring") {
-                    cfg.run_scheduler = false;
-                }
-                cfg.validate()?;
-                let pool_desc: Vec<String> = cfg
-                    .workers
-                    .iter()
-                    .map(|w| {
-                        let qs = if w.queues.is_empty() { "*".to_string() } else { w.queues.join(",") };
-                        format!("[{qs}]x{}", w.threads)
-                    })
-                    .collect();
-                println!(
-                    "=> Nails job supervisor started in {env} (pools: {}, recurring: {}; Ctrl-C to stop)",
-                    pool_desc.join(", "),
-                    cfg.recurring_tasks.len()
-                );
-                crate::jobs::run_supervisor(cfg)
-            })(),
-            "jobs:check" => (|| -> crate::Result<()> {
-                let config_path = flag(&args, &["-c", "--config"]).map(PathBuf::from);
-                let recurring_path = flag(&args, &["-r", "--recurring"]).map(PathBuf::from);
-                let cfg = crate::jobs::SupervisorConfig::load(&root, &env, config_path.as_deref(), recurring_path.as_deref())?;
-                cfg.validate()?;
-                println!("Nails job configuration is valid ({} worker pool(s), {} recurring task(s)).", cfg.workers.len(), cfg.recurring_tasks.len());
-                Ok(())
-            })(),
-            "jobs:status" => crate::jobs::status(),
-            "jobs:work_off" => crate::jobs::work_off().map(|n| println!("Performed {n} job(s)")),
-            "jobs:clear" => crate::jobs::clear_finished().map(|n| println!("Cleared {n} finished job(s)")),
-            "jobs:retry" => (|| -> crate::Result<()> {
-                match args.get(1).map(String::as_str) {
-                    Some("all") => {
-                        let n = crate::jobs::retry_all_failed(None, None)?;
-                        println!("Retried {n} failed job(s)");
-                    }
-                    Some(raw_id) => {
-                        let id: i64 = raw_id.parse().map_err(|_| Error::Other(format!("invalid job id '{raw_id}'")))?;
-                        match crate::jobs::retry_failed(id)? {
-                            crate::jobs::RetryOutcome::Retried => println!("Retried job {id}"),
-                            crate::jobs::RetryOutcome::Discarded => println!("Job {id} was discarded due to concurrency conflict"),
-                            crate::jobs::RetryOutcome::NotFailed => println!("Job {id} was not failed"),
-                        }
-                    }
-                    None => return Err(Error::Other("usage: nails jobs:retry <id|all>".into())),
-                }
-                Ok(())
-            })(),
-            "jobs:pause" => (|| -> crate::Result<()> {
-                let queue = args.get(1).ok_or_else(|| Error::Other("usage: nails jobs:pause <queue>".into()))?;
-                crate::jobs::Queue::pause(queue)?;
-                println!("Paused queue '{queue}'");
-                Ok(())
-            })(),
-            "jobs:resume" => (|| -> crate::Result<()> {
-                let queue = args.get(1).ok_or_else(|| Error::Other("usage: nails jobs:resume <queue>".into()))?;
-                crate::jobs::Queue::resume(queue)?;
-                println!("Resumed queue '{queue}'");
-                Ok(())
-            })(),
+            cmd if cmd == "jobs" || cmd.starts_with("jobs:") => match crate::jobs::active_backend().and_then(|b| b.run_command(cmd, &args, &root, &env)) {
+                Some(res) => res,
+                None => Err(Error::Other(format!(
+                    "command '{cmd}' requires a queue backend (add `nails-queue` and call `nails_queue::install(jobs)` in `app/jobs/mod.rs`)"
+                ))),
+            },
             "db:migrate" => migration::migrate(&self.migrations).and_then(|_| migration::dump_schema(&root.join("db/schema.sql"))),
             "db:rollback" => {
                 let steps = step_arg(&args);
@@ -392,18 +323,21 @@ fn serve(state: Arc<AppState>, bind: &str, port: &str) {
     // inside the server in development, or anywhere NAILS_JOBS_IN_SERVER=1.
     let in_server = std::env::var("NAILS_JOBS_IN_SERVER").map(|v| v == "1").unwrap_or(env == "development");
     let supervisor = if in_server {
-        match crate::jobs::SupervisorConfig::load(&state.root, &env, None, None).and_then(|cfg| {
-            cfg.validate()?;
-            crate::jobs::spawn_supervisor(cfg)
-        }) {
-            Ok(handle) => {
-                println!("* Job supervisor running in-process");
-                Some(handle)
+        if let Some(backend) = crate::jobs::active_backend() {
+            match backend.spawn_in_server(&state.root, &env) {
+                Ok(handle) => {
+                    if handle.is_some() {
+                        println!("* Job supervisor running in-process");
+                    }
+                    handle
+                }
+                Err(e) => {
+                    eprintln!("* Failed to start in-process job supervisor: {e}");
+                    std::process::exit(1);
+                }
             }
-            Err(e) => {
-                eprintln!("* Failed to start in-process job supervisor: {e}");
-                std::process::exit(1);
-            }
+        } else {
+            None
         }
     } else {
         None
@@ -461,7 +395,7 @@ fn recreate_test_database(config: &crate::db::Config, migrations: &[Migration]) 
     crate::db::drop_database(config).and_then(|_| crate::db::create_database(config)).unwrap_or_else(|e| panic!("recreating the test database: {e}"));
     crate::record::establish(config.clone());
     migration::migrate(migrations)
-        .and_then(|_| crate::jobs::ensure_table())
+        .and_then(|_| crate::jobs::prepare_schema())
         .and_then(|_| crate::rate_limit::ensure_table())
         .unwrap_or_else(|e| panic!("loading the schema: {e}"));
 }

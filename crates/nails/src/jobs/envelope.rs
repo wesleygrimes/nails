@@ -2,6 +2,7 @@
 //! enqueue outcomes, and Active Job errors (`JobError`).
 
 use std::any::type_name;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
@@ -10,9 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::DateTime;
 use crate::error::{Error, Result};
+use crate::jobs::concurrency::OnConflict;
 use crate::jobs::continuation::{Advanceable, ContinuationRunner, ContinuationState, Step};
-use crate::jobs::solid_queue::batch::Batch;
-use crate::jobs::solid_queue::concurrency::OnConflict;
 
 /// Active Job-specific errors (`ActiveJob::*`), wrapped by [`crate::Error::Job`].
 #[derive(Debug)]
@@ -196,7 +196,7 @@ pub struct JobEnvelope {
 impl JobEnvelope {
     /// Builds a fresh [`JobEnvelope`] for `job`, serializing its arguments and
     /// capturing its concurrency settings in one place.
-    pub(crate) fn build_for<J: crate::jobs::Job>(job: &J, queue_name: String, priority: i32, metadata: BTreeMap<String, String>) -> Result<Self> {
+    pub fn build_for<J: crate::jobs::Job>(job: &J, queue_name: String, priority: i32, metadata: BTreeMap<String, String>) -> Result<Self> {
         let (concurrency_key, concurrency_limit, concurrency_duration_secs, concurrency_on_conflict) = match job.concurrency() {
             Some(c) => (Some(c.full_key(J::name())), Some(c.limit.max(1)), Some(c.duration.as_secs().max(1)), Some(c.on_conflict)),
             None => (None, None, None, None),
@@ -244,7 +244,35 @@ pub struct EnqueueCtx {
 
 /// Callback checked at continuation checkpoints to ask whether the worker or
 /// test harness wants this job to yield cooperatively.
-pub(crate) type StoppingFn = Arc<dyn Fn(Option<&JobEnvelope>) -> Option<String> + Send + Sync>;
+pub type StoppingFn = Arc<dyn Fn(Option<&JobEnvelope>) -> Option<String> + Send + Sync>;
+
+/// Thread-local stopping predicate installed by [`crate::testing::interrupt_job_during_step`]
+/// and [`crate::testing::interrupt_job_after_step`].
+pub type TestStoppingPredicate = Arc<dyn Fn(&JobEnvelope) -> Option<String> + Send + Sync>;
+
+thread_local! {
+    static TEST_STOPPING: RefCell<Option<TestStoppingPredicate>> = const { RefCell::new(None) };
+}
+
+/// Runs `block` with a thread-local continuation stopping predicate active across
+/// every queue adapter.
+pub fn with_test_stopping<T>(predicate: TestStoppingPredicate, block: impl FnOnce() -> T) -> T {
+    struct Restore(Option<TestStoppingPredicate>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_STOPPING.with(|s| *s.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = TEST_STOPPING.with(|s| s.borrow_mut().replace(predicate));
+    let _restore = Restore(prev);
+    block()
+}
+
+/// Evaluates the active thread-local test stopping predicate, if any.
+pub fn test_stopping_reason(job: Option<&JobEnvelope>) -> Option<String> {
+    let env = job?;
+    TEST_STOPPING.with(|s| s.borrow().as_ref().and_then(|f| f(env)))
+}
 
 /// Execution context passed into `Job::perform`, callbacks, `on_error`, and `after_discard`.
 pub struct JobCtx {
@@ -288,15 +316,6 @@ impl JobCtx {
             continuation: ContinuationRunner::new(state, envelope.job_class.clone(), envelope.job_id.clone()),
             stopping,
             adapter_name,
-        }
-    }
-
-    /// Loads the owning or callback [`Batch`] for this job, checking
-    /// `callback_batch_id` before `batch_id` (matching `ActiveJob::BatchId#batch`).
-    pub fn batch(&self) -> Result<Option<Batch>> {
-        match self.callback_batch_id.or(self.batch_id) {
-            Some(id) => Batch::find(id),
-            None => Ok(None),
         }
     }
 
@@ -349,6 +368,9 @@ impl JobCtx {
         if let Some(stopping) = self.stopping.as_ref()
             && let Some(reason) = stopping(Some(&env))
         {
+            return Some(reason);
+        }
+        if let Some(reason) = test_stopping_reason(Some(&env)) {
             return Some(reason);
         }
         crate::jobs::active_adapter().is_stopping(Some(&env))
@@ -431,6 +453,9 @@ impl JobCtx {
             {
                 return Err(Error::Job(JobError::Interrupted { reason }));
             }
+            if let Some(reason) = test_stopping_reason(Some(&env)) {
+                return Err(Error::Job(JobError::Interrupted { reason }));
+            }
             if let Some(reason) = crate::jobs::active_adapter().is_stopping(Some(&env)) {
                 return Err(Error::Job(JobError::Interrupted { reason }));
             }
@@ -449,7 +474,7 @@ pub fn default_job_name<J: ?Sized>() -> &'static str {
 }
 
 /// Generates an RFC 4122 version-4 UUID using Nails' existing `rand` + `hex` deps.
-pub(crate) fn uuid_v4() -> String {
+pub fn uuid_v4() -> String {
     let mut bytes = [0u8; 16];
     rand::fill(&mut bytes);
     bytes[6] = (bytes[6] & 0x0f) | 0x40;

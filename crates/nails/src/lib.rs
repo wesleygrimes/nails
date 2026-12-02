@@ -38,7 +38,7 @@ pub use assoc::{Association, AssociationKind, Loaded, Polymorphic};
 pub use controller::{Controller, Ctx, Disposition, Request, Response};
 pub use credentials::credentials;
 pub use error::{Error, Result};
-pub use jobs::{Backoff, Batch, ConcurrencyLimit, EnqueueCtx, EnqueuedJob, Job, JobCtx, JobError, Jobs, OnConflict, OnError, RecordRef, RetryPolicy};
+pub use jobs::{Backoff, ConcurrencyLimit, EnqueueCtx, EnqueuedJob, Job, JobCtx, JobError, Jobs, OnConflict, OnError, RecordRef, RetryPolicy};
 pub use mailer::{Mail, MailerPreviews};
 pub use migration::Migration;
 pub use minijinja::context;

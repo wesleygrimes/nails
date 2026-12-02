@@ -14,12 +14,12 @@ use std::time::Duration;
 use chrono::TimeDelta;
 
 use crate::DateTime;
-use crate::db::{Connection, ToValue, Value};
+use crate::db::{Connection, Value};
 
 use crate::app::{AppState, Application};
 use crate::controller::{Request, Response};
 use crate::error::{Error, Result};
-use crate::jobs::{ClaimFilter, JobEnvelope, select_enqueued_envelopes_after};
+use crate::jobs::{JobEnvelope, TestJobFilter};
 use crate::record::{Model, ToParam, with_connection};
 
 pub use serde_json::json;
@@ -30,7 +30,7 @@ thread_local! {
     static IN_TEST_TRANSACTION: Cell<usize> = const { Cell::new(0) };
 }
 
-pub(crate) fn in_test_transaction() -> bool {
+pub fn in_test_transaction() -> bool {
     IN_TEST_TRANSACTION.get() > 0
 }
 
@@ -56,6 +56,7 @@ impl Drop for TestTransaction {
         if self.open {
             IN_TEST_TRANSACTION.set(IN_TEST_TRANSACTION.get().saturating_sub(1));
             let _ = with_connection(|c| c.rollback());
+            let _ = crate::jobs::active_adapter().clear_for_test();
             crate::mailer::clear_deliveries();
             PERFORMED_LOG.with(|log| log.borrow_mut().clear());
         }
@@ -311,87 +312,46 @@ impl JobFilter {
         self
     }
 
-    fn append_class_sql(&self, sql: &mut String, binds: &mut Vec<Value>) {
-        if !self.only.is_empty() {
-            let marks = vec!["?"; self.only.len()].join(", ");
-            sql.push_str(&format!(" AND class_name IN ({marks})"));
-            for name in &self.only {
-                binds.push(name.to_value());
-            }
-        }
-        if !self.except.is_empty() {
-            let marks = vec!["?"; self.except.len()].join(", ");
-            sql.push_str(&format!(" AND class_name NOT IN ({marks})"));
-            for name in &self.except {
-                binds.push(name.to_value());
-            }
-        }
-    }
-
-    fn append_sql(&self, sql: &mut String, binds: &mut Vec<Value>) {
-        self.append_class_sql(sql, binds);
-        if !self.queues.is_empty() {
-            let marks = vec!["?"; self.queues.len()].join(", ");
-            sql.push_str(&format!(" AND queue IN ({marks})"));
-            for queue in &self.queues {
-                binds.push(queue.to_value());
-            }
-        }
-        if let Some(at) = self.at {
-            sql.push_str(" AND scheduled_at <= ?");
-            binds.push(at.to_value());
-        }
+    fn to_test_filter(&self) -> TestJobFilter {
+        TestJobFilter { queues: self.queues.clone(), only_classes: self.only.clone(), except_classes: self.except.clone(), due_before: self.at }
     }
 
     fn matches_envelope(&self, env: &JobEnvelope) -> bool {
-        if !self.only.is_empty() && !self.only.iter().any(|c| c == &env.job_class) {
-            return false;
-        }
-        if self.except.iter().any(|c| c == &env.job_class) {
-            return false;
-        }
-        if !self.queues.is_empty() && !self.queues.iter().any(|q| q == &env.queue_name) {
-            return false;
-        }
-        if let Some(cutoff) = self.at
-            && env.scheduled_at.is_some_and(|at| at > cutoff)
-        {
-            return false;
-        }
-        true
+        self.to_test_filter().matches_envelope(env)
     }
 }
 
 fn last_job_id() -> i64 {
-    with_connection(|c| {
-        if !c.table_exists("nails_jobs")? {
-            return Ok(0);
-        }
-        c.query_row("SELECT COALESCE(MAX(id), 0) FROM nails_jobs", &[])
-    })
-    .unwrap_or(0)
+    crate::jobs::active_adapter().queue_watermark()
 }
 
 fn perform_filtered_jobs(filter: &JobFilter, min_id: Option<i64>, propagate_errors: bool, max_jobs: usize) -> Result<usize> {
-    let claim_filter =
-        ClaimFilter { queues: &filter.queues, only_classes: &filter.only, except_classes: &filter.except, due_before: filter.at, min_id, process_id: None };
-    crate::jobs::work_off_filtered(&claim_filter, propagate_errors, max_jobs, |row_id, recorded| {
+    let test_filter = filter.to_test_filter();
+    crate::jobs::active_adapter().work_off_for_test(&test_filter, min_id, propagate_errors, max_jobs, &mut |row_id, recorded| {
         PERFORMED.set(PERFORMED.get() + 1);
         PERFORMED_LOG.with(|log| log.borrow_mut().push((row_id, recorded)));
     })
 }
 
 fn enqueued_jobs_matching(filter: &JobFilter) -> i64 {
-    with_connection(|c| {
-        if !c.table_exists("nails_jobs")? {
-            return Ok(0);
-        }
-        let mut sql = String::from("SELECT COUNT(*) FROM nails_jobs WHERE finished_at IS NULL AND failed_at IS NULL");
-        let mut binds: Vec<Value> = Vec::new();
-        filter.append_sql(&mut sql, &mut binds);
-        c.query_row(&sql, &binds)
-    })
-    .unwrap_or(0)
+    crate::jobs::active_adapter().enqueued_envelopes_matching(&filter.to_test_filter()).map(|v| v.len() as i64).unwrap_or(0)
+}
+
+/// Returns all open (unfinished, unfailed) job envelopes currently queued in
+/// the active adapter.
+pub fn pending_job_envelopes() -> Vec<JobEnvelope> {
+    crate::jobs::active_adapter().enqueued_envelopes_matching(&TestJobFilter::default()).unwrap_or_default()
+}
+
+/// Returns the most recent terminal job failure message recorded by the active
+/// adapter, if any.
+pub fn last_failed_job_error() -> Option<String> {
+    crate::jobs::active_adapter().last_failed_error()
+}
+
+/// Clears any in-memory test queue state on the active adapter.
+pub fn clear_enqueued_jobs() {
+    let _ = crate::jobs::active_adapter().clear_for_test();
 }
 
 /// Jobs waiting in the queue right now.
@@ -431,18 +391,10 @@ pub fn assert_enqueued_with<J: crate::Job, T>(matches: impl Fn(&J) -> bool, bloc
     let before = last_job_id();
     let result = block();
     let name = crate::jobs::job_name::<J>();
-    let enqueued: Vec<String> = with_connection(|c| {
-        if !c.table_exists("nails_jobs")? {
-            return Ok(Vec::new());
-        }
-        c.query("SELECT arguments FROM nails_jobs WHERE id > ? AND class_name = ? ORDER BY id", &[before.to_value(), name.to_value()])?
-            .iter()
-            .map(|r| r.get_index(0))
-            .collect()
-    })
-    .expect("enqueued jobs");
-    let found = enqueued.iter().any(|args| serde_json::from_str::<J>(args).is_ok_and(|job| matches(&job)));
-    assert!(found, "No matching {name} was enqueued. Enqueued {name} arguments: {enqueued:?}");
+    let envelopes = crate::jobs::active_adapter().enqueued_envelopes_after(before, Some(name)).expect("enqueued jobs");
+    let found = envelopes.iter().any(|env| serde_json::from_value::<J>(env.arguments.clone()).is_ok_and(|job| matches(&job)));
+    let args: Vec<_> = envelopes.iter().map(|e| &e.arguments).collect();
+    assert!(found, "No matching {name} was enqueued. Enqueued {name} arguments: {args:?}");
     result
 }
 
@@ -454,7 +406,7 @@ pub fn assert_enqueued_envelope_with<J: crate::Job, T>(matches: impl Fn(&JobEnve
     let before = last_job_id();
     let result = block();
     let name = crate::jobs::job_name::<J>();
-    let envelopes = select_enqueued_envelopes_after(before, name).expect("enqueued job envelopes");
+    let envelopes = crate::jobs::active_adapter().enqueued_envelopes_after(before, Some(name)).expect("enqueued job envelopes");
     let found = envelopes.iter().any(|env| serde_json::from_value::<J>(env.arguments.clone()).is_ok_and(|job| matches(env, &job)));
     assert!(found, "No matching {name} envelope was enqueued. Enqueued {name} envelopes: {envelopes:?}");
     result

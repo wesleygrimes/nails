@@ -9,6 +9,7 @@ edition = "2024"
 
 [dependencies]
 nails = { path = "__NAILS_PATH__" }
+nails-queue = { path = "__NAILS_QUEUE_PATH__" }
 serde = { version = "1", features = ["derive"] }
 
 # `nails test` runs the suite in test/, like Rails' test directory.
@@ -169,8 +170,8 @@ pub fn browser() -> SystemTest {
 // registered below.
 use nails::Jobs;
 
-#[allow(unused_variables)]
 pub fn register(j: &mut Jobs) {
+    nails_queue::install(j);
 }
 "##;
 

@@ -122,6 +122,19 @@ pub fn framework_path() -> PathBuf {
         .unwrap_or_else(|_| Path::new(env!("CARGO_MANIFEST_DIR")).join("../nails").canonicalize().expect("nails crate path"))
 }
 
+/// Where the `nails-queue` crate lives, for the generated app's Cargo.toml.
+pub fn queue_crate_path() -> PathBuf {
+    std::env::var("NAILS_QUEUE_PATH").map(PathBuf::from).unwrap_or_else(|_| {
+        let sibling = framework_path().parent().map(|p| p.join("nails-queue"));
+        if let Some(p) = sibling
+            && p.exists()
+        {
+            return p;
+        }
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../nails-queue").canonicalize().expect("nails-queue crate path")
+    })
+}
+
 /// Writes a file, printing Rails' `create` line. Never overwrites.
 pub fn create_file(root: &Path, rel: &str, contents: &str) -> Result<(), String> {
     let path = root.join(rel);

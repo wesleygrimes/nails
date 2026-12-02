@@ -9,15 +9,12 @@ use chrono::TimeDelta;
 
 use crate::DateTime;
 use crate::error::{Error, Result};
-use crate::jobs::adapter::QueueAdapter;
+use crate::jobs::adapter::{InlineAdapter, JobBackend, QueueAdapter};
 use crate::jobs::continuation::ContinuationConfig;
 use crate::jobs::envelope::{
     Callback, EnqueueAfterCommit, EnqueueCtx, EnqueueResult, EnqueueStatus, EnqueuedJob, JobCtx, JobEnvelope, JobError, StoppingFn, uuid_v4,
 };
 use crate::jobs::retry::OnError;
-use crate::jobs::solid_queue::adapter::DatabaseAdapter;
-use crate::jobs::solid_queue::batch;
-use crate::jobs::solid_queue::recurring::RecurringCommandJob;
 use crate::jobs::{Job, PendingJob};
 
 type PerformFn<'a, J> = Box<dyn FnOnce(&mut J, &mut JobCtx) -> Result<()> + 'a>;
@@ -89,6 +86,8 @@ pub struct Jobs {
     default_priority: i32,
     time_zone: Option<String>,
     adapter: Arc<dyn QueueAdapter>,
+    has_explicit_adapter: bool,
+    backend: Option<Arc<dyn JobBackend>>,
 }
 
 impl Default for Jobs {
@@ -102,7 +101,9 @@ impl Default for Jobs {
             queue_delimiter: "_".into(),
             default_priority: 0,
             time_zone: None,
-            adapter: Arc::new(DatabaseAdapter::default()),
+            adapter: Arc::new(InlineAdapter),
+            has_explicit_adapter: false,
+            backend: None,
         }
     }
 }
@@ -148,8 +149,7 @@ impl Jobs {
         self
     }
 
-    /// Registers a named Rust closure callable from `config/recurring.yml` `command:`
-    /// entries via [`RecurringCommandJob`].
+    /// Registers a named Rust closure callable from recurring `command:` entries.
     pub fn register_command(&mut self, name: impl Into<String>, f: impl Fn(&mut JobCtx) -> Result<()> + Send + Sync + 'static) -> &mut Self {
         self.commands.insert(name.into(), Arc::new(f));
         self
@@ -196,9 +196,18 @@ impl Jobs {
         self
     }
 
-    /// Sets the active [`QueueAdapter`] (defaults to [`DatabaseAdapter`]).
+    /// Sets the active [`QueueAdapter`] (defaults to [`InlineAdapter`]; tests
+    /// default to [`crate::jobs::TestAdapter`] unless an adapter is installed).
     pub fn adapter(&mut self, adapter: Arc<dyn QueueAdapter>) -> &mut Self {
         self.adapter = adapter;
+        self.has_explicit_adapter = true;
+        self
+    }
+
+    /// Registers an optional [`JobBackend`] providing CLI commands (`nails jobs*`),
+    /// schema setup, and in-server supervision (e.g. via `nails_queue::install`).
+    pub fn backend(&mut self, backend: Arc<dyn JobBackend>) -> &mut Self {
+        self.backend = Some(backend);
         self
     }
 
@@ -206,11 +215,23 @@ impl Jobs {
         self.adapter.clone()
     }
 
-    pub(crate) fn configured_time_zone(&self) -> Option<&str> {
+    pub fn active_backend(&self) -> Option<Arc<dyn JobBackend>> {
+        self.backend.clone()
+    }
+
+    pub(crate) fn has_explicit_adapter(&self) -> bool {
+        self.has_explicit_adapter
+    }
+
+    pub fn is_registered(&self, name: &str) -> bool {
+        self.handlers.contains_key(name)
+    }
+
+    pub fn configured_time_zone(&self) -> Option<&str> {
         self.time_zone.as_deref()
     }
 
-    pub(crate) fn qualified_queue(&self, part: &str) -> String {
+    pub fn qualified_queue(&self, part: &str) -> String {
         match &self.queue_prefix {
             Some(prefix) if !prefix.is_empty() => format!("{prefix}{}{part}", self.queue_delimiter),
             _ => part.to_string(),
@@ -221,23 +242,23 @@ impl Jobs {
         self.default_priority
     }
 
-    pub(crate) fn has_command(&self, name: &str) -> bool {
+    pub fn has_command(&self, name: &str) -> bool {
         self.commands.contains_key(name)
     }
 
-    pub(crate) fn run_command(&self, name: &str, ctx: &mut JobCtx) -> Result<()> {
+    pub fn run_command(&self, name: &str, ctx: &mut JobCtx) -> Result<()> {
         let cmd = self.commands.get(name).ok_or_else(|| {
             Error::Job(JobError::UnknownJobClass(format!("unregistered recurring command '{name}' (register it with jobs.register_command)")))
         })?;
         cmd(ctx)
     }
 
-    pub(crate) fn validate_job_json(&self, class_name: &str, args: &serde_json::Value) -> Result<()> {
+    pub fn validate_job_json(&self, class_name: &str, args: &serde_json::Value) -> Result<()> {
         let entry = self.handlers.get(class_name).ok_or_else(|| Error::Job(JobError::UnknownJobClass(format!("unregistered job class '{class_name}'"))))?;
         (entry.validate_json)(args)
     }
 
-    pub(crate) fn enqueue_from_json(&self, class_name: &str, args: serde_json::Value, queue: Option<String>, priority: Option<i32>) -> Result<EnqueuedJob> {
+    pub fn enqueue_from_json(&self, class_name: &str, args: serde_json::Value, queue: Option<String>, priority: Option<i32>) -> Result<EnqueuedJob> {
         let entry = self.handlers.get(class_name).ok_or_else(|| Error::Job(JobError::UnknownJobClass(format!("unregistered job class '{class_name}'"))))?;
         (entry.enqueue_json)(args, queue, priority)
     }
@@ -259,9 +280,9 @@ thread_local! {
 }
 
 /// Runs `f` with `EnqueueAfterCommit` deferral temporarily disabled so atomic
-/// transactional enqueue wrappers (such as `enqueue_recurring_task`) can insert
+/// transactional enqueue wrappers (such as recurring task dispatch) can insert
 /// the job and its deduplication record in the same transaction.
-pub(crate) fn without_after_commit_deferral<T>(f: impl FnOnce() -> T) -> T {
+pub fn without_after_commit_deferral<T>(f: impl FnOnce() -> T) -> T {
     struct Restore(bool);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -272,20 +293,17 @@ pub(crate) fn without_after_commit_deferral<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// Installs the job registry (automatically registering [`crate::mailer::MailDeliveryJob`]
-/// and [`RecurringCommandJob`]).
+/// Installs the job registry (automatically registering [`crate::mailer::MailDeliveryJob`]).
 pub fn install(mut jobs: Jobs) {
     if !jobs.handlers.contains_key(crate::mailer::MailDeliveryJob::name()) {
         jobs.register::<crate::mailer::MailDeliveryJob>();
-    }
-    if !jobs.handlers.contains_key(RecurringCommandJob::name()) {
-        jobs.register::<RecurringCommandJob>();
     }
     let mut slot = REGISTRY.write().unwrap_or_else(|e| e.into_inner());
     *slot = Some(Arc::new(jobs));
 }
 
-pub(crate) fn current_registry() -> Arc<Jobs> {
+/// Returns the currently installed [`Jobs`] registry (for external queue backend crates).
+pub fn current_registry() -> Arc<Jobs> {
     if let Some(reg) = REGISTRY.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
         return reg.clone();
     }
@@ -293,7 +311,6 @@ pub(crate) fn current_registry() -> Arc<Jobs> {
     slot.get_or_insert_with(|| {
         let mut jobs = Jobs::default();
         jobs.register::<crate::mailer::MailDeliveryJob>();
-        jobs.register::<RecurringCommandJob>();
         Arc::new(jobs)
     })
     .clone()
@@ -302,6 +319,19 @@ pub(crate) fn current_registry() -> Arc<Jobs> {
 /// Returns the currently installed [`QueueAdapter`].
 pub fn active_adapter() -> Arc<dyn QueueAdapter> {
     current_registry().active_adapter()
+}
+
+/// Returns the currently installed [`JobBackend`], if any.
+pub fn active_backend() -> Option<Arc<dyn JobBackend>> {
+    current_registry().active_backend()
+}
+
+/// Prepares the active [`JobBackend`]'s schema, if one is installed.
+pub fn prepare_schema() -> Result<()> {
+    match active_backend() {
+        Some(backend) => backend.prepare_schema(),
+        None => Ok(()),
+    }
 }
 
 fn resolve_priority(explicit: Option<i32>, job_priority: Option<i32>, default_priority: i32) -> i32 {
@@ -327,7 +357,7 @@ pub(crate) fn enqueue_job<J: Job>(
         priority,
         scheduled_at,
         metadata,
-        batch_id: batch::current_batch_id(),
+        batch_id: adapter.current_batch_id(),
         callback_batch_id: None,
         status: None,
     };
@@ -409,7 +439,7 @@ pub fn perform_all_later(jobs: impl IntoIterator<Item = PendingJob>) -> Result<V
     let adapter = registry.active_adapter();
     let in_tx = crate::record::has_open_transaction();
     let default_defer = adapter.enqueue_after_transaction_commit_default();
-    let current_batch = batch::current_batch_id();
+    let current_batch = adapter.current_batch_id();
 
     let mut immediate: Vec<(usize, PendingJob)> = Vec::new();
     let mut deferred: Vec<(usize, PendingJob)> = Vec::new();

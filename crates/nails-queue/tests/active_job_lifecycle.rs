@@ -10,12 +10,13 @@ use std::time::Duration;
 use chrono::TimeDelta;
 use nails::db::ToValue;
 use nails::jobs::{
-    Attempts, Backoff, Callback, DatabaseAdapter, EnqueueAfterCommit, EnqueueCtx, EnqueueResult, EnqueueStatus, InlineAdapter, Job, JobCtx, JobEnvelope,
-    JobError, Jobs, OnError, Perform, QueueAdapter, RecordRef, RetryPolicy, default_job_name, perform_all_later, work_off,
+    Attempts, Backoff, Callback, EnqueueAfterCommit, EnqueueCtx, EnqueueResult, EnqueueStatus, InlineAdapter, Job, JobCtx, JobEnvelope, JobError, Jobs,
+    OnError, Perform, QueueAdapter, RecordRef, RetryPolicy, default_job_name, perform_all_later,
 };
 use nails::prelude::*;
 use nails::record::with_connection;
 use nails::testing::{freeze_time, travel};
+use nails_queue::{DatabaseAdapter, work_off};
 use serde::{Deserialize, Serialize};
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -137,6 +138,7 @@ fn callbacks_halting_and_middleware_nesting() {
     clear_events();
 
     let mut jobs = Jobs::default();
+    nails_queue::install(&mut jobs);
     jobs.register::<CallbackJob>()
         .around_perform(|ctx, next| {
             push_event(format!("mw1:before:{}", ctx.adapter_name()));
@@ -371,6 +373,7 @@ fn error_policies_buckets_backoff_deserialization_and_custom_errors() {
     assert_eq!(Backoff::Custom(Duration::from_millis(250)).compute_with_random(99, 1.0), Duration::from_millis(250));
 
     let mut jobs = Jobs::default();
+    nails_queue::install(&mut jobs);
     jobs.register::<PolicyJob>().register::<DeserFailJob>().register::<DeserDiscardJob>().register::<DeserRetryJob>();
     nails::jobs::install(jobs);
 
@@ -523,6 +526,7 @@ fn panic_caught_fails_without_retry_and_preserves_arguments() {
     let _g = lock_and_reset();
 
     let mut jobs = Jobs::default();
+    nails_queue::install(&mut jobs);
     jobs.register::<PanickingJob>();
     nails::jobs::install(jobs);
 
@@ -575,6 +579,7 @@ fn set_builder_dynamic_queue_priority_and_prefixes() {
     clear_events();
 
     let mut jobs = Jobs::default();
+    nails_queue::install(&mut jobs);
     jobs.register::<DynamicJob>().queue_prefix("prod").queue_delimiter(":").default_priority(10);
     nails::jobs::install(jobs);
 
@@ -659,6 +664,7 @@ fn perform_all_later_heterogeneous_callbacks_tx_partition_and_chunked_batch() {
     clear_events();
 
     let mut jobs = Jobs::default();
+    nails_queue::install(&mut jobs);
     jobs.register::<BulkA>().register::<BulkDeferred>();
     nails::jobs::install(jobs);
 
@@ -998,6 +1004,7 @@ fn perform_now_reschedules_retries_and_continuations_via_active_adapter() {
     clear_events();
 
     let mut jobs = Jobs::default();
+    nails_queue::install(&mut jobs);
     jobs.register::<PerformNowRetryJob>().register::<PerformNowIsolatedJob>();
     nails::jobs::install(jobs);
 
@@ -1076,6 +1083,7 @@ fn custom_deserialize_and_after_discard_panics_return_failed() {
     let _g = lock_and_reset();
 
     let mut jobs = Jobs::default();
+    nails_queue::install(&mut jobs);
     jobs.register::<PanickingDeserJob>().register::<PanickingAfterDiscardJob>();
     nails::jobs::install(jobs);
 
@@ -1133,6 +1141,7 @@ fn adapter_is_stopping_interrupts_continuation_checkpoint() {
     stop_flag.store(false, Ordering::Release);
 
     let mut jobs = Jobs::default();
+    nails_queue::install(&mut jobs);
     jobs.adapter(Arc::new(DatabaseAdapter::with_stop_flag(stop_flag.clone()))).register::<AdapterStoppingJob>();
     nails::jobs::install(jobs);
 
@@ -1191,6 +1200,7 @@ fn metadata_persists_from_set_and_perform_across_all_terminal_outcomes() {
     clear_events();
 
     let mut jobs = Jobs::default();
+    nails_queue::install(&mut jobs);
     jobs.register::<MetadataJob>();
     nails::jobs::install(jobs);
 

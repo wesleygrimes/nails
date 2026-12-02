@@ -116,7 +116,7 @@ pub fn transaction<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
 /// Like [`transaction`], but starts an outermost SQLite transaction with
 /// `BEGIN IMMEDIATE` so concurrent read-then-write sequences wait on
 /// `busy_timeout` instead of failing with `SQLITE_BUSY_SNAPSHOT`.
-pub(crate) fn write_transaction<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+pub fn write_transaction<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     transaction_inner(true, f)
 }
 
@@ -171,7 +171,7 @@ fn transaction_inner<T>(immediate: bool, f: impl FnOnce() -> Result<T>) -> Resul
 
 /// Returns whether the current thread is inside an explicit `nails::transaction`.
 /// A test's own wrapping `TestTransaction` does not count, matching `after_commit`.
-pub(crate) fn has_open_transaction() -> bool {
+pub fn has_open_transaction() -> bool {
     OPEN_TRANSACTIONS.get() > 0
 }
 

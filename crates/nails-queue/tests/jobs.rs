@@ -7,11 +7,12 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
 use nails::db::ToValue;
-use nails::jobs::{Attempts, Backoff, RetryPolicy, WorkerConfig, spawn_worker_with, work_off, work_off_queues};
+use nails::jobs::{Attempts, Backoff, RetryPolicy};
 use nails::mailer::{MailDeliveryJob, Message};
 use nails::prelude::*;
 use nails::testing::travel;
 use nails::{Jobs, record::with_connection};
+use nails_queue::{WorkerConfig, clear_finished, spawn_worker_with, work_off, work_off_queues};
 use serde::{Deserialize, Serialize};
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -79,6 +80,7 @@ fn job_queue() {
     PERFORMED.store(0, Ordering::SeqCst);
 
     let mut jobs = Jobs::default();
+    nails_queue::install(&mut jobs);
     jobs.register::<CountJob>().register::<FlakyJob>();
     nails::jobs::install(jobs);
 
@@ -136,7 +138,7 @@ fn job_queue() {
     // finished jobs older than a day are cleared; recent and failed ones are kept
     with_connection(|c| c.execute("UPDATE nails_jobs SET finished_at = '2000-01-01 00:00:00' WHERE id = ?", &[id.to_value()])).unwrap();
     with_connection(|c| c.execute("UPDATE nails_jobs SET failed_at = '2000-01-01 00:00:00' WHERE id = ?", &[flaky.to_value()])).unwrap();
-    assert_eq!(nails::jobs::clear_finished().unwrap(), 1);
+    assert_eq!(clear_finished().unwrap(), 1);
     let left: Vec<i64> = with_connection(|c| c.query("SELECT id FROM nails_jobs ORDER BY id", &[])?.iter().map(|r| r.get_index(0)).collect()).unwrap();
     assert_eq!(left, vec![later, flaky, orphan, mail]);
 }
@@ -190,6 +192,7 @@ fn claim_fencing_prevents_stale_worker_overwriting_reclaimed_row() {
     let _g = lock_and_reset();
 
     let mut jobs = Jobs::default();
+    nails_queue::install(&mut jobs);
     jobs.register::<FenceJob>();
     nails::jobs::install(jobs);
 
@@ -315,6 +318,7 @@ fn crash_reclaims_vs_retries_and_max_reclaims() {
     RECLAIM_OBSERVED.lock().unwrap().clear();
 
     let mut jobs = Jobs::default();
+    nails_queue::install(&mut jobs);
     jobs.register::<ReclaimCapJob>();
     nails::jobs::install(jobs);
 
@@ -373,6 +377,7 @@ fn queue_precedence_and_priority_ordering() {
     ORDER_LOG.lock().unwrap().clear();
 
     let mut jobs = Jobs::default();
+    nails_queue::install(&mut jobs);
     jobs.register::<OrderJob>();
     nails::jobs::install(jobs);
 
@@ -406,6 +411,7 @@ fn legacy_nails_jobs_table_upgrade() {
     PERFORMED.store(0, Ordering::SeqCst);
 
     let mut jobs = Jobs::default();
+    nails_queue::install(&mut jobs);
     jobs.register::<CountJob>();
     nails::jobs::install(jobs);
 
@@ -501,6 +507,7 @@ mod dup_b {
 #[should_panic(expected = "duplicate job registration")]
 fn duplicate_job_name_registration_panics() {
     let mut jobs = Jobs::default();
+    nails_queue::install(&mut jobs);
     jobs.register::<dup_a::DuplicateNameJob>().register::<dup_b::DuplicateNameJob>();
 }
 
@@ -530,6 +537,7 @@ fn worker_handle_shutdown_drains_cleanly() {
     let _g = lock_and_reset();
 
     let mut jobs = Jobs::default();
+    nails_queue::install(&mut jobs);
     jobs.register::<SlowDrainJob>();
     nails::jobs::install(jobs);
 
@@ -575,6 +583,7 @@ fn worker_handle_shutdown_enforces_shutdown_timeout() {
     let _g = lock_and_reset();
 
     let mut jobs = Jobs::default();
+    nails_queue::install(&mut jobs);
     jobs.register::<BlockingShutdownJob>();
     nails::jobs::install(jobs);
 
@@ -656,6 +665,7 @@ fn claim_lost_heartbeat_interrupts_continuation() {
     }
 
     let mut jobs = Jobs::default();
+    nails_queue::install(&mut jobs);
     jobs.register::<HeartbeatInterruptJob>();
     nails::jobs::install(jobs);
 

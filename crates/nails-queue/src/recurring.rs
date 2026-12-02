@@ -7,19 +7,19 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::DateTime;
-use crate::db::{Row, ToValue};
-use crate::error::{Error, Result};
-use crate::jobs::Job;
-use crate::jobs::envelope::{EnqueueStatus, JobCtx};
-use crate::jobs::registry::{current_registry, without_after_commit_deferral};
-use crate::jobs::solid_queue::schedule::{Schedule, duration_until};
-use crate::jobs::solid_queue::schema::ensure_table;
-use crate::jobs::solid_queue::worker::ShutdownSignal;
-use crate::record::{transaction, with_connection, write_transaction};
+use crate::schedule::{Schedule, duration_until};
+use crate::schema::ensure_table;
+use crate::worker::ShutdownSignal;
+use nails::DateTime;
+use nails::db::{Row, ToValue};
+use nails::error::{Error, Result};
+use nails::jobs::Job;
+use nails::jobs::envelope::{EnqueueStatus, JobCtx};
+use nails::jobs::registry::{current_registry, without_after_commit_deferral};
+use nails::record::{transaction, with_connection, write_transaction};
 
 /// Built-in job that runs named Rust commands registered with
-/// [`crate::jobs::Jobs::register_command`], replacing Solid Queue's `eval`-based
+/// [`nails::jobs::Jobs::register_command`], replacing Solid Queue's `eval`-based
 /// `SolidQueue::RecurringJob`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecurringCommandJob {
@@ -201,7 +201,7 @@ pub fn load_recurring_config(path: &Path, env: &str) -> Result<Vec<RecurringTask
 /// removes static keys no longer present and upserts all current static keys.
 pub fn sync_static_tasks(tasks: &[RecurringTaskConfig]) -> Result<Vec<RecurringTask>> {
     ensure_table()?;
-    let now = crate::now();
+    let now = nails::now();
     transaction(|| {
         with_connection(|c| {
             if tasks.is_empty() {
@@ -258,7 +258,7 @@ pub fn create_dynamic_task(mut task: RecurringTaskConfig) -> Result<RecurringTas
     task.is_static = false;
     let default_tz = current_registry().configured_time_zone().map(str::to_string);
     task.validate(default_tz.as_deref())?;
-    let now = crate::now();
+    let now = nails::now();
     let args = task.arguments.to_string();
     with_connection(|c| {
         c.execute(
@@ -359,7 +359,7 @@ fn row_to_recurring_task(r: &Row) -> Result<RecurringTask> {
 /// recorded `(task.key, run_at)` or if enqueue was halted/discarded.
 pub fn enqueue_recurring_task(task: &RecurringTask, run_at: DateTime) -> Result<bool> {
     ensure_table()?;
-    let now = crate::now();
+    let now = nails::now();
 
     let result = write_transaction(|| {
         let enqueued = without_after_commit_deferral(|| {
@@ -420,7 +420,7 @@ pub fn tick_recurring_tasks(now: DateTime) -> Result<usize> {
         let schedule = match Schedule::parse(&task.schedule, default_tz.as_deref()) {
             Ok(s) => s,
             Err(e) => {
-                crate::log(format!("[NailsQueue] Skipping invalid recurring schedule for '{}': {e}", task.key));
+                nails::log(format!("[NailsQueue] Skipping invalid recurring schedule for '{}': {e}", task.key));
                 continue;
             }
         };
@@ -432,7 +432,7 @@ pub fn tick_recurring_tasks(now: DateTime) -> Result<usize> {
     Ok(enqueued)
 }
 
-/// Background scheduler loop run by [`crate::jobs::solid_queue::supervisor::spawn_supervisor`].
+/// Background scheduler loop run by [`crate::supervisor::spawn_supervisor`].
 pub(crate) fn scheduler_loop(static_tasks: Vec<RecurringTaskConfig>, dynamic_tasks_enabled: bool, polling_interval: Duration, stopping: ShutdownSignal) {
     let default_tz = current_registry().configured_time_zone().map(str::to_string);
     let valid_static: Vec<RecurringTaskConfig> = static_tasks
@@ -440,14 +440,14 @@ pub(crate) fn scheduler_loop(static_tasks: Vec<RecurringTaskConfig>, dynamic_tas
         .filter(|t| match t.validate(default_tz.as_deref()) {
             Ok(_) => true,
             Err(e) => {
-                crate::log(format!("[NailsQueue] Ignoring invalid static recurring task '{}': {e}", t.key));
+                nails::log(format!("[NailsQueue] Ignoring invalid static recurring task '{}': {e}", t.key));
                 false
             }
         })
         .collect();
 
     if let Err(e) = sync_static_tasks(&valid_static) {
-        crate::log(format!("[NailsQueue] Could not persist static recurring tasks: {e}"));
+        nails::log(format!("[NailsQueue] Could not persist static recurring tasks: {e}"));
     }
 
     let mut next_runs: BTreeMap<i64, (RecurringTask, Schedule, DateTime)> = BTreeMap::new();
@@ -456,12 +456,12 @@ pub(crate) fn scheduler_loop(static_tasks: Vec<RecurringTaskConfig>, dynamic_tas
         let tasks = match loaded {
             Ok(t) => t,
             Err(e) => {
-                crate::log(format!("[NailsQueue] Could not load recurring tasks: {e}"));
+                nails::log(format!("[NailsQueue] Could not load recurring tasks: {e}"));
                 return;
             }
         };
         let mut active_ids = Vec::with_capacity(tasks.len());
-        let now = crate::now();
+        let now = nails::now();
         for task in tasks {
             active_ids.push(task.id);
             match map.get_mut(&task.id) {
@@ -495,14 +495,14 @@ pub(crate) fn scheduler_loop(static_tasks: Vec<RecurringTaskConfig>, dynamic_tas
             last_reload = Instant::now();
         }
 
-        let now = crate::now();
+        let now = nails::now();
         let mut earliest: Option<DateTime> = None;
         for (task, sched, run_at) in next_runs.values_mut() {
             if *run_at <= now {
                 let target = *run_at;
                 *run_at = sched.next_after(target);
                 if let Err(e) = enqueue_recurring_task(task, target) {
-                    crate::log(format!("[NailsQueue] Failed to enqueue recurring task '{}': {e}", task.key));
+                    nails::log(format!("[NailsQueue] Failed to enqueue recurring task '{}': {e}", task.key));
                 }
             }
             earliest = Some(match earliest {
@@ -512,7 +512,7 @@ pub(crate) fn scheduler_loop(static_tasks: Vec<RecurringTaskConfig>, dynamic_tas
         }
 
         let wait_cap = if dynamic_tasks_enabled { polling_interval } else { Duration::from_secs(60) };
-        let wait = earliest.map(|t| duration_until(crate::now(), t).min(wait_cap)).unwrap_or(wait_cap);
+        let wait = earliest.map(|t| duration_until(nails::now(), t).min(wait_cap)).unwrap_or(wait_cap);
         if stopping.wait_timeout(wait) {
             break;
         }

@@ -8,13 +8,13 @@ use std::time::Duration;
 use chrono::TimeDelta;
 use serde::{Deserialize, Serialize};
 
-use crate::DateTime;
-use crate::db::{Dialect, Row, ToValue, Value};
-use crate::error::Result;
-use crate::jobs::solid_queue::batch;
-use crate::jobs::solid_queue::concurrency::{self, ConcurrencyParams, SlotResolution};
-use crate::jobs::solid_queue::schema::{WHERE_BLOCKED, WHERE_CLAIMED, WHERE_OPEN, WHERE_READY, WHERE_SCHEDULED, ensure_table};
-use crate::record::{with_connection, write_transaction};
+use crate::batch;
+use crate::concurrency::{self, ConcurrencyParams, SlotResolution};
+use crate::schema::{WHERE_BLOCKED, WHERE_CLAIMED, WHERE_OPEN, WHERE_READY, WHERE_SCHEDULED, ensure_table};
+use nails::DateTime;
+use nails::db::{Dialect, Row, ToValue, Value};
+use nails::error::Result;
+use nails::record::{with_connection, write_transaction};
 
 // ---------------------------------------------------------------------------
 // Queue pause / resume / stats (`SolidQueue::Queue` & `SolidQueue::Pause`)
@@ -33,7 +33,7 @@ impl Queue {
 
     pub fn pause(queue_name: &str) -> Result<()> {
         ensure_table()?;
-        let now = crate::now();
+        let now = nails::now();
         with_connection(|c| {
             c.execute(
                 "INSERT INTO nails_job_pauses (queue_name, created_at) VALUES (?, ?) ON CONFLICT (queue_name) DO NOTHING",
@@ -68,7 +68,7 @@ impl Queue {
     /// Number of ready (due, unblocked, unclaimed) jobs waiting in `queue_name`.
     pub fn size(queue_name: &str) -> Result<u64> {
         ensure_table()?;
-        let now = crate::now();
+        let now = nails::now();
         let count: i64 = with_connection(|c| {
             c.query_row(&format!("SELECT COUNT(*) FROM nails_jobs WHERE queue = ? AND {WHERE_READY}"), &[queue_name.to_value(), now.to_value()])
         })?;
@@ -78,7 +78,7 @@ impl Queue {
     /// Age in seconds of the oldest ready job in `queue_name` (`0` when empty).
     pub fn latency(queue_name: &str) -> Result<u64> {
         ensure_table()?;
-        let now = crate::now();
+        let now = nails::now();
         let oldest: Option<DateTime> = with_connection(|c| {
             c.query_row(&format!("SELECT MIN(scheduled_at) FROM nails_jobs WHERE queue = ? AND {WHERE_READY}"), &[queue_name.to_value(), now.to_value()])
         })?;
@@ -90,7 +90,7 @@ impl Queue {
     /// Future-scheduled, retrying, and blocked jobs are preserved.
     pub fn clear(queue_name: &str) -> Result<usize> {
         ensure_table()?;
-        let now = crate::now();
+        let now = nails::now();
         let ids: Vec<i64> = with_connection(|c| {
             c.query(&format!("SELECT id FROM nails_jobs WHERE queue = ? AND {WHERE_READY}"), &[queue_name.to_value(), now.to_value()])?
                 .iter()
@@ -141,7 +141,7 @@ struct RetryFailedRow {
 /// re-attaching it to an unfinished batch without double-counting `total_jobs`.
 pub fn retry_failed(job_id: i64) -> Result<RetryOutcome> {
     ensure_table()?;
-    let now = crate::now();
+    let now = nails::now();
     write_transaction(|| {
         let info: Option<RetryFailedRow> = with_connection(|c| {
             let lock = if c.dialect() == Dialect::Postgres { " FOR UPDATE" } else { "" };
@@ -331,7 +331,7 @@ pub fn cancel_job(job_id: i64) -> Result<bool> {
         if let Some(key) = unblock_key
             && let Err(e) = concurrency::unblock_one(&key)
         {
-            crate::log(format!("[NailsQueue] Failed to unblock next job for concurrency key '{key}': {e}"));
+            nails::log(format!("[NailsQueue] Failed to unblock next job for concurrency key '{key}': {e}"));
         }
         if let Some(bid) = batch_id {
             batch::try_finish_logged(bid);
@@ -348,7 +348,7 @@ pub fn cancel_job(job_id: i64) -> Result<bool> {
 pub fn clear_finished_before(older_than: Duration, batch_size: usize) -> Result<usize> {
     ensure_table()?;
     let limit = batch_size.max(1) as i64;
-    let before = crate::now() - TimeDelta::from_std(older_than).unwrap_or_else(|_| TimeDelta::days(1));
+    let before = nails::now() - TimeDelta::from_std(older_than).unwrap_or_else(|_| TimeDelta::days(1));
     let mut total = 0usize;
     loop {
         let deleted = with_connection(|c| {
@@ -369,7 +369,7 @@ pub fn clear_finished_before(older_than: Duration, batch_size: usize) -> Result<
 pub fn clear_failed_before(older_than: Duration, batch_size: usize) -> Result<usize> {
     ensure_table()?;
     let limit = batch_size.max(1) as i64;
-    let before = crate::now() - TimeDelta::from_std(older_than).unwrap_or_else(|_| TimeDelta::days(30));
+    let before = nails::now() - TimeDelta::from_std(older_than).unwrap_or_else(|_| TimeDelta::days(30));
     let mut total = 0usize;
     loop {
         let deleted = with_connection(|c| {
@@ -472,7 +472,7 @@ pub struct JobSnapshot {
 
 pub fn list_jobs(query: JobQuery) -> Result<Vec<JobSnapshot>> {
     ensure_table()?;
-    let now = crate::now();
+    let now = nails::now();
     let mut sql = String::from(
         "SELECT id, job_id, queue, priority, class_name, attempts, reclaims, resumptions,
                 concurrency_key, batch_id, callback_batch_id, metadata,
@@ -577,7 +577,7 @@ pub struct QueueStats {
 
 pub fn queue_stats() -> Result<Vec<QueueStats>> {
     ensure_table()?;
-    let now = crate::now();
+    let now = nails::now();
     let paused = Queue::paused_names()?;
     let mut map: BTreeMap<String, QueueStats> = BTreeMap::new();
     for p in &paused {
@@ -644,7 +644,7 @@ pub struct ProcessInfo {
 /// Lists registered supervisor/worker/scheduler processes with online status and busy job counts.
 pub fn list_processes(alive_threshold: Duration) -> Result<Vec<ProcessInfo>> {
     ensure_table()?;
-    let cutoff = crate::now() - TimeDelta::from_std(alive_threshold).unwrap_or_else(|_| TimeDelta::minutes(5));
+    let cutoff = nails::now() - TimeDelta::from_std(alive_threshold).unwrap_or_else(|_| TimeDelta::minutes(5));
     let busy: BTreeMap<i64, u64> = with_connection(|c| {
         let rows = c.query(
             "SELECT process_id, COUNT(*) FROM nails_jobs WHERE process_id IS NOT NULL AND claimed_at IS NOT NULL AND finished_at IS NULL AND failed_at IS NULL GROUP BY process_id",
@@ -704,7 +704,7 @@ struct PrunedClaimRow {
 /// held concurrency semaphores, and advancing their batches (`SolidQueue::Process::Prunable`).
 pub fn prune_dead_processes(alive_threshold: Duration) -> Result<usize> {
     ensure_table()?;
-    let now = crate::now();
+    let now = nails::now();
     let cutoff = now - TimeDelta::from_std(alive_threshold).unwrap_or_else(|_| TimeDelta::minutes(5));
     let (pruned, unblock_keys, affected_batches) = write_transaction(|| -> Result<(usize, Vec<String>, Vec<i64>)> {
         let dead_ids: Vec<i64> = with_connection(|c| {
@@ -784,7 +784,7 @@ pub fn prune_dead_processes(alive_threshold: Duration) -> Result<usize> {
 
     for key in unblock_keys {
         if let Err(e) = concurrency::unblock_one(&key) {
-            crate::log(format!("[NailsQueue] Failed to unblock next job for '{key}' after process prune: {e}"));
+            nails::log(format!("[NailsQueue] Failed to unblock next job for '{key}' after process prune: {e}"));
         }
     }
     for bid in affected_batches {

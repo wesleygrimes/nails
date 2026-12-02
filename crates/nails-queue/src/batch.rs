@@ -8,14 +8,30 @@ use std::time::Duration;
 use chrono::TimeDelta;
 use serde::{Deserialize, Serialize};
 
-use crate::DateTime;
-use crate::db::{Row, ToValue};
-use crate::error::{Error, Result};
-use crate::jobs::envelope::{JobEnvelope, JobError, uuid_v4};
-use crate::jobs::solid_queue::adapter::enqueue_batch_callback_envelope;
-use crate::jobs::solid_queue::schema::ensure_table;
-use crate::jobs::{Job, PendingJob};
-use crate::record::{has_open_transaction, transaction, with_connection, write_transaction};
+use crate::adapter::enqueue_batch_callback_envelope;
+use crate::schema::ensure_table;
+use nails::DateTime;
+use nails::db::{Row, ToValue};
+use nails::error::{Error, Result};
+use nails::jobs::envelope::{JobCtx, JobEnvelope, JobError, uuid_v4};
+use nails::jobs::{Job, PendingJob};
+use nails::record::{has_open_transaction, transaction, with_connection, write_transaction};
+
+/// Extension trait adding [`Batch`] lookup to [`nails::JobCtx`] (`ActiveJob::BatchId#batch`).
+pub trait JobCtxBatchExt {
+    /// Loads the owning or callback [`Batch`] for this job, checking
+    /// `callback_batch_id` before `batch_id`.
+    fn batch(&self) -> Result<Option<Batch>>;
+}
+
+impl JobCtxBatchExt for JobCtx {
+    fn batch(&self) -> Result<Option<Batch>> {
+        match self.callback_batch_id.or(self.batch_id) {
+            Some(id) => Batch::find(id),
+            None => Ok(None),
+        }
+    }
+}
 
 thread_local! {
     static CURRENT_BATCH_ID: Cell<Option<i64>> = const { Cell::new(None) };
@@ -90,14 +106,12 @@ pub struct BatchBuilder {
     on_failure: Option<JobEnvelope>,
 }
 
-fn prepare_callback_envelope(mut pending: PendingJob) -> JobEnvelope {
+fn prepare_callback_envelope(pending: PendingJob) -> JobEnvelope {
     // Callbacks are never part of the batch they observe.
-    pending.envelope.batch_id = None;
-    pending.envelope.callback_batch_id = None;
-    let registry = crate::jobs::registry::current_registry();
-    pending.envelope.queue_name = registry.qualified_queue(&pending.envelope.queue_name);
-    pending.envelope.priority = pending.priority.unwrap_or_else(|| registry.configured_default_priority());
-    pending.envelope
+    let mut envelope = pending.into_resolved_envelope();
+    envelope.batch_id = None;
+    envelope.callback_batch_id = None;
+    envelope
 }
 
 impl BatchBuilder {
@@ -151,7 +165,7 @@ impl BatchBuilder {
         let on_failure_json = self.on_failure.as_ref().and_then(|e| serde_json::to_string(e).ok());
 
         let batch = transaction(|| {
-            let now = crate::now();
+            let now = nails::now();
             let uid = uuid_v4();
             let id: i64 = with_connection(|c| {
                 c.query_row(
@@ -174,7 +188,7 @@ impl BatchBuilder {
             let batch = Batch::find(id)?.expect("inserted batch row");
             with_batch_context(Some(id), || f(&batch))?;
             if nested_in_outer_tx {
-                crate::record::after_commit(move || start_by_id(id))?;
+                nails::record::after_commit(move || start_by_id(id))?;
             }
             Ok(batch)
         })?;
@@ -236,7 +250,7 @@ impl Batch {
         transaction(|| {
             with_batch_context(Some(id), || f(&fresh))?;
             if nested_in_outer_tx {
-                crate::record::after_commit(move || start_by_id(id))?;
+                nails::record::after_commit(move || start_by_id(id))?;
             }
             Ok(())
         })?;
@@ -247,7 +261,7 @@ impl Batch {
     }
 
     pub fn update_metadata(&self, metadata: serde_json::Value) -> Result<Batch> {
-        let now = crate::now();
+        let now = nails::now();
         with_connection(|c| {
             c.execute(
                 "UPDATE nails_job_batches SET metadata = ?, updated_at = ? WHERE id = ?",
@@ -260,7 +274,7 @@ impl Batch {
     pub fn set_on_finish_pending(&self, pending: PendingJob) -> Result<()> {
         let env = prepare_callback_envelope(pending);
         let json = serde_json::to_string(&env).map_err(|e| Error::Job(JobError::Serialization(e.to_string())))?;
-        let now = crate::now();
+        let now = nails::now();
         with_connection(|c| {
             c.execute("UPDATE nails_job_batches SET on_finish = ?, updated_at = ? WHERE id = ?", &[json.to_value(), now.to_value(), self.id.to_value()])
         })?;
@@ -270,7 +284,7 @@ impl Batch {
     pub fn set_on_success_pending(&self, pending: PendingJob) -> Result<()> {
         let env = prepare_callback_envelope(pending);
         let json = serde_json::to_string(&env).map_err(|e| Error::Job(JobError::Serialization(e.to_string())))?;
-        let now = crate::now();
+        let now = nails::now();
         with_connection(|c| {
             c.execute("UPDATE nails_job_batches SET on_success = ?, updated_at = ? WHERE id = ?", &[json.to_value(), now.to_value(), self.id.to_value()])
         })?;
@@ -280,7 +294,7 @@ impl Batch {
     pub fn set_on_failure_pending(&self, pending: PendingJob) -> Result<()> {
         let env = prepare_callback_envelope(pending);
         let json = serde_json::to_string(&env).map_err(|e| Error::Job(JobError::Serialization(e.to_string())))?;
-        let now = crate::now();
+        let now = nails::now();
         with_connection(|c| {
             c.execute("UPDATE nails_job_batches SET on_failure = ?, updated_at = ? WHERE id = ?", &[json.to_value(), now.to_value(), self.id.to_value()])
         })?;
@@ -386,12 +400,12 @@ impl Batch {
             match try_finish(id) {
                 Ok(true) => res.finished_batches += 1,
                 Ok(false) => {}
-                Err(e) => crate::log(format!("[NailsQueue] Batch sweeper failed to finalize batch {id}: {e}")),
+                Err(e) => nails::log(format!("[NailsQueue] Batch sweeper failed to finalize batch {id}: {e}")),
             }
         }
 
         // 3. Start batches that crashed before setting `enqueued_at`.
-        let cutoff = crate::now() - TimeDelta::from_std(stalled_for).unwrap_or_else(|_| TimeDelta::minutes(5));
+        let cutoff = nails::now() - TimeDelta::from_std(stalled_for).unwrap_or_else(|_| TimeDelta::minutes(5));
         let unstarted: Vec<i64> = with_connection(|c| {
             c.query(
                 "SELECT id FROM nails_job_batches WHERE finished_at IS NULL AND enqueued_at IS NULL AND created_at < ? LIMIT ?",
@@ -413,7 +427,7 @@ impl Batch {
     pub fn clear_finished(older_than: Duration, batch_size: usize) -> Result<usize> {
         ensure_table()?;
         let limit = batch_size.max(1) as i64;
-        let before = crate::now() - TimeDelta::from_std(older_than).unwrap_or_else(|_| TimeDelta::days(1));
+        let before = nails::now() - TimeDelta::from_std(older_than).unwrap_or_else(|_| TimeDelta::days(1));
         let mut total = 0usize;
         loop {
             let deleted = with_connection(|c| {
@@ -463,7 +477,7 @@ pub(crate) fn attach_jobs(batch_id: i64, job_ids: &[i64]) -> Result<()> {
     if job_ids.is_empty() {
         return Ok(());
     }
-    let now = crate::now();
+    let now = nails::now();
     let count = job_ids.len() as i64;
     let updated = with_connection(|c| {
         c.execute(
@@ -492,7 +506,7 @@ pub(crate) fn attach_jobs(batch_id: i64, job_ids: &[i64]) -> Result<()> {
 /// the batch row lock serializes with concurrent Postgres `try_finish` calls,
 /// matching the locking protocol in [`attach_jobs`].
 pub(crate) fn reattach_retried_job(batch_id: i64, job_id: i64) -> Result<()> {
-    let now = crate::now();
+    let now = nails::now();
     let updated = with_connection(|c| {
         c.execute("UPDATE nails_job_batches SET updated_at = ? WHERE id = ? AND finished_at IS NULL", &[now.to_value(), batch_id.to_value()])
     })?;
@@ -518,12 +532,12 @@ pub(crate) fn delete_execution(job_id: i64) -> Result<usize> {
 /// Calls [`try_finish`] after a terminal job transaction commits, logging errors.
 pub(crate) fn try_finish_logged(batch_id: i64) {
     if let Err(e) = try_finish(batch_id) {
-        crate::log(format!("[NailsQueue] Failed to finish batch {batch_id}: {e}"));
+        nails::log(format!("[NailsQueue] Failed to finish batch {batch_id}: {e}"));
     }
 }
 
 pub(crate) fn start_by_id(batch_id: i64) -> Result<()> {
-    let now = crate::now();
+    let now = nails::now();
     with_connection(|c| {
         c.execute(
             "UPDATE nails_job_batches SET enqueued_at = ?, updated_at = ? WHERE id = ? AND enqueued_at IS NULL",
@@ -552,7 +566,7 @@ pub(crate) fn try_finish(batch_id: i64) -> Result<bool> {
         return Ok(false);
     }
 
-    let now = crate::now();
+    let now = nails::now();
     let finalized = write_transaction(|| {
         let updated = with_connection(|c| {
             c.execute(
@@ -624,6 +638,6 @@ fn enqueue_callback_json(batch_id: i64, raw: &str) -> Result<()> {
     envelope.job_id = uuid_v4();
     envelope.batch_id = None;
     envelope.callback_batch_id = Some(batch_id);
-    envelope.enqueued_at = Some(crate::now());
+    envelope.enqueued_at = Some(nails::now());
     enqueue_batch_callback_envelope(&envelope)
 }

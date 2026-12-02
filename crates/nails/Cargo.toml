@@ -15,7 +15,6 @@ base64 = "0.23"
 bcrypt = "0.19.3"
 bytes = { version = "1.12.2", optional = true }
 chrono = { version = "0.4.45", features = ["serde"] }
-chrono-tz = "0.10"
 cruet = "1.0.0"
 form_urlencoded = "1.2.3"
 futures-util = { version = "0.3.34", default-features = false, features = ["sink"], optional = true }

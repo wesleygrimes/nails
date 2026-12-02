@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use chrono::{NaiveDate, TimeDelta};
 use nails::Jobs;
-use nails::jobs::{Callback, ContinuationState};
+use nails::jobs::{Callback, TestAdapter};
 use nails::mailer::{MailDeliveryJob, Message};
 use nails::prelude::*;
 use nails::record::with_connection;
@@ -173,7 +173,7 @@ impl Job for ImportJob {
 }
 
 fn clear_jobs_table() {
-    let _ = with_connection(|c| c.execute("DELETE FROM nails_jobs", &[]));
+    clear_enqueued_jobs();
 }
 
 fn test_basic_and_scoped_performed_jobs() {
@@ -225,8 +225,7 @@ fn test_error_propagation_vs_allowing_errors() {
     // perform_enqueued_jobs_allowing_errors records failed_at/last_error without panicking.
     FailingJob { reason: "expected failure".into() }.perform_later().unwrap();
     assert_eq!(perform_enqueued_jobs_allowing_errors(), 1);
-    let last_error: String =
-        with_connection(|c| c.query_row("SELECT last_error FROM nails_jobs WHERE failed_at IS NOT NULL ORDER BY id DESC LIMIT 1", &[])).unwrap();
+    let last_error = last_failed_job_error().unwrap();
     assert!(last_error.contains("expected failure"), "{last_error}");
 }
 
@@ -452,8 +451,7 @@ fn test_continuation_interrupt_helpers() {
         });
         assert_eq!(take_import_events(), vec!["prepare", "item:0", "item:1"]);
         assert_eq!(enqueued_jobs(), 1);
-        let cont_json: String = with_connection(|c| c.query_row("SELECT continuation FROM nails_jobs WHERE finished_at IS NULL", &[])).unwrap();
-        let state: ContinuationState = serde_json::from_str(&cont_json).unwrap();
+        let state = pending_job_envelopes()[0].continuation.clone().unwrap();
         assert_eq!(state.completed, vec!["prepare"]);
         assert_eq!(state.current, Some(("process".into(), serde_json::json!(2))));
 
@@ -494,8 +492,7 @@ fn test_continuation_interrupt_helpers() {
         });
         assert_eq!(take_import_events(), vec!["prepare"]);
         assert_eq!(enqueued_jobs(), 1);
-        let cont_json: String = with_connection(|c| c.query_row("SELECT continuation FROM nails_jobs WHERE finished_at IS NULL", &[])).unwrap();
-        let state: ContinuationState = serde_json::from_str(&cont_json).unwrap();
+        let state = pending_job_envelopes()[0].continuation.clone().unwrap();
         assert_eq!(state.completed, vec!["prepare"]);
         assert_eq!(state.current, None);
 
@@ -513,7 +510,13 @@ fn jobs_mail_and_fixtures() {
     let db = tmp.path().join("test_helpers.sqlite3");
     nails::record::establish_connection(&db);
     let mut jobs = Jobs::default();
-    jobs.register::<CleanupJob>().register::<UrgentJob>().register::<ParentJob>().register::<FailingJob>().register::<PanickingJob>().register::<ImportJob>();
+    jobs.adapter(std::sync::Arc::new(TestAdapter::new()))
+        .register::<CleanupJob>()
+        .register::<UrgentJob>()
+        .register::<ParentJob>()
+        .register::<FailingJob>()
+        .register::<PanickingJob>()
+        .register::<ImportJob>();
     nails::jobs::install(jobs);
 
     unsafe { std::env::set_var("NAILS_MAIL_DELIVERY", "test") };

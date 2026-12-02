@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use crate::templates::app as t;
-use crate::{create_file, framework_path};
+use crate::{create_file, framework_path, queue_crate_path};
 
 /// The databases `nails new -d` accepts.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -58,10 +58,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let name: String = dir.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect();
     let title = cruet::to_class_case(&name);
     let nails = framework_path();
+    let nails_queue = queue_crate_path();
     let api = args.iter().any(|a| a == "--api");
 
     let fill = |s: &str| {
-        s.replace("__APP__", &name).replace("__TITLE__", &title).replace("__NAILS_PATH__", &nails.display().to_string()).replace("__VERSION__", crate::VERSION)
+        s.replace("__APP__", &name)
+            .replace("__TITLE__", &title)
+            .replace("__NAILS_PATH__", &nails.display().to_string())
+            .replace("__NAILS_QUEUE_PATH__", &nails_queue.display().to_string())
+            .replace("__VERSION__", crate::VERSION)
     };
 
     let files: &[(&str, &str)] = &[
