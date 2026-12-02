@@ -214,28 +214,15 @@ fn parse_natural(raw: &str, default_tz: Option<&str>) -> Result<Schedule> {
     } else {
         (parts.as_slice(), default_tz)
     };
-    let lower: Vec<String> = body_parts.iter().map(|s| s.to_ascii_lowercase()).collect();
+    let mut lower: Vec<String> = body_parts.iter().map(|s| s.to_ascii_lowercase()).collect();
+    // Normalize `at <time> every <unit>` into `every <unit> at <time>` so both word orders
+    // share the same match arms (`day`, `weekday`, `weekend`, or any weekday name).
+    if lower.len() == 4 && lower[0] == "at" && lower[2] == "every" {
+        lower = vec!["every".into(), lower[3].clone(), "at".into(), lower[1].clone()];
+    }
     let refs: Vec<&str> = lower.iter().map(String::as_str).collect();
 
     match refs.as_slice() {
-        // `at 5am every day`, `at 9:30am every weekday`, `at noon every monday`
-        ["at", time_str, "every", "day"] => {
-            let (h, m) = parse_clock_time(time_str).ok_or_else(|| Error::Other(format!("invalid time '{time_str}' in schedule: {raw}")))?;
-            parse_cron_fields(&format!("{m} {h} * * *"), tz_name, raw.to_string())
-        }
-        ["at", time_str, "every", "weekday"] => {
-            let (h, m) = parse_clock_time(time_str).ok_or_else(|| Error::Other(format!("invalid time '{time_str}' in schedule: {raw}")))?;
-            parse_cron_fields(&format!("{m} {h} * * 1-5"), tz_name, raw.to_string())
-        }
-        ["at", time_str, "every", "weekend"] => {
-            let (h, m) = parse_clock_time(time_str).ok_or_else(|| Error::Other(format!("invalid time '{time_str}' in schedule: {raw}")))?;
-            parse_cron_fields(&format!("{m} {h} * * 0,6"), tz_name, raw.to_string())
-        }
-        ["at", time_str, "every", day_name] if parse_weekday_name(day_name).is_some() => {
-            let dow = parse_weekday_name(day_name).unwrap();
-            let (h, m) = parse_clock_time(time_str).ok_or_else(|| Error::Other(format!("invalid time '{time_str}' in schedule: {raw}")))?;
-            parse_cron_fields(&format!("{m} {h} * * {dow}"), tz_name, raw.to_string())
-        }
         // `every ...` forms
         ["every", "second"] => Ok(Schedule::Interval { secs: 1, raw: raw.to_string() }),
         ["every", n, "second" | "seconds"] => {

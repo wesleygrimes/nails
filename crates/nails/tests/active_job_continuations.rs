@@ -7,12 +7,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use chrono::NaiveDate;
+use nails::Jobs;
 use nails::db::ToValue;
-use nails::jobs::{Attempts, ExecutionOutcome, execute_envelope};
+use nails::jobs::{Attempts, ContinuationConfig, ContinuationState, ExecutionOutcome, JobEnvelope, execute_envelope};
 use nails::prelude::*;
 use nails::record::with_connection;
 use nails::testing::travel;
-use nails::{ContinuationConfig, ContinuationState, JobEnvelope, Jobs};
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 

@@ -1,18 +1,13 @@
-//! Active Job with a lean `QueueAdapter` boundary, Solid Queue-style database
-//! queue (`DatabaseAdapter`), resumable multi-step `Continuations`, typed retry
-//! and discard policies, and Rails-compatible test helpers.
+//! Active Job with a lean [`QueueAdapter`] boundary, resumable multi-step
+//! [`continuation`]s, typed [`retry`] and discard policies, and the built-in
+//! [`solid_queue`] RDBMS backend (`DatabaseAdapter`).
 
 pub mod adapter;
-pub mod batch;
-pub mod concurrency;
 pub mod continuation;
 pub mod envelope;
-pub mod ops;
-pub mod recurring;
 pub mod registry;
 pub mod retry;
-pub mod schedule;
-pub mod supervisor;
+pub mod solid_queue;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -28,29 +23,16 @@ use crate::DateTime;
 use crate::error::{Error, Result};
 use crate::record::Model;
 
-pub use adapter::{
-    DatabaseAdapter, InlineAdapter, QueueAdapter, WorkerConfig, WorkerHandle, clear_finished, status, work, work_off, work_off_queues, work_with,
-};
-pub use batch::{Batch, BatchBuilder, BatchProgress, BatchStatus, BatchSweepResult};
-pub use concurrency::{ConcurrencyLimit, DEFAULT_CONCURRENCY_DURATION, OnConflict, maintain_concurrency};
+pub use adapter::{InlineAdapter, QueueAdapter};
 pub use continuation::{Advanceable, ContinuationConfig, ContinuationState, Step};
 pub use envelope::{Callback, EnqueueAfterCommit, EnqueueCtx, EnqueueResult, EnqueueStatus, EnqueuedJob, JobCtx, JobEnvelope, JobError, default_job_name};
-pub use ops::{
-    JobQuery, JobSnapshot, JobState, ProcessInfo, Queue, QueueStats, RetryOutcome, cancel_job, clear_failed_before, clear_finished_before, discard_failed,
-    list_jobs, list_processes, prune_dead_processes, queue_stats, retry_all_failed, retry_failed,
-};
-pub use recurring::{
-    RecurringCommandJob, RecurringTask, RecurringTaskConfig, create_dynamic_task, delete_dynamic_task, enqueue_recurring_task, find_recurring_task,
-    list_recurring_tasks, load_recurring_config, sync_static_tasks, tick_recurring_tasks,
-};
 pub use registry::{ExecutionOutcome, Jobs, NextPerform, Perform, active_adapter, execute_envelope, install, perform_all_later};
 pub use retry::{Attempts, Backoff, DEFAULT_JITTER, DEFAULT_RETRY_WAIT, OnError, RetryPolicy};
-pub use schedule::{Schedule, TimeZone};
-pub use supervisor::{DispatcherConfig, SchedulerConfig, SupervisorConfig, SupervisorHandle, run_supervisor, spawn_supervisor};
+pub use solid_queue::*;
 
-pub(crate) use adapter::{
-    ClaimFilter, ensure_table, row_to_envelope, spawn_second_signal_exit, wait_for_shutdown_signal, with_test_stopping, work_off_filtered,
-};
+pub(crate) use solid_queue::adapter::with_test_stopping;
+pub(crate) use solid_queue::schema::{ensure_table, select_enqueued_envelopes_after};
+pub(crate) use solid_queue::worker::{ClaimFilter, spawn_second_signal_exit, wait_for_shutdown_signal, work_off_filtered};
 
 /// A background job. Its struct fields are its typed arguments (serialized as JSON).
 ///
@@ -247,41 +229,10 @@ impl<J: Job> JobBuilder<J> {
     pub fn into_pending(self) -> Result<PendingJob> {
         let queue_name = self.queue.unwrap_or_else(|| self.job.queue().to_string());
         let priority = self.priority.or_else(|| self.job.priority());
-        let conc = self.job.concurrency();
-        let (concurrency_key, concurrency_limit, concurrency_duration_secs, concurrency_on_conflict) = match conc {
-            Some(c) => (Some(c.full_key(J::name())), Some(c.limit.max(1)), Some(c.duration.as_secs().max(1)), Some(c.on_conflict)),
-            None => (None, None, None, None),
-        };
-        let arguments =
-            serde_json::to_value(&self.job).map_err(|e| Error::Job(JobError::Serialization(format!("could not serialize {} arguments: {e}", J::name()))))?;
-        let now = crate::now();
-        Ok(PendingJob {
-            job_class: J::name(),
-            after_commit: J::enqueue_after_transaction_commit(),
-            priority,
-            envelope: JobEnvelope {
-                job_id: envelope::uuid_v4(),
-                provider_job_id: None,
-                job_class: J::name().to_string(),
-                queue_name,
-                priority: priority.unwrap_or(0),
-                arguments,
-                executions: 0,
-                reclaims: 0,
-                exception_executions: BTreeMap::new(),
-                enqueued_at: Some(now),
-                scheduled_at: self.scheduled_at,
-                continuation: None,
-                resumptions: 0,
-                metadata: self.metadata,
-                concurrency_key,
-                concurrency_limit,
-                concurrency_duration_secs,
-                concurrency_on_conflict,
-                batch_id: batch::current_batch_id(),
-                callback_batch_id: None,
-            },
-        })
+        let mut envelope = JobEnvelope::build_for(&self.job, queue_name, priority.unwrap_or(0), self.metadata)?;
+        envelope.scheduled_at = self.scheduled_at;
+        envelope.batch_id = solid_queue::batch::current_batch_id();
+        Ok(PendingJob { job_class: J::name(), after_commit: J::enqueue_after_transaction_commit(), priority, envelope })
     }
 }
 

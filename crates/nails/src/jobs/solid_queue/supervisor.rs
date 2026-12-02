@@ -8,17 +8,20 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use serde::Deserialize;
+
 use crate::db::ToValue;
 use crate::error::{Error, Result};
-use crate::jobs::adapter::{
-    ShutdownSignal, WorkerConfig, WorkerHandle, clear_finished, ensure_table, spawn_second_signal_exit, spawn_worker_for_process, wait_for_shutdown_signal,
-};
-use crate::jobs::batch::Batch;
-use crate::jobs::concurrency::maintain_concurrency;
 use crate::jobs::envelope::uuid_v4;
-use crate::jobs::ops::{Queue, prune_dead_processes};
-use crate::jobs::recurring::{RecurringTaskConfig, load_recurring_config, scheduler_loop};
 use crate::jobs::registry::current_registry;
+use crate::jobs::solid_queue::batch::Batch;
+use crate::jobs::solid_queue::concurrency::maintain_concurrency;
+use crate::jobs::solid_queue::ops::{Queue, prune_dead_processes};
+use crate::jobs::solid_queue::recurring::{RecurringTaskConfig, load_recurring_config, scheduler_loop};
+use crate::jobs::solid_queue::schema::{WHERE_UNBLOCKED_OPEN, ensure_table};
+use crate::jobs::solid_queue::worker::{
+    ShutdownSignal, WorkerConfig, WorkerHandle, clear_finished, spawn_second_signal_exit, spawn_worker_for_process, wait_for_shutdown_signal,
+};
 use crate::record::with_connection;
 
 /// Default threshold after which a silent process row is considered dead (5 minutes).
@@ -146,6 +149,55 @@ impl SupervisorConfig {
     }
 }
 
+#[derive(Deserialize, Default)]
+struct QueueYmlSection {
+    shutdown_timeout: Option<f64>,
+    #[serde(default)]
+    workers: Vec<WorkerYml>,
+    #[serde(default)]
+    dispatchers: Vec<DispatcherYml>,
+    scheduler: Option<SchedulerYml>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum YamlQueues {
+    Comma(String),
+    List(Vec<String>),
+}
+
+impl YamlQueues {
+    fn into_vec(self) -> Vec<String> {
+        match self {
+            YamlQueues::Comma(s) => s.split(',').map(str::trim).filter(|q| !q.is_empty()).map(str::to_string).collect(),
+            YamlQueues::List(v) => v.into_iter().map(|s| s.trim().to_string()).filter(|q| !q.is_empty()).collect(),
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct WorkerYml {
+    queues: Option<YamlQueues>,
+    threads: Option<u64>,
+    polling_interval: Option<f64>,
+    shutdown_timeout: Option<f64>,
+}
+
+#[derive(Deserialize, Default)]
+struct DispatcherYml {
+    batch_size: Option<u64>,
+    polling_interval: Option<f64>,
+    concurrency_maintenance: Option<bool>,
+    concurrency_maintenance_interval: Option<f64>,
+    batch_maintenance: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+struct SchedulerYml {
+    polling_interval: Option<f64>,
+    dynamic_tasks_enabled: Option<bool>,
+}
+
 struct ParsedQueueYml {
     workers: Vec<WorkerConfig>,
     dispatcher: DispatcherConfig,
@@ -162,80 +214,50 @@ fn load_queue_yml(path: &Path, env: &str) -> Result<ParsedQueueYml> {
         Some(map) => map.get(serde_yaml::Value::String(env.to_string())).unwrap_or(&doc),
         None => &doc,
     };
+    let parsed: QueueYmlSection = serde_yaml::from_value(section.clone()).map_err(|e| Error::Other(format!("invalid {} section: {e}", path.display())))?;
 
-    let mut workers = Vec::new();
+    let shutdown_timeout = parsed.shutdown_timeout.map(|s| Duration::from_secs_f64(s.max(0.0)));
+    let workers = parsed
+        .workers
+        .into_iter()
+        .map(|w| WorkerConfig {
+            queues: w.queues.map(YamlQueues::into_vec).unwrap_or_default(),
+            threads: w.threads.unwrap_or(3).max(1) as usize,
+            poll_interval: Duration::from_secs_f64(w.polling_interval.unwrap_or(0.1).max(0.01)),
+            shutdown_timeout: w.shutdown_timeout.map(|s| Duration::from_secs_f64(s.max(0.0))).or(shutdown_timeout).unwrap_or(Duration::from_secs(30)),
+        })
+        .collect();
+
     let mut dispatcher = DispatcherConfig::default();
+    if let Some(first) = parsed.dispatchers.into_iter().next() {
+        if let Some(bs) = first.batch_size {
+            dispatcher.batch_size = bs.max(1) as usize;
+        }
+        if let Some(pi) = first.polling_interval {
+            dispatcher.polling_interval = Duration::from_secs_f64(pi.max(0.05));
+        }
+        if let Some(cm) = first.concurrency_maintenance {
+            dispatcher.concurrency_maintenance = cm;
+        }
+        if let Some(cmi) = first.concurrency_maintenance_interval {
+            dispatcher.concurrency_maintenance_interval = Duration::from_secs_f64(cmi.max(1.0));
+        }
+        if let Some(bm) = first.batch_maintenance {
+            dispatcher.batch_maintenance = bm;
+        }
+    }
+
     let mut scheduler = SchedulerConfig::default();
-    let mut shutdown_timeout = None;
-
-    if let Some(map) = section.as_mapping() {
-        if let Some(secs) = map.get(serde_yaml::Value::String("shutdown_timeout".into())).and_then(yaml_duration_secs) {
-            shutdown_timeout = Some(Duration::from_secs_f64(secs));
+    if let Some(s) = parsed.scheduler {
+        if let Some(pi) = s.polling_interval {
+            scheduler.polling_interval = Duration::from_secs_f64(pi.max(0.1));
         }
-
-        if let Some(ws) = map.get(serde_yaml::Value::String("workers".into())).and_then(serde_yaml::Value::as_sequence) {
-            for item in ws {
-                let Some(wm) = item.as_mapping() else { continue };
-                let queues = parse_yaml_queues(wm.get(serde_yaml::Value::String("queues".into())));
-                let threads = wm.get(serde_yaml::Value::String("threads".into())).and_then(serde_yaml::Value::as_u64).unwrap_or(3).max(1) as usize;
-                let poll = wm.get(serde_yaml::Value::String("polling_interval".into())).and_then(yaml_duration_secs).unwrap_or(0.1);
-                let pool_shutdown =
-                    wm.get(serde_yaml::Value::String("shutdown_timeout".into())).and_then(yaml_duration_secs).map(Duration::from_secs_f64).or(shutdown_timeout);
-                workers.push(WorkerConfig {
-                    queues,
-                    threads,
-                    poll_interval: Duration::from_secs_f64(poll.max(0.01)),
-                    shutdown_timeout: pool_shutdown.unwrap_or(Duration::from_secs(30)),
-                });
-            }
-        }
-
-        if let Some(ds) = map.get(serde_yaml::Value::String("dispatchers".into())).and_then(serde_yaml::Value::as_sequence)
-            && let Some(first) = ds.first().and_then(serde_yaml::Value::as_mapping)
-        {
-            if let Some(bs) = first.get(serde_yaml::Value::String("batch_size".into())).and_then(serde_yaml::Value::as_u64) {
-                dispatcher.batch_size = bs.max(1) as usize;
-            }
-            if let Some(pi) = first.get(serde_yaml::Value::String("polling_interval".into())).and_then(yaml_duration_secs) {
-                dispatcher.polling_interval = Duration::from_secs_f64(pi.max(0.05));
-            }
-            if let Some(cm) = first.get(serde_yaml::Value::String("concurrency_maintenance".into())).and_then(serde_yaml::Value::as_bool) {
-                dispatcher.concurrency_maintenance = cm;
-            }
-            if let Some(cmi) = first.get(serde_yaml::Value::String("concurrency_maintenance_interval".into())).and_then(yaml_duration_secs) {
-                dispatcher.concurrency_maintenance_interval = Duration::from_secs_f64(cmi.max(1.0));
-            }
-            if let Some(bm) = first.get(serde_yaml::Value::String("batch_maintenance".into())).and_then(serde_yaml::Value::as_bool) {
-                dispatcher.batch_maintenance = bm;
-            }
-        }
-
-        if let Some(sm) = map.get(serde_yaml::Value::String("scheduler".into())).and_then(serde_yaml::Value::as_mapping) {
-            if let Some(pi) = sm.get(serde_yaml::Value::String("polling_interval".into())).and_then(yaml_duration_secs) {
-                scheduler.polling_interval = Duration::from_secs_f64(pi.max(0.1));
-            }
-            if let Some(dt) = sm.get(serde_yaml::Value::String("dynamic_tasks_enabled".into())).and_then(serde_yaml::Value::as_bool) {
-                scheduler.dynamic_tasks_enabled = dt;
-            }
+        if let Some(dt) = s.dynamic_tasks_enabled {
+            scheduler.dynamic_tasks_enabled = dt;
         }
     }
 
     Ok(ParsedQueueYml { workers, dispatcher, scheduler, shutdown_timeout })
-}
-
-fn yaml_duration_secs(v: &serde_yaml::Value) -> Option<f64> {
-    v.as_f64().or_else(|| v.as_i64().map(|n| n as f64)).or_else(|| v.as_u64().map(|n| n as f64))
-}
-
-fn parse_yaml_queues(v: Option<&serde_yaml::Value>) -> Vec<String> {
-    match v {
-        None => Vec::new(),
-        Some(serde_yaml::Value::String(s)) => s.split(',').map(str::trim).filter(|q| !q.is_empty()).map(str::to_string).collect(),
-        Some(serde_yaml::Value::Sequence(seq)) => {
-            seq.iter().filter_map(serde_yaml::Value::as_str).map(str::trim).filter(|q| !q.is_empty()).map(str::to_string).collect()
-        }
-        _ => Vec::new(),
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -264,7 +286,7 @@ pub(crate) fn resolve_queues(raw_queues: &[String]) -> Result<ResolvedQueues> {
 
     if include_all {
         let active: Vec<String> = with_connection(|c| {
-            c.query("SELECT DISTINCT queue FROM nails_jobs WHERE finished_at IS NULL AND failed_at IS NULL AND blocked_until IS NULL ORDER BY queue ASC", &[])?
+            c.query(&format!("SELECT DISTINCT queue FROM nails_jobs WHERE {WHERE_UNBLOCKED_OPEN} ORDER BY queue ASC"), &[])?
                 .iter()
                 .map(|r| r.get_index(0))
                 .collect()
@@ -283,16 +305,10 @@ pub(crate) fn resolve_queues(raw_queues: &[String]) -> Result<ResolvedQueues> {
             binds.push(format!("{}%", sanitize_like(p)).to_value());
         }
         with_connection(|c| {
-            c.query(
-                &format!(
-                    "SELECT DISTINCT queue FROM nails_jobs WHERE finished_at IS NULL AND failed_at IS NULL AND blocked_until IS NULL AND ({}) ORDER BY queue ASC",
-                    likes.join(" OR ")
-                ),
-                &binds,
-            )?
-            .iter()
-            .map(|r| r.get_index(0))
-            .collect()
+            c.query(&format!("SELECT DISTINCT queue FROM nails_jobs WHERE {WHERE_UNBLOCKED_OPEN} AND ({}) ORDER BY queue ASC", likes.join(" OR ")), &binds)?
+                .iter()
+                .map(|r| r.get_index(0))
+                .collect()
         })?
     } else {
         Vec::new()

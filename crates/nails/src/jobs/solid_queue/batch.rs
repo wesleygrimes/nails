@@ -11,8 +11,9 @@ use serde::{Deserialize, Serialize};
 use crate::DateTime;
 use crate::db::{Row, ToValue};
 use crate::error::{Error, Result};
-use crate::jobs::adapter::{enqueue_batch_callback_envelope, ensure_table};
 use crate::jobs::envelope::{JobEnvelope, JobError, uuid_v4};
+use crate::jobs::solid_queue::adapter::enqueue_batch_callback_envelope;
+use crate::jobs::solid_queue::schema::ensure_table;
 use crate::jobs::{Job, PendingJob};
 use crate::record::{has_open_transaction, transaction, with_connection, write_transaction};
 

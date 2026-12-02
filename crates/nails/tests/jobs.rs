@@ -7,8 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
 use nails::db::ToValue;
-use nails::jobs::adapter::spawn_worker_with;
-use nails::jobs::{Attempts, Backoff, RetryPolicy, WorkerConfig, work_off, work_off_queues};
+use nails::jobs::{Attempts, Backoff, RetryPolicy, WorkerConfig, spawn_worker_with, work_off, work_off_queues};
 use nails::mailer::{MailDeliveryJob, Message};
 use nails::prelude::*;
 use nails::testing::travel;

@@ -11,10 +11,11 @@ use crate::DateTime;
 use crate::db::{Row, ToValue};
 use crate::error::{Error, Result};
 use crate::jobs::Job;
-use crate::jobs::adapter::{ShutdownSignal, ensure_table};
 use crate::jobs::envelope::{EnqueueStatus, JobCtx};
 use crate::jobs::registry::{current_registry, without_after_commit_deferral};
-use crate::jobs::schedule::{Schedule, duration_until};
+use crate::jobs::solid_queue::schedule::{Schedule, duration_until};
+use crate::jobs::solid_queue::schema::ensure_table;
+use crate::jobs::solid_queue::worker::ShutdownSignal;
 use crate::record::{transaction, with_connection, write_transaction};
 
 /// Built-in job that runs named Rust commands registered with
@@ -141,6 +142,18 @@ impl RecurringTask {
     }
 }
 
+#[derive(Deserialize)]
+struct RecurringTaskYaml {
+    schedule: Option<String>,
+    #[serde(rename = "class")]
+    class_name: Option<String>,
+    command: Option<String>,
+    args: Option<serde_json::Value>,
+    queue: Option<String>,
+    priority: Option<i32>,
+    description: Option<String>,
+}
+
 /// Loads `config/recurring.yml` for `env` (resolving YAML merge anchors `<<:`).
 pub fn load_recurring_config(path: &Path, env: &str) -> Result<Vec<RecurringTaskConfig>> {
     if !path.exists() {
@@ -151,13 +164,9 @@ pub fn load_recurring_config(path: &Path, env: &str) -> Result<Vec<RecurringTask
     doc.apply_merge().map_err(|e| Error::Other(format!("invalid YAML merge in {}: {e}", path.display())))?;
 
     let section = match doc.as_mapping() {
-        Some(map) => {
-            let env_key = serde_yaml::Value::String(env.to_string());
-            if let Some(env_val) = map.get(&env_key) { env_val } else { &doc }
-        }
+        Some(map) => map.get(serde_yaml::Value::String(env.to_string())).unwrap_or(&doc),
         None => return Ok(Vec::new()),
     };
-
     let Some(entries) = section.as_mapping() else {
         return Ok(Vec::new());
     };
@@ -165,22 +174,25 @@ pub fn load_recurring_config(path: &Path, env: &str) -> Result<Vec<RecurringTask
     let mut tasks = Vec::new();
     for (k, v) in entries {
         let Some(key) = k.as_str() else { continue };
-        let Some(cfg) = v.as_mapping() else { continue };
-        let get_str = |name: &str| cfg.get(serde_yaml::Value::String(name.into())).and_then(serde_yaml::Value::as_str).map(str::to_string);
-        let Some(schedule) = get_str("schedule") else {
+        if !v.is_mapping() {
+            continue;
+        }
+        let parsed: RecurringTaskYaml =
+            serde_yaml::from_value(v.clone()).map_err(|e| Error::Other(format!("invalid recurring task '{key}' in {}: {e}", path.display())))?;
+        let Some(schedule) = parsed.schedule.filter(|s| !s.trim().is_empty()) else {
             return Err(Error::Other(format!("recurring task '{key}' in {} is missing required 'schedule' key", path.display())));
         };
-        let class_name = get_str("class");
-        let command = get_str("command");
-        let queue_name = get_str("queue").filter(|s| !s.is_empty());
-        let priority = cfg.get(serde_yaml::Value::String("priority".into())).and_then(serde_yaml::Value::as_i64).map(|n| n as i32);
-        let description = get_str("description");
-        let arguments = match cfg.get(serde_yaml::Value::String("args".into())) {
-            Some(val) => serde_json::to_value(val).unwrap_or_else(|_| serde_json::json!({})),
-            None => serde_json::json!({}),
-        };
-
-        tasks.push(RecurringTaskConfig { key: key.to_string(), schedule, class_name, command, arguments, queue_name, priority, description, is_static: true });
+        tasks.push(RecurringTaskConfig {
+            key: key.to_string(),
+            schedule,
+            class_name: parsed.class_name,
+            command: parsed.command,
+            arguments: parsed.args.unwrap_or_else(|| serde_json::json!({})),
+            queue_name: parsed.queue.filter(|s| !s.is_empty()),
+            priority: parsed.priority,
+            description: parsed.description,
+            is_static: true,
+        });
     }
     Ok(tasks)
 }
@@ -420,7 +432,7 @@ pub fn tick_recurring_tasks(now: DateTime) -> Result<usize> {
     Ok(enqueued)
 }
 
-/// Background scheduler loop run by [`crate::jobs::supervisor::spawn_supervisor`].
+/// Background scheduler loop run by [`crate::jobs::solid_queue::supervisor::spawn_supervisor`].
 pub(crate) fn scheduler_loop(static_tasks: Vec<RecurringTaskConfig>, dynamic_tasks_enabled: bool, polling_interval: Duration, stopping: ShutdownSignal) {
     let default_tz = current_registry().configured_time_zone().map(str::to_string);
     let valid_static: Vec<RecurringTaskConfig> = static_tasks

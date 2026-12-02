@@ -10,9 +10,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::DateTime;
 use crate::error::{Error, Result};
-use crate::jobs::batch::Batch;
-use crate::jobs::concurrency::OnConflict;
 use crate::jobs::continuation::{Advanceable, ContinuationRunner, ContinuationState, Step};
+use crate::jobs::solid_queue::batch::Batch;
+use crate::jobs::solid_queue::concurrency::OnConflict;
 
 /// Active Job-specific errors (`ActiveJob::*`), wrapped by [`crate::Error::Job`].
 #[derive(Debug)]
@@ -191,6 +191,41 @@ pub struct JobEnvelope {
     pub batch_id: Option<i64>,
     #[serde(default)]
     pub callback_batch_id: Option<i64>,
+}
+
+impl JobEnvelope {
+    /// Builds a fresh [`JobEnvelope`] for `job`, serializing its arguments and
+    /// capturing its concurrency settings in one place.
+    pub(crate) fn build_for<J: crate::jobs::Job>(job: &J, queue_name: String, priority: i32, metadata: BTreeMap<String, String>) -> Result<Self> {
+        let (concurrency_key, concurrency_limit, concurrency_duration_secs, concurrency_on_conflict) = match job.concurrency() {
+            Some(c) => (Some(c.full_key(J::name())), Some(c.limit.max(1)), Some(c.duration.as_secs().max(1)), Some(c.on_conflict)),
+            None => (None, None, None, None),
+        };
+        let arguments =
+            serde_json::to_value(job).map_err(|e| Error::Job(JobError::Serialization(format!("could not serialize {} arguments: {e}", J::name()))))?;
+        Ok(Self {
+            job_id: uuid_v4(),
+            provider_job_id: None,
+            job_class: J::name().to_string(),
+            queue_name,
+            priority,
+            arguments,
+            executions: 0,
+            reclaims: 0,
+            exception_executions: BTreeMap::new(),
+            enqueued_at: Some(crate::now()),
+            scheduled_at: None,
+            continuation: None,
+            resumptions: 0,
+            metadata,
+            concurrency_key,
+            concurrency_limit,
+            concurrency_duration_secs,
+            concurrency_on_conflict,
+            batch_id: None,
+            callback_batch_id: None,
+        })
+    }
 }
 
 /// Context passed to `before_enqueue` and `after_enqueue`.
@@ -384,46 +419,13 @@ impl JobCtx {
             self.checkpoint()?;
         }
         let stopping = self.stopping.clone();
-        let job_id = self.job_id.clone();
-        let provider_job_id = self.provider_job_id.clone();
-        let job_class = self.job_class.clone();
-        let queue_name = self.queue_name.clone();
-        let priority = self.priority;
-        let executions = self.executions;
-        let reclaims = self.reclaims;
-        let resumptions = self.resumptions;
-        let enqueued_at = self.enqueued_at;
-        let scheduled_at = self.scheduled_at;
-        let metadata = self.metadata.clone();
-        let batch_id = self.batch_id;
-        let callback_batch_id = self.callback_batch_id;
-        let exception_executions = self.exception_executions.clone();
+        let base = self.snapshot_envelope();
         let check_stop = move |state: &ContinuationState| -> Result<()> {
             if crate::record::has_open_transaction() {
                 return Err(Error::Job(JobError::Checkpoint("Cannot checkpoint job with open transactions".into())));
             }
-            let env = JobEnvelope {
-                job_id: job_id.clone(),
-                provider_job_id: provider_job_id.clone(),
-                job_class: job_class.clone(),
-                queue_name: queue_name.clone(),
-                priority,
-                arguments: serde_json::Value::Null,
-                executions,
-                reclaims,
-                exception_executions: exception_executions.clone(),
-                enqueued_at,
-                scheduled_at,
-                continuation: Some(state.clone()),
-                resumptions,
-                metadata: metadata.clone(),
-                concurrency_key: None,
-                concurrency_limit: None,
-                concurrency_duration_secs: None,
-                concurrency_on_conflict: None,
-                batch_id,
-                callback_batch_id,
-            };
+            let mut env = base.clone();
+            env.continuation = Some(state.clone());
             if let Some(ref f) = stopping
                 && let Some(reason) = f(Some(&env))
             {

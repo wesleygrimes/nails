@@ -352,7 +352,8 @@ production:
     // After clean shutdown, processes are deregistered.
     assert!(list_processes(Duration::from_secs(60)).unwrap().is_empty());
 
-    // Dead process pruning removes stale rows AND fails jobs still claimed by that dead process.
+    // Dead process pruning removes stale rows, fails jobs still claimed by that dead
+    // process, releases their held concurrency semaphore, and unblocks waiting jobs.
     let stale_ts = nails::now() - chrono::TimeDelta::minutes(10);
     let dead_proc_id: i64 = with_connection(|c| {
         c.query_row(
@@ -361,8 +362,15 @@ production:
         )
     })
     .unwrap();
-    let orphaned_id: i64 =
-        OpsTestJob { label: "orphaned".into(), mode: "ok".into(), lock_key: None }.perform_later().unwrap().provider_job_id().unwrap().parse().unwrap();
+    let orphaned_id: i64 = OpsTestJob { label: "orphaned".into(), mode: "ok".into(), lock_key: Some("dead_proc_lock".into()) }
+        .perform_later()
+        .unwrap()
+        .provider_job_id()
+        .unwrap()
+        .parse()
+        .unwrap();
+    OpsTestJob { label: "waiting".into(), mode: "ok".into(), lock_key: Some("dead_proc_lock".into()) }.perform_later().unwrap();
+    assert_eq!(list_jobs(JobQuery::new().state(JobState::Blocked)).unwrap().len(), 1, "second locked job must start blocked");
     with_connection(|c| {
         c.execute("UPDATE nails_jobs SET claimed_at = ?, process_id = ? WHERE id = ?", &[stale_ts.to_value(), dead_proc_id.to_value(), orphaned_id.to_value()])
     })
@@ -372,6 +380,13 @@ production:
     assert_eq!(failed_after_prune.len(), 1);
     assert_eq!(failed_after_prune[0].id, orphaned_id);
     assert!(failed_after_prune[0].last_error.as_deref().unwrap_or("").contains("Process was pruned"));
+    assert_eq!(
+        list_jobs(JobQuery::new().state(JobState::Blocked)).unwrap().len(),
+        0,
+        "pruning a locked orphaned job must release its semaphore and unblock waiting jobs"
+    );
+    assert_eq!(work_off().unwrap(), 1);
+    assert_eq!(take_events(), vec!["ops:waiting:exec=1"]);
 }
 
 #[test]

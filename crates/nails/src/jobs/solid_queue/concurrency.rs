@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use crate::DateTime;
 use crate::db::{Dialect, ToValue};
 use crate::error::Result;
-use crate::jobs::adapter::ensure_table;
 use crate::jobs::envelope::JobEnvelope;
+use crate::jobs::solid_queue::schema::{WHERE_OPEN, ensure_table};
 use crate::record::{with_connection, write_transaction};
 
 /// Default semaphore expiration period (3 minutes, matching Solid Queue).
@@ -240,8 +240,7 @@ pub(crate) fn unblock_one(concurrency_key: &str) -> Result<bool> {
                      FROM nails_jobs
                      WHERE concurrency_key = ?
                        AND blocked_until IS NOT NULL
-                       AND finished_at IS NULL
-                       AND failed_at IS NULL
+                       AND {WHERE_OPEN}
                      ORDER BY priority ASC, id ASC
                      LIMIT 1{lock}"
                 ),
@@ -303,15 +302,16 @@ pub fn maintain_concurrency(batch_size: usize) -> Result<usize> {
     // 2. Find distinct concurrency keys with expired blocked rows.
     let expired_keys: Vec<String> = with_connection(|c| {
         c.query(
-            "SELECT DISTINCT concurrency_key
-             FROM nails_jobs
-             WHERE blocked_until IS NOT NULL
-               AND blocked_until < ?
-               AND finished_at IS NULL
-               AND failed_at IS NULL
-               AND concurrency_key IS NOT NULL
-             ORDER BY concurrency_key ASC
-             LIMIT ?",
+            &format!(
+                "SELECT DISTINCT concurrency_key
+                 FROM nails_jobs
+                 WHERE blocked_until IS NOT NULL
+                   AND blocked_until < ?
+                   AND {WHERE_OPEN}
+                   AND concurrency_key IS NOT NULL
+                 ORDER BY concurrency_key ASC
+                 LIMIT ?"
+            ),
             &[now.to_value(), limit.to_value()],
         )?
         .iter()

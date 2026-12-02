@@ -19,7 +19,7 @@ use crate::db::{Connection, ToValue, Value};
 use crate::app::{AppState, Application};
 use crate::controller::{Request, Response};
 use crate::error::{Error, Result};
-use crate::jobs::{ClaimFilter, JobEnvelope, row_to_envelope};
+use crate::jobs::{ClaimFilter, JobEnvelope, select_enqueued_envelopes_after};
 use crate::record::{Model, ToParam, with_connection};
 
 pub use serde_json::json;
@@ -454,23 +454,7 @@ pub fn assert_enqueued_envelope_with<J: crate::Job, T>(matches: impl Fn(&JobEnve
     let before = last_job_id();
     let result = block();
     let name = crate::jobs::job_name::<J>();
-    let envelopes: Vec<JobEnvelope> = with_connection(|c| {
-        if !c.table_exists("nails_jobs")? {
-            return Ok(Vec::new());
-        }
-        c.query(
-            "SELECT id, job_id, queue, priority, class_name, arguments, attempts, reclaims,
-                    exception_executions, continuation, resumptions, metadata,
-                    concurrency_key, concurrency_limit, concurrency_duration_secs, concurrency_on_conflict,
-                    batch_id, callback_batch_id, scheduled_at, created_at
-             FROM nails_jobs WHERE id > ? AND class_name = ? ORDER BY id",
-            &[before.to_value(), name.to_value()],
-        )?
-        .iter()
-        .map(row_to_envelope)
-        .collect()
-    })
-    .expect("enqueued job envelopes");
+    let envelopes = select_enqueued_envelopes_after(before, name).expect("enqueued job envelopes");
     let found = envelopes.iter().any(|env| serde_json::from_value::<J>(env.arguments.clone()).is_ok_and(|job| matches(env, &job)));
     assert!(found, "No matching {name} envelope was enqueued. Enqueued {name} envelopes: {envelopes:?}");
     result

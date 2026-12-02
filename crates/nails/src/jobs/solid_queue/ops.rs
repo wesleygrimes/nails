@@ -11,9 +11,9 @@ use serde::{Deserialize, Serialize};
 use crate::DateTime;
 use crate::db::{Dialect, Row, ToValue, Value};
 use crate::error::Result;
-use crate::jobs::adapter::ensure_table;
-use crate::jobs::batch;
-use crate::jobs::concurrency::{self, ConcurrencyParams, SlotResolution};
+use crate::jobs::solid_queue::batch;
+use crate::jobs::solid_queue::concurrency::{self, ConcurrencyParams, SlotResolution};
+use crate::jobs::solid_queue::schema::{WHERE_BLOCKED, WHERE_CLAIMED, WHERE_OPEN, WHERE_READY, WHERE_SCHEDULED, ensure_table};
 use crate::record::{with_connection, write_transaction};
 
 // ---------------------------------------------------------------------------
@@ -70,12 +70,7 @@ impl Queue {
         ensure_table()?;
         let now = crate::now();
         let count: i64 = with_connection(|c| {
-            c.query_row(
-                "SELECT COUNT(*) FROM nails_jobs
-                 WHERE queue = ? AND finished_at IS NULL AND failed_at IS NULL
-                   AND claimed_at IS NULL AND blocked_until IS NULL AND scheduled_at <= ?",
-                &[queue_name.to_value(), now.to_value()],
-            )
+            c.query_row(&format!("SELECT COUNT(*) FROM nails_jobs WHERE queue = ? AND {WHERE_READY}"), &[queue_name.to_value(), now.to_value()])
         })?;
         Ok(count.max(0) as u64)
     }
@@ -85,12 +80,7 @@ impl Queue {
         ensure_table()?;
         let now = crate::now();
         let oldest: Option<DateTime> = with_connection(|c| {
-            c.query_row(
-                "SELECT MIN(scheduled_at) FROM nails_jobs
-                 WHERE queue = ? AND finished_at IS NULL AND failed_at IS NULL
-                   AND claimed_at IS NULL AND blocked_until IS NULL AND scheduled_at <= ?",
-                &[queue_name.to_value(), now.to_value()],
-            )
+            c.query_row(&format!("SELECT MIN(scheduled_at) FROM nails_jobs WHERE queue = ? AND {WHERE_READY}"), &[queue_name.to_value(), now.to_value()])
         })?;
         Ok(oldest.map(|t| (now - t).num_seconds().max(0) as u64).unwrap_or(0))
     }
@@ -102,15 +92,10 @@ impl Queue {
         ensure_table()?;
         let now = crate::now();
         let ids: Vec<i64> = with_connection(|c| {
-            c.query(
-                "SELECT id FROM nails_jobs
-                 WHERE queue = ? AND finished_at IS NULL AND failed_at IS NULL
-                   AND claimed_at IS NULL AND blocked_until IS NULL AND scheduled_at <= ?",
-                &[queue_name.to_value(), now.to_value()],
-            )?
-            .iter()
-            .map(|r| r.get_index(0))
-            .collect()
+            c.query(&format!("SELECT id FROM nails_jobs WHERE queue = ? AND {WHERE_READY}"), &[queue_name.to_value(), now.to_value()])?
+                .iter()
+                .map(|r| r.get_index(0))
+                .collect()
         })?;
         let mut count = 0usize;
         for id in ids {
@@ -498,19 +483,15 @@ pub fn list_jobs(query: JobQuery) -> Result<Vec<JobSnapshot>> {
     if let Some(state) = query.state {
         match state {
             JobState::Ready => {
-                sql.push_str(" AND finished_at IS NULL AND failed_at IS NULL AND claimed_at IS NULL AND blocked_until IS NULL AND scheduled_at <= ?");
+                sql.push_str(&format!(" AND {WHERE_READY}"));
                 binds.push(now.to_value());
             }
             JobState::Scheduled => {
-                sql.push_str(" AND finished_at IS NULL AND failed_at IS NULL AND claimed_at IS NULL AND blocked_until IS NULL AND scheduled_at > ?");
+                sql.push_str(&format!(" AND {WHERE_SCHEDULED}"));
                 binds.push(now.to_value());
             }
-            JobState::Blocked => {
-                sql.push_str(" AND finished_at IS NULL AND failed_at IS NULL AND blocked_until IS NOT NULL");
-            }
-            JobState::Claimed => {
-                sql.push_str(" AND finished_at IS NULL AND failed_at IS NULL AND claimed_at IS NOT NULL");
-            }
+            JobState::Blocked => sql.push_str(&format!(" AND {WHERE_BLOCKED}")),
+            JobState::Claimed => sql.push_str(&format!(" AND {WHERE_CLAIMED}")),
             JobState::Finished => sql.push_str(" AND finished_at IS NOT NULL"),
             JobState::Failed => sql.push_str(" AND failed_at IS NOT NULL"),
         }
@@ -605,17 +586,19 @@ pub fn queue_stats() -> Result<Vec<QueueStats>> {
 
     let rows = with_connection(|c| {
         c.query(
-            "SELECT queue,
-                    SUM(CASE WHEN finished_at IS NULL AND failed_at IS NULL AND claimed_at IS NULL AND blocked_until IS NULL AND scheduled_at <= ? THEN 1 ELSE 0 END),
-                    SUM(CASE WHEN finished_at IS NULL AND failed_at IS NULL AND claimed_at IS NULL AND blocked_until IS NULL AND scheduled_at > ? THEN 1 ELSE 0 END),
-                    SUM(CASE WHEN finished_at IS NULL AND failed_at IS NULL AND blocked_until IS NOT NULL THEN 1 ELSE 0 END),
-                    SUM(CASE WHEN finished_at IS NULL AND failed_at IS NULL AND claimed_at IS NOT NULL THEN 1 ELSE 0 END),
-                    SUM(CASE WHEN failed_at IS NOT NULL THEN 1 ELSE 0 END),
-                    SUM(CASE WHEN finished_at IS NOT NULL THEN 1 ELSE 0 END),
-                    MIN(CASE WHEN finished_at IS NULL AND failed_at IS NULL AND claimed_at IS NULL AND blocked_until IS NULL AND scheduled_at <= ? THEN scheduled_at ELSE NULL END)
-             FROM nails_jobs
-             GROUP BY queue
-             ORDER BY queue ASC",
+            &format!(
+                "SELECT queue,
+                        SUM(CASE WHEN {WHERE_READY} THEN 1 ELSE 0 END),
+                        SUM(CASE WHEN {WHERE_SCHEDULED} THEN 1 ELSE 0 END),
+                        SUM(CASE WHEN {WHERE_BLOCKED} THEN 1 ELSE 0 END),
+                        SUM(CASE WHEN {WHERE_CLAIMED} THEN 1 ELSE 0 END),
+                        SUM(CASE WHEN failed_at IS NOT NULL THEN 1 ELSE 0 END),
+                        SUM(CASE WHEN finished_at IS NOT NULL THEN 1 ELSE 0 END),
+                        MIN(CASE WHEN {WHERE_READY} THEN scheduled_at ELSE NULL END)
+                 FROM nails_jobs
+                 GROUP BY queue
+                 ORDER BY queue ASC"
+            ),
             &[now.to_value(), now.to_value(), now.to_value()],
         )
     })?;
@@ -736,16 +719,17 @@ pub fn prune_dead_processes(alive_threshold: Duration) -> Result<usize> {
         let mut pruned = 0usize;
 
         for proc_id in dead_ids {
+            // SELECT the pre-update semaphore_id BEFORE clearing it in the UPDATE
+            // (`UPDATE ... SET semaphore_id = NULL RETURNING semaphore_id` returns NULL!).
             let claimed_rows: Vec<PrunedClaimRow> = with_connection(|c| {
+                let lock = if c.dialect() == Dialect::Postgres { " FOR UPDATE" } else { "" };
                 c.query(
-                    "UPDATE nails_jobs
-                     SET failed_at = ?,
-                         process_id = NULL,
-                         semaphore_id = NULL,
-                         last_error = 'Process was pruned (last heartbeat expired)'
-                     WHERE process_id = ? AND claimed_at IS NOT NULL AND finished_at IS NULL AND failed_at IS NULL
-                     RETURNING id, concurrency_key, concurrency_limit, concurrency_duration_secs, semaphore_id, batch_id",
-                    &[now.to_value(), proc_id.to_value()],
+                    &format!(
+                        "SELECT id, concurrency_key, concurrency_limit, concurrency_duration_secs, semaphore_id, batch_id
+                         FROM nails_jobs
+                         WHERE process_id = ? AND {WHERE_CLAIMED}{lock}"
+                    ),
+                    &[proc_id.to_value()],
                 )?
                 .iter()
                 .map(|r| {
@@ -762,6 +746,22 @@ pub fn prune_dead_processes(alive_threshold: Duration) -> Result<usize> {
             })?;
 
             for row in claimed_rows {
+                let updated = with_connection(|c| {
+                    c.execute(
+                        &format!(
+                            "UPDATE nails_jobs
+                             SET failed_at = ?,
+                                 process_id = NULL,
+                                 semaphore_id = NULL,
+                                 last_error = 'Process was pruned (last heartbeat expired)'
+                             WHERE id = ? AND process_id = ? AND {WHERE_OPEN}"
+                        ),
+                        &[now.to_value(), row.job_id.to_value(), proc_id.to_value()],
+                    )
+                })?;
+                if updated == 0 {
+                    continue;
+                }
                 if let (Some(key), Some(sid)) = (row.concurrency_key, row.semaphore_id) {
                     let params = ConcurrencyParams::from_db_parts(row.concurrency_limit, row.concurrency_duration_secs, None);
                     if concurrency::release_semaphore(sid, params.limit, params.duration)? {
