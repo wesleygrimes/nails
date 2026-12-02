@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/logo.png" alt="Nails" width="200">
+<img src="docs/assets/logo.png" alt="Nails" width="360">
 
 **Rails conventions, in Rust.**
 
