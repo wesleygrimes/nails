@@ -375,6 +375,11 @@ Thanks to everyone who has contributed to Nails. The [emoji key](https://allcont
 
 <!-- ALL-CONTRIBUTORS-LIST:END -->
 
+## Affiliation
+
+Nails is an independent project inspired by Ruby on Rails. It is not affiliated
+with or endorsed by the Ruby on Rails project.
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
