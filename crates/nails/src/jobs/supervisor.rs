@@ -1,9 +1,9 @@
 //! Multi-pool worker configuration (`config/queue.yml`), wildcard + pause-aware
-//! [`QueueSelector`], process registry heartbeats, and coordinated [`Supervisor`].
+//! queue selection, process registry heartbeats, and coordinated [`SupervisorHandle`].
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use crate::db::ToValue;
 use crate::error::{Error, Result};
 use crate::jobs::adapter::{
-    WorkerConfig, WorkerHandle, clear_finished, ensure_table, spawn_second_signal_exit, spawn_worker_for_process, wait_for_shutdown_signal,
+    ShutdownSignal, WorkerConfig, WorkerHandle, clear_finished, ensure_table, spawn_second_signal_exit, spawn_worker_for_process, wait_for_shutdown_signal,
 };
 use crate::jobs::batch::Batch;
 use crate::jobs::concurrency::maintain_concurrency;
@@ -395,7 +395,7 @@ pub(crate) fn deregister_processes(ids: &[i64]) {
 /// Handle to a running multi-pool supervisor (worker pools + maintenance +
 /// recurring scheduler + process registry).
 pub struct SupervisorHandle {
-    stopping: Arc<AtomicBool>,
+    stopping: ShutdownSignal,
     workers: Vec<WorkerHandle>,
     aux_threads: Vec<Option<JoinHandle<()>>>,
     aux_done_rx: Receiver<usize>,
@@ -405,11 +405,11 @@ pub struct SupervisorHandle {
 
 impl SupervisorHandle {
     pub fn stop_flag(&self) -> Arc<AtomicBool> {
-        self.stopping.clone()
+        self.stopping.stop_flag()
     }
 
     pub fn shutdown(mut self) {
-        self.stopping.store(true, Ordering::Release);
+        self.stopping.trigger();
         let deadline = Instant::now() + self.shutdown_timeout;
 
         for worker in self.workers {
@@ -443,7 +443,7 @@ impl SupervisorHandle {
 /// dead process pruning, finished-job cleanup), and recurring task scheduling.
 pub fn spawn_supervisor(config: SupervisorConfig) -> Result<SupervisorHandle> {
     ensure_table()?;
-    let stopping = Arc::new(AtomicBool::new(false));
+    let stopping = ShutdownSignal::new();
     let mut process_ids = Vec::new();
     let should_run_scheduler = config.run_scheduler && (!config.recurring_tasks.is_empty() || config.scheduler.dynamic_tasks_enabled);
 
@@ -566,27 +566,17 @@ pub fn spawn_supervisor(config: SupervisorConfig) -> Result<SupervisorHandle> {
     Ok(SupervisorHandle { stopping, workers, aux_threads, aux_done_rx, process_ids, shutdown_timeout: config.shutdown_timeout })
 }
 
-fn heartbeat_loop(process_ids: Vec<i64>, heartbeat_interval: Duration, stopping: Arc<AtomicBool>) {
-    let sleep_slice = Duration::from_millis(100);
-    while !stopping.load(Ordering::Acquire) {
-        let mut waited = Duration::ZERO;
-        while waited < heartbeat_interval && !stopping.load(Ordering::Acquire) {
-            let step = sleep_slice.min(heartbeat_interval - waited);
-            std::thread::sleep(step);
-            waited += step;
-        }
-        if !stopping.load(Ordering::Acquire) {
-            heartbeat_processes(&process_ids);
-        }
+fn heartbeat_loop(process_ids: Vec<i64>, heartbeat_interval: Duration, stopping: ShutdownSignal) {
+    while !stopping.wait_timeout(heartbeat_interval) {
+        heartbeat_processes(&process_ids);
     }
 }
 
-fn maintenance_loop(disp: DispatcherConfig, alive_threshold: Duration, stopping: Arc<AtomicBool>) {
+fn maintenance_loop(disp: DispatcherConfig, alive_threshold: Duration, stopping: ShutdownSignal) {
     let mut last_maint: Option<Instant> = None;
     let mut last_prune = Instant::now();
-    let sleep_slice = Duration::from_millis(100);
 
-    while !stopping.load(Ordering::Acquire) {
+    while !stopping.is_stopping() {
         if last_prune.elapsed() >= alive_threshold {
             let _ = prune_dead_processes(alive_threshold);
             last_prune = Instant::now();
@@ -608,11 +598,8 @@ fn maintenance_loop(disp: DispatcherConfig, alive_threshold: Duration, stopping:
             last_maint = Some(Instant::now());
         }
 
-        let mut waited = Duration::ZERO;
-        while waited < disp.polling_interval && !stopping.load(Ordering::Acquire) {
-            let step = sleep_slice.min(disp.polling_interval - waited);
-            std::thread::sleep(step);
-            waited += step;
+        if stopping.wait_timeout(disp.polling_interval) {
+            break;
         }
     }
 }

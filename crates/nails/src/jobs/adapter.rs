@@ -3,9 +3,9 @@
 //! batch tracking, queue pauses, and graceful shutdown.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -1106,7 +1106,64 @@ pub fn clear_finished() -> Result<usize> {
     ops::clear_finished_before(Duration::from_secs(secs), 500)
 }
 
-/// Configuration for [`spawn_worker`] and `nails jobs`.
+/// Cooperative shutdown signal backed by a `Condvar` + `AtomicBool`.
+/// Threads sleeping in [`ShutdownSignal::wait_timeout`] wake immediately when
+/// [`ShutdownSignal::trigger`] is called, with zero idle polling wakeups.
+#[derive(Clone, Default)]
+pub(crate) struct ShutdownSignal {
+    flag: Arc<AtomicBool>,
+    gate: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl ShutdownSignal {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn stop_flag(&self) -> Arc<AtomicBool> {
+        self.flag.clone()
+    }
+
+    pub(crate) fn trigger(&self) {
+        self.flag.store(true, Ordering::Release);
+        let (lock, cvar) = &*self.gate;
+        let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *stopped = true;
+        cvar.notify_all();
+    }
+
+    /// Waits up to `duration` for shutdown to be signaled. Returns `true`
+    /// immediately if already stopping or signaled during the wait.
+    pub(crate) fn wait_timeout(&self, duration: Duration) -> bool {
+        if self.is_stopping() {
+            return true;
+        }
+        if duration.is_zero() {
+            return false;
+        }
+        let (lock, cvar) = &*self.gate;
+        let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = Instant::now() + duration;
+        while !*stopped {
+            if self.is_stopping() {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (guard, _) = cvar.wait_timeout(stopped, remaining).unwrap_or_else(|e| e.into_inner());
+            stopped = guard;
+        }
+        true
+    }
+}
+
+/// Configuration for [`spawn_worker_with`] and `nails jobs`.
 #[derive(Debug, Clone)]
 pub struct WorkerConfig {
     pub queues: Vec<String>,
@@ -1124,7 +1181,7 @@ impl Default for WorkerConfig {
 /// Handle to a running background worker pool. Call [`WorkerHandle::shutdown`]
 /// to stop claiming new jobs and wait for active jobs to finish or checkpoint.
 pub struct WorkerHandle {
-    stopping: Arc<AtomicBool>,
+    stopping: ShutdownSignal,
     threads: Vec<Option<JoinHandle<()>>>,
     done_rx: Receiver<usize>,
     shutdown_timeout: Duration,
@@ -1132,7 +1189,7 @@ pub struct WorkerHandle {
 
 impl WorkerHandle {
     pub fn stop_flag(&self) -> Arc<AtomicBool> {
-        self.stopping.clone()
+        self.stopping.stop_flag()
     }
 
     pub fn shutdown(self) {
@@ -1141,7 +1198,7 @@ impl WorkerHandle {
     }
 
     pub(crate) fn shutdown_with_timeout(mut self, timeout: Duration) {
-        self.stopping.store(true, Ordering::Release);
+        self.stopping.trigger();
         let deadline = Instant::now() + timeout;
         let mut remaining_threads = self.threads.len();
         while remaining_threads > 0 {
@@ -1167,10 +1224,9 @@ impl WorkerHandle {
     }
 }
 
-fn worker_loop(queues: Vec<String>, interval: Duration, stopping: Arc<AtomicBool>, clear_old: bool, process_id: Option<i64>) {
+fn worker_loop(queues: Vec<String>, interval: Duration, stopping: ShutdownSignal, clear_old: bool, process_id: Option<i64>) {
     let mut cleared: Option<Instant> = None;
-    let sleep_slice = Duration::from_millis(100).min(interval);
-    while !stopping.load(Ordering::Acquire) {
+    while !stopping.is_stopping() {
         if clear_old && cleared.is_none_or(|at| at.elapsed() >= Duration::from_secs(300)) {
             if let Err(e) = clear_finished() {
                 crate::log(format!("[NailsQueue] Could not clear finished jobs: {e}"));
@@ -1179,25 +1235,19 @@ fn worker_loop(queues: Vec<String>, interval: Duration, stopping: Arc<AtomicBool
         }
         match claim_next(&queues, None, process_id) {
             Ok(Some(job)) => {
-                if let Err(e) = run_claimed(job, Some(stopping.clone())) {
+                if let Err(e) = run_claimed(job, Some(stopping.stop_flag())) {
                     crate::log(format!("[NailsQueue] Worker error: {e}"));
                 }
             }
             Ok(None) => {
-                let mut waited = Duration::ZERO;
-                while waited < interval && !stopping.load(Ordering::Acquire) {
-                    let step = sleep_slice.min(interval - waited);
-                    std::thread::sleep(step);
-                    waited += step;
+                if stopping.wait_timeout(interval) {
+                    break;
                 }
             }
             Err(e) => {
                 crate::log(format!("[NailsQueue] Worker error: {e}"));
-                let mut waited = Duration::ZERO;
-                while waited < interval && !stopping.load(Ordering::Acquire) {
-                    let step = sleep_slice.min(interval - waited);
-                    std::thread::sleep(step);
-                    waited += step;
+                if stopping.wait_timeout(interval) {
+                    break;
                 }
             }
         }
@@ -1206,10 +1256,10 @@ fn worker_loop(queues: Vec<String>, interval: Duration, stopping: Arc<AtomicBool
 
 /// Spawns a worker pool returning a [`WorkerHandle`] for coordinated shutdown.
 pub fn spawn_worker_with(config: WorkerConfig) -> WorkerHandle {
-    spawn_worker_for_process(config, None, Arc::new(AtomicBool::new(false)))
+    spawn_worker_for_process(config, None, ShutdownSignal::new())
 }
 
-pub(crate) fn spawn_worker_for_process(config: WorkerConfig, process_id: Option<i64>, stopping: Arc<AtomicBool>) -> WorkerHandle {
+pub(crate) fn spawn_worker_for_process(config: WorkerConfig, process_id: Option<i64>, stopping: ShutdownSignal) -> WorkerHandle {
     struct NotifyDone(usize, mpsc::Sender<usize>);
     impl Drop for NotifyDone {
         fn drop(&mut self) {

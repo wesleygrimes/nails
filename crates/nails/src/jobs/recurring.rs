@@ -3,8 +3,6 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -13,7 +11,7 @@ use crate::DateTime;
 use crate::db::{Row, ToValue};
 use crate::error::{Error, Result};
 use crate::jobs::Job;
-use crate::jobs::adapter::ensure_table;
+use crate::jobs::adapter::{ShutdownSignal, ensure_table};
 use crate::jobs::envelope::{EnqueueStatus, JobCtx};
 use crate::jobs::registry::{current_registry, without_after_commit_deferral};
 use crate::jobs::schedule::{Schedule, duration_until};
@@ -423,7 +421,7 @@ pub fn tick_recurring_tasks(now: DateTime) -> Result<usize> {
 }
 
 /// Background scheduler loop run by [`crate::jobs::supervisor::spawn_supervisor`].
-pub(crate) fn scheduler_loop(static_tasks: Vec<RecurringTaskConfig>, dynamic_tasks_enabled: bool, polling_interval: Duration, stopping: Arc<AtomicBool>) {
+pub(crate) fn scheduler_loop(static_tasks: Vec<RecurringTaskConfig>, dynamic_tasks_enabled: bool, polling_interval: Duration, stopping: ShutdownSignal) {
     let default_tz = current_registry().configured_time_zone().map(str::to_string);
     let valid_static: Vec<RecurringTaskConfig> = static_tasks
         .into_iter()
@@ -478,9 +476,8 @@ pub(crate) fn scheduler_loop(static_tasks: Vec<RecurringTaskConfig>, dynamic_tas
 
     reload_tasks(&mut next_runs);
     let mut last_reload = Instant::now();
-    let sleep_slice = Duration::from_millis(100);
 
-    while !stopping.load(Ordering::Acquire) {
+    while !stopping.is_stopping() {
         if dynamic_tasks_enabled && last_reload.elapsed() >= polling_interval {
             reload_tasks(&mut next_runs);
             last_reload = Instant::now();
@@ -504,11 +501,8 @@ pub(crate) fn scheduler_loop(static_tasks: Vec<RecurringTaskConfig>, dynamic_tas
 
         let wait_cap = if dynamic_tasks_enabled { polling_interval } else { Duration::from_secs(60) };
         let wait = earliest.map(|t| duration_until(crate::now(), t).min(wait_cap)).unwrap_or(wait_cap);
-        let mut waited = Duration::ZERO;
-        while waited < wait && !stopping.load(Ordering::Acquire) {
-            let step = sleep_slice.min(wait - waited);
-            std::thread::sleep(step);
-            waited += step;
+        if stopping.wait_timeout(wait) {
+            break;
         }
     }
 }
