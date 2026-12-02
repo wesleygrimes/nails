@@ -40,6 +40,7 @@ fn lock_and_reset() -> std::sync::MutexGuard<'static, ()> {
             )
         })
         .unwrap();
+        let _ = work_off();
         tmp
     });
     // Ensure nails_jobs exists and is empty before each test.
@@ -1148,4 +1149,87 @@ fn adapter_is_stopping_interrupts_continuation_checkpoint() {
         });
         assert_eq!(take_events(), vec!["adapter_stop:second"]);
     });
+}
+
+// ---------------------------------------------------------------------------
+// 10. JobBuilder::metadata and metadata persistence across all outcomes
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize)]
+struct MetadataJob {
+    mode: String,
+}
+
+impl Job for MetadataJob {
+    fn before_enqueue(&mut self, ctx: &mut EnqueueCtx) -> Result<Callback> {
+        let initial = ctx.metadata.get("tenant").cloned().unwrap_or_default();
+        ctx.metadata.insert("from_hook".into(), format!("seen:{initial}"));
+        Ok(Callback::Continue)
+    }
+
+    fn on_error(&self, _ctx: &JobCtx, _err: &Error) -> OnError {
+        if self.mode == "discard" { OnError::Discard } else { OnError::Fail }
+    }
+
+    fn perform(&mut self, ctx: &mut JobCtx) -> Result<()> {
+        let tenant = ctx.metadata.get("tenant").cloned().unwrap_or_default();
+        push_event(format!("meta:{}:{tenant}", self.mode));
+        ctx.metadata.insert("result_stage".into(), format!("ran:{}", self.mode));
+        match self.mode.as_str() {
+            "ok" => Ok(()),
+            "discard" => Err(Error::Other("discard me".into())),
+            "fail" => Err(Error::Other("fail me".into())),
+            _ => Ok(()),
+        }
+    }
+}
+
+#[test]
+fn metadata_persists_from_set_and_perform_across_all_terminal_outcomes() {
+    let _g = lock_and_reset();
+    clear_events();
+
+    let mut jobs = Jobs::default();
+    jobs.register::<MetadataJob>();
+    nails::jobs::install(jobs);
+
+    // 1. .set().metadata(...) flows into before_enqueue, perform, and persists on Finished/Discarded/Failed.
+    let ok_id: i64 = MetadataJob { mode: "ok".into() }.set().metadata("tenant", "acme").perform_later().unwrap().provider_job_id().unwrap().parse().unwrap();
+    let discard_id: i64 =
+        MetadataJob { mode: "discard".into() }.set().metadata("tenant", "beta").perform_later().unwrap().provider_job_id().unwrap().parse().unwrap();
+    let fail_id: i64 =
+        MetadataJob { mode: "fail".into() }.set().metadata("tenant", "gamma").perform_later().unwrap().provider_job_id().unwrap().parse().unwrap();
+
+    // 2. perform_all_later preserves .set().metadata(...) too.
+    let bulk = perform_all_later([MetadataJob { mode: "ok".into() }.set().metadata("tenant", "bulk").into_pending().unwrap()]).unwrap();
+    let bulk_id: i64 = bulk[0].provider_job_id().unwrap().parse().unwrap();
+
+    assert_eq!(work_off().unwrap(), 4);
+
+    let read_meta = |id: i64| -> std::collections::BTreeMap<String, String> {
+        let raw: String = with_connection(|c| c.query_row("SELECT metadata FROM nails_jobs WHERE id = ?", &[id.to_value()])).unwrap();
+        serde_json::from_str(&raw).unwrap()
+    };
+
+    let m_ok = read_meta(ok_id);
+    assert_eq!(m_ok.get("tenant").map(String::as_str), Some("acme"));
+    assert_eq!(m_ok.get("from_hook").map(String::as_str), Some("seen:acme"));
+    assert_eq!(m_ok.get("result_stage").map(String::as_str), Some("ran:ok"));
+
+    let m_discard = read_meta(discard_id);
+    assert_eq!(m_discard.get("tenant").map(String::as_str), Some("beta"));
+    assert_eq!(m_discard.get("result_stage").map(String::as_str), Some("ran:discard"));
+
+    let m_fail = read_meta(fail_id);
+    assert_eq!(m_fail.get("tenant").map(String::as_str), Some("gamma"));
+    assert_eq!(m_fail.get("result_stage").map(String::as_str), Some("ran:fail"));
+
+    let m_bulk = read_meta(bulk_id);
+    assert_eq!(m_bulk.get("tenant").map(String::as_str), Some("bulk"));
+    assert_eq!(m_bulk.get("result_stage").map(String::as_str), Some("ran:ok"));
+
+    // 3. .set().metadata(...).perform_now() passes metadata directly into ctx.metadata.
+    clear_events();
+    MetadataJob { mode: "ok".into() }.set().metadata("tenant", "inline").perform_now().unwrap();
+    assert_eq!(take_events(), vec!["meta:ok:inline"]);
 }

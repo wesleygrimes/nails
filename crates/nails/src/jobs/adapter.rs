@@ -69,7 +69,7 @@ impl QueueAdapter for InlineAdapter {
         loop {
             match execute_envelope(current, self.name(), None) {
                 ExecutionOutcome::Finished { .. } | ExecutionOutcome::Discarded { .. } => return Ok(None),
-                ExecutionOutcome::Failed { error } => return Err(Error::Other(error)),
+                ExecutionOutcome::Failed { error, .. } => return Err(Error::Other(error)),
                 ExecutionOutcome::Rescheduled { envelope, scheduled_at, .. } => {
                     hops += 1;
                     if hops > 100 {
@@ -557,23 +557,25 @@ fn run_claimed(claimed: Claimed, worker_stopping: Option<Arc<AtomicBool>>) -> Re
 
     let now = crate::now();
     match outcome {
-        ExecutionOutcome::Finished { scrub_arguments } => {
+        ExecutionOutcome::Finished { scrub_arguments, metadata } => {
+            let meta = serde_json::to_string(&metadata).unwrap_or_else(|_| "{}".into());
             let sql = if scrub_arguments {
-                "UPDATE nails_jobs SET finished_at = ?, attempts = attempts + 1, arguments = '{}' WHERE id = ? AND claim_generation = ?"
+                "UPDATE nails_jobs SET finished_at = ?, attempts = attempts + 1, metadata = ?, arguments = '{}' WHERE id = ? AND claim_generation = ?"
             } else {
-                "UPDATE nails_jobs SET finished_at = ?, attempts = attempts + 1 WHERE id = ? AND claim_generation = ?"
+                "UPDATE nails_jobs SET finished_at = ?, attempts = attempts + 1, metadata = ? WHERE id = ? AND claim_generation = ?"
             };
-            let updated = with_connection(|c| c.execute(sql, &[now.to_value(), id.to_value(), generation.to_value()]))?;
+            let updated = with_connection(|c| c.execute(sql, &[now.to_value(), meta.to_value(), id.to_value(), generation.to_value()]))?;
             if updated == 0 {
                 crate::log(format!("[NailsQueue] Skipped finishing job {id}: claim generation {generation} was superseded"));
             }
             Ok(None)
         }
-        ExecutionOutcome::Discarded { error } => {
+        ExecutionOutcome::Discarded { error, metadata } => {
+            let meta = serde_json::to_string(&metadata).unwrap_or_else(|_| "{}".into());
             let updated = with_connection(|c| {
                 c.execute(
-                    "UPDATE nails_jobs SET finished_at = ?, attempts = attempts + 1, last_error = ? WHERE id = ? AND claim_generation = ?",
-                    &[now.to_value(), error.to_value(), id.to_value(), generation.to_value()],
+                    "UPDATE nails_jobs SET finished_at = ?, attempts = attempts + 1, metadata = ?, last_error = ? WHERE id = ? AND claim_generation = ?",
+                    &[now.to_value(), meta.to_value(), error.to_value(), id.to_value(), generation.to_value()],
                 )
             })?;
             if updated == 0 {
@@ -622,11 +624,12 @@ fn run_claimed(claimed: Claimed, worker_stopping: Option<Arc<AtomicBool>>) -> Re
             }
             Ok(None)
         }
-        ExecutionOutcome::Failed { error } => {
+        ExecutionOutcome::Failed { error, metadata } => {
+            let meta = serde_json::to_string(&metadata).unwrap_or_else(|_| "{}".into());
             let updated = with_connection(|c| {
                 c.execute(
-                    "UPDATE nails_jobs SET failed_at = ?, attempts = attempts + 1, last_error = ? WHERE id = ? AND claim_generation = ?",
-                    &[now.to_value(), error.to_value(), id.to_value(), generation.to_value()],
+                    "UPDATE nails_jobs SET failed_at = ?, attempts = attempts + 1, metadata = ?, last_error = ? WHERE id = ? AND claim_generation = ?",
+                    &[now.to_value(), meta.to_value(), error.to_value(), id.to_value(), generation.to_value()],
                 )
             })?;
             if updated == 0 {

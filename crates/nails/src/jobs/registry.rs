@@ -53,13 +53,13 @@ type Middleware = Arc<dyn Fn(&mut JobCtx, NextPerform<'_>) -> Result<()> + Send 
 #[allow(clippy::large_enum_variant)]
 pub enum ExecutionOutcome {
     /// Completed normally (or halted via `before_perform`).
-    Finished { scrub_arguments: bool },
+    Finished { scrub_arguments: bool, metadata: BTreeMap<String, String> },
     /// Discarded via `OnError::Discard` (or `on_deserialization_error -> Discard`).
-    Discarded { error: String },
+    Discarded { error: String, metadata: BTreeMap<String, String> },
     /// Needs re-execution at `scheduled_at` (retry or continuation resume).
     Rescheduled { envelope: JobEnvelope, scheduled_at: DateTime, last_error: Option<String>, is_resume: bool },
     /// Terminal failure (`failed_at` should be recorded).
-    Failed { error: String },
+    Failed { error: String, metadata: BTreeMap<String, String> },
 }
 
 struct RegisteredJob {
@@ -183,7 +183,13 @@ fn resolve_priority(explicit: Option<i32>, job_priority: Option<i32>, default_pr
 }
 
 /// Enqueues a single job with optional `.set(...)` overrides.
-pub(crate) fn enqueue_job<J: Job>(job: J, queue: Option<String>, priority: Option<i32>, scheduled_at: Option<DateTime>) -> Result<EnqueuedJob> {
+pub(crate) fn enqueue_job<J: Job>(
+    job: J,
+    queue: Option<String>,
+    priority: Option<i32>,
+    scheduled_at: Option<DateTime>,
+    metadata: BTreeMap<String, String>,
+) -> Result<EnqueuedJob> {
     let registry = current_registry();
     let adapter = registry.active_adapter();
     let queue_name = registry.qualified_queue(queue.as_deref().unwrap_or_else(|| job.queue()));
@@ -201,13 +207,13 @@ pub(crate) fn enqueue_job<J: Job>(job: J, queue: Option<String>, priority: Optio
         let deferred_job_id = job_id;
         let deferred_queue = queue_name;
         crate::record::after_commit(move || {
-            let _ = enqueue_now(job, deferred_job_id, deferred_queue, priority, scheduled_at, adapter)?;
+            let _ = enqueue_now(job, deferred_job_id, deferred_queue, priority, scheduled_at, metadata, adapter)?;
             Ok(())
         })?;
         return Ok(result);
     }
 
-    enqueue_now(job, job_id, queue_name, priority, scheduled_at, adapter)
+    enqueue_now(job, job_id, queue_name, priority, scheduled_at, metadata, adapter)
 }
 
 fn enqueue_now<J: Job>(
@@ -216,17 +222,10 @@ fn enqueue_now<J: Job>(
     queue_name: String,
     priority: i32,
     scheduled_at: Option<DateTime>,
+    metadata: BTreeMap<String, String>,
     adapter: Arc<dyn QueueAdapter>,
 ) -> Result<EnqueuedJob> {
-    let mut ctx = EnqueueCtx {
-        job_id: job_id.clone(),
-        job_class: J::name(),
-        queue_name: queue_name.clone(),
-        priority,
-        scheduled_at,
-        metadata: BTreeMap::new(),
-        status: None,
-    };
+    let mut ctx = EnqueueCtx { job_id: job_id.clone(), job_class: J::name(), queue_name: queue_name.clone(), priority, scheduled_at, metadata, status: None };
 
     if job.before_enqueue(&mut ctx)? == Callback::Halt {
         ctx.status = Some(EnqueueStatus::Halted);
@@ -353,7 +352,7 @@ pub fn perform_all_later(jobs: impl IntoIterator<Item = PendingJob>) -> Result<V
 /// Runs a job inline without touching any queue adapter (`Job.perform_now`).
 /// Retries and continuation resumptions are rescheduled through the active
 /// adapter, matching Rails' `perform_now` + `retry_job`.
-pub(crate) fn perform_now_typed<J: Job>(job: J, queue: Option<String>, priority: Option<i32>) -> Result<()> {
+pub(crate) fn perform_now_typed<J: Job>(job: J, queue: Option<String>, priority: Option<i32>, metadata: BTreeMap<String, String>) -> Result<()> {
     let registry = current_registry();
     let queue_name = registry.qualified_queue(queue.as_deref().unwrap_or_else(|| job.queue()));
     let priority = resolve_priority(priority, job.priority(), registry.configured_default_priority());
@@ -372,7 +371,7 @@ pub(crate) fn perform_now_typed<J: Job>(job: J, queue: Option<String>, priority:
         scheduled_at: None,
         continuation: None,
         resumptions: 0,
-        metadata: BTreeMap::new(),
+        metadata,
     };
 
     let ctx = JobCtx::from_envelope(&envelope, "Inline", None);
@@ -383,7 +382,7 @@ pub(crate) fn perform_now_typed<J: Job>(job: J, queue: Option<String>, priority:
             registry.active_adapter().enqueue_at(&envelope, scheduled_at)?;
             Ok(())
         }
-        ExecutionOutcome::Failed { error } => Err(err.unwrap_or_else(|| Error::Other(error))),
+        ExecutionOutcome::Failed { error, .. } => Err(err.unwrap_or_else(|| Error::Other(error))),
     }
 }
 
@@ -394,7 +393,7 @@ pub fn execute_envelope(envelope: JobEnvelope, adapter_name: &'static str, stopp
     let Some(entry) = registry.handlers.get(envelope.job_class.as_str()) else {
         let err = Error::Job(JobError::UnknownJobClass(format!("uninitialized constant {} (register it in app/jobs/mod.rs)", envelope.job_class)));
         crate::log(format!("[ActiveJob] [{}] [{}] Error performing {}: {} ({err})", envelope.job_class, envelope.job_id, envelope.job_class, err.class_name()));
-        return ExecutionOutcome::Failed { error: err.to_string() };
+        return ExecutionOutcome::Failed { error: err.to_string(), metadata: envelope.metadata };
     };
     if envelope.reclaims > entry.max_reclaims {
         let msg = "the worker running this job stopped before it finished".to_string();
@@ -402,7 +401,7 @@ pub fn execute_envelope(envelope: JobEnvelope, adapter_name: &'static str, stopp
             "[ActiveJob] [{}] [{}] Error performing {} (Job ID: {}) from {}({}): {msg} (reclaims {} exceeded max {})",
             envelope.job_class, envelope.job_id, envelope.job_class, envelope.job_id, adapter_name, envelope.queue_name, envelope.reclaims, entry.max_reclaims
         ));
-        return ExecutionOutcome::Failed { error: msg };
+        return ExecutionOutcome::Failed { error: msg, metadata: envelope.metadata };
     }
     (entry.run)(envelope, adapter_name, stopping, &registry.middleware)
 }
@@ -427,7 +426,7 @@ fn execute_typed<J: Job>(mut envelope: JobEnvelope, adapter_name: &'static str, 
             return match policy {
                 Ok(OnError::Discard) => {
                     crate::log(format!("{tag} Discarded {name} (Job ID: {}) due to a {} ({err}).", envelope.job_id, err.class_name()));
-                    ExecutionOutcome::Discarded { error: err.to_string() }
+                    ExecutionOutcome::Discarded { error: err.to_string(), metadata: ctx.metadata }
                 }
                 Ok(OnError::Retry(retry)) => {
                     schedule_retry::<J>(envelope, original_arguments, original_continuation, &mut ctx, retry, &err, &tag, started, adapter_name, None)
@@ -440,7 +439,7 @@ fn execute_typed<J: Job>(mut envelope: JobEnvelope, adapter_name: &'static str, 
                         ms(started),
                         err.class_name()
                     ));
-                    ExecutionOutcome::Failed { error: err.to_string() }
+                    ExecutionOutcome::Failed { error: err.to_string(), metadata: ctx.metadata }
                 }
                 Err(panic) => {
                     let msg = panic_message(panic);
@@ -450,7 +449,7 @@ fn execute_typed<J: Job>(mut envelope: JobEnvelope, adapter_name: &'static str, 
                         envelope.queue_name,
                         ms(started)
                     ));
-                    ExecutionOutcome::Failed { error: msg }
+                    ExecutionOutcome::Failed { error: msg, metadata: ctx.metadata }
                 }
             };
         }
@@ -462,7 +461,7 @@ fn execute_typed<J: Job>(mut envelope: JobEnvelope, adapter_name: &'static str, 
                 envelope.queue_name,
                 ms(started)
             ));
-            return ExecutionOutcome::Failed { error: msg };
+            return ExecutionOutcome::Failed { error: msg, metadata: ctx.metadata };
         }
     };
 
@@ -497,7 +496,7 @@ fn execute_job_instance<J: Job>(
     match run {
         Ok(Ok(Callback::Continue)) => {
             crate::log(format!("{tag} Performed {name} (Job ID: {}) from {adapter_name}({}) in {:.1}ms", envelope.job_id, envelope.queue_name, ms(started)));
-            (ExecutionOutcome::Finished { scrub_arguments }, None)
+            (ExecutionOutcome::Finished { scrub_arguments, metadata: ctx.metadata }, None)
         }
         Ok(Ok(Callback::Halt)) => {
             crate::log(format!(
@@ -506,7 +505,7 @@ fn execute_job_instance<J: Job>(
                 envelope.queue_name,
                 ms(started)
             ));
-            (ExecutionOutcome::Finished { scrub_arguments }, None)
+            (ExecutionOutcome::Finished { scrub_arguments, metadata: ctx.metadata }, None)
         }
         Ok(Err(err)) => {
             let cont_cfg = J::continuation_config();
@@ -518,7 +517,7 @@ fn execute_job_instance<J: Job>(
                     if let Err(panic) = catch_unwind(AssertUnwindSafe(|| job.after_discard(&ctx, &err))) {
                         let msg = panic_message(panic);
                         crate::log(format!("{tag} Error in after_discard for {name}: {msg}"));
-                        return (ExecutionOutcome::Failed { error: msg.clone() }, Some(Error::Other(msg)));
+                        return (ExecutionOutcome::Failed { error: msg.clone(), metadata: ctx.metadata }, Some(Error::Other(msg)));
                     }
                     crate::log(format!(
                         "{tag} Error performing {name} (Job ID: {}) from {adapter_name}({}) in {:.1}ms: {} ({err})",
@@ -527,7 +526,7 @@ fn execute_job_instance<J: Job>(
                         ms(started),
                         err.class_name()
                     ));
-                    return (ExecutionOutcome::Failed { error: err.to_string() }, Some(err));
+                    return (ExecutionOutcome::Failed { error: err.to_string(), metadata: ctx.metadata }, Some(err));
                 }
                 _ => {
                     if cont_cfg.resume_errors_after_advancing && ctx.continuation.is_advanced() {
@@ -541,7 +540,7 @@ fn execute_job_instance<J: Job>(
                 Err(panic) => {
                     let msg = panic_message(panic);
                     crate::log(format!("{tag} Error in on_error for {name}: {msg}"));
-                    return (ExecutionOutcome::Failed { error: msg.clone() }, Some(Error::Other(msg)));
+                    return (ExecutionOutcome::Failed { error: msg.clone(), metadata: ctx.metadata }, Some(Error::Other(msg)));
                 }
             };
 
@@ -551,9 +550,9 @@ fn execute_job_instance<J: Job>(
                     if let Err(panic) = catch_unwind(AssertUnwindSafe(|| job.after_discard(&ctx, &err))) {
                         let msg = panic_message(panic);
                         crate::log(format!("{tag} Error in after_discard for {name}: {msg}"));
-                        return (ExecutionOutcome::Failed { error: msg.clone() }, Some(Error::Other(msg)));
+                        return (ExecutionOutcome::Failed { error: msg.clone(), metadata: ctx.metadata }, Some(Error::Other(msg)));
                     }
-                    (ExecutionOutcome::Discarded { error: err.to_string() }, None)
+                    (ExecutionOutcome::Discarded { error: err.to_string(), metadata: ctx.metadata }, None)
                 }
                 OnError::Retry(retry) => {
                     // Keep BOTH original_arguments and original_continuation consistent on plain error retry.
@@ -566,7 +565,7 @@ fn execute_job_instance<J: Job>(
                     if let Err(panic) = catch_unwind(AssertUnwindSafe(|| job.after_discard(&ctx, &err))) {
                         let msg = panic_message(panic);
                         crate::log(format!("{tag} Error in after_discard for {name}: {msg}"));
-                        return (ExecutionOutcome::Failed { error: msg.clone() }, Some(Error::Other(msg)));
+                        return (ExecutionOutcome::Failed { error: msg.clone(), metadata: ctx.metadata }, Some(Error::Other(msg)));
                     }
                     crate::log(format!(
                         "{tag} Error performing {name} (Job ID: {}) from {adapter_name}({}) in {:.1}ms: {} ({err})",
@@ -575,7 +574,7 @@ fn execute_job_instance<J: Job>(
                         ms(started),
                         err.class_name()
                     ));
-                    (ExecutionOutcome::Failed { error: err.to_string() }, Some(err))
+                    (ExecutionOutcome::Failed { error: err.to_string(), metadata: ctx.metadata }, Some(err))
                 }
             }
         }
@@ -588,7 +587,7 @@ fn execute_job_instance<J: Job>(
                 envelope.queue_name,
                 ms(started)
             ));
-            (ExecutionOutcome::Failed { error: msg.clone() }, Some(Error::Other(msg)))
+            (ExecutionOutcome::Failed { error: msg.clone(), metadata: ctx.metadata }, Some(Error::Other(msg)))
         }
     }
 }
@@ -611,7 +610,7 @@ fn schedule_continuation_resume<J: Job>(
         if let Err(panic) = catch_unwind(AssertUnwindSafe(|| job.after_discard(ctx, &limit_err))) {
             let msg = panic_message(panic);
             crate::log(format!("{tag} Error in after_discard for {}: {msg}", envelope.job_class));
-            return (ExecutionOutcome::Failed { error: msg.clone() }, Some(Error::Other(msg)));
+            return (ExecutionOutcome::Failed { error: msg.clone(), metadata: ctx.metadata.clone() }, Some(Error::Other(msg)));
         }
         crate::log(format!(
             "{tag} Error performing {} (Job ID: {}) from {adapter_name}({}) in {:.1}ms: {} ({limit_err})",
@@ -621,7 +620,7 @@ fn schedule_continuation_resume<J: Job>(
             ms(started),
             limit_err.class_name()
         ));
-        return (ExecutionOutcome::Failed { error: limit_err.to_string() }, Some(limit_err));
+        return (ExecutionOutcome::Failed { error: limit_err.to_string(), metadata: ctx.metadata.clone() }, Some(limit_err));
     }
 
     // Persist mutated `&mut self` fields cleanly on continuation checkpoint/resume (replaces ActiveJob::Attributes).
@@ -629,11 +628,11 @@ fn schedule_continuation_resume<J: Job>(
         Ok(Ok(v)) => v,
         Ok(Err(e)) => {
             let msg = format!("could not serialize {} on continuation resume: {e}", envelope.job_class);
-            return (ExecutionOutcome::Failed { error: msg.clone() }, Some(Error::Job(JobError::Serialization(msg))));
+            return (ExecutionOutcome::Failed { error: msg.clone(), metadata: ctx.metadata.clone() }, Some(Error::Job(JobError::Serialization(msg))));
         }
         Err(panic) => {
             let msg = panic_message(panic);
-            return (ExecutionOutcome::Failed { error: msg.clone() }, Some(Error::Other(msg)));
+            return (ExecutionOutcome::Failed { error: msg.clone(), metadata: ctx.metadata.clone() }, Some(Error::Other(msg)));
         }
     };
 
@@ -690,7 +689,7 @@ fn schedule_retry<J: Job>(
         {
             let msg = panic_message(panic);
             crate::log(format!("{tag} Error in after_discard for {}: {msg}", envelope.job_class));
-            return ExecutionOutcome::Failed { error: msg };
+            return ExecutionOutcome::Failed { error: msg, metadata: ctx.metadata.clone() };
         }
         crate::log(format!(
             "{tag} Error performing {} (Job ID: {}) from {adapter_name}({}) in {:.1}ms: {} ({err})",
@@ -700,7 +699,7 @@ fn schedule_retry<J: Job>(
             ms(started),
             err.class_name()
         ));
-        return ExecutionOutcome::Failed { error: err.to_string() };
+        return ExecutionOutcome::Failed { error: err.to_string(), metadata: ctx.metadata.clone() };
     }
 
     let delay = retry.wait.compute(bucket_count);

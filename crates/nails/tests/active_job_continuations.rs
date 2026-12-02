@@ -621,7 +621,7 @@ fn resume_errors_after_advancing_true_resumes_once_then_fails_if_no_progress() {
         other => panic!("expected first error after advance to resume, got {other:?}"),
     };
     match execute_envelope(env2, "Test", None) {
-        ExecutionOutcome::Failed { error } => assert_eq!(error, "persistent error at 2"),
+        ExecutionOutcome::Failed { error, .. } => assert_eq!(error, "persistent error at 2"),
         other => panic!("expected Failed when no progress on second attempt, got {other:?}"),
     }
     assert_eq!(discards(run2).len(), 1);
@@ -661,7 +661,7 @@ fn resume_errors_after_advancing_false_routes_to_on_error_and_fails() {
     let run = next_run();
     let env = make_envelope(&NoResumeOnErrorJob { run, discard_error: false });
     match execute_envelope(env, "Test", None) {
-        ExecutionOutcome::Failed { error } => assert_eq!(error, "boom"),
+        ExecutionOutcome::Failed { error, .. } => assert_eq!(error, "boom"),
         other => panic!("expected Failed, got {other:?}"),
     }
     assert_eq!(discards(run).len(), 1);
@@ -669,7 +669,7 @@ fn resume_errors_after_advancing_false_routes_to_on_error_and_fails() {
     let run2 = next_run();
     let env = make_envelope(&NoResumeOnErrorJob { run: run2, discard_error: true });
     match execute_envelope(env, "Test", None) {
-        ExecutionOutcome::Discarded { error } => assert_eq!(error, "boom"),
+        ExecutionOutcome::Discarded { error, .. } => assert_eq!(error, "boom"),
         other => panic!("expected Discarded via on_error, got {other:?}"),
     }
     assert_eq!(discards(run2).len(), 1);
@@ -741,7 +741,7 @@ fn max_resumptions_enforced_with_resume_limit_error_and_after_discard() {
 
     // Resumption 3 (resumptions 2 >= 2 -> ResumeLimitError + after_discard)
     match execute_envelope(env3, "Test", Some(stop_during_step("iterate", serde_json::json!(3), "stopping"))) {
-        ExecutionOutcome::Failed { error } => assert_eq!(error, "Job was resumed a maximum of 2 times"),
+        ExecutionOutcome::Failed { error, .. } => assert_eq!(error, "Job was resumed a maximum of 2 times"),
         other => panic!("expected Failed with ResumeLimit, got {other:?}"),
     }
     assert_eq!(discards(run), vec!["ActiveJob::Continuation::ResumeLimitError: Job was resumed a maximum of 2 times"]);
@@ -815,7 +815,7 @@ fn open_transaction_guard_fails_immediately_before_stopping_and_never_resumes() 
         Some("stopping".into())
     });
     match execute_envelope(make_envelope(&TxCheckpointJob { run: run1 }), "Test", Some(spy_stop)) {
-        ExecutionOutcome::Failed { error } => assert_eq!(error, "Cannot checkpoint job with open transactions"),
+        ExecutionOutcome::Failed { error, .. } => assert_eq!(error, "Cannot checkpoint job with open transactions"),
         other => panic!("expected Checkpoint failure, got {other:?}"),
     }
     assert!(!stop_called.load(Ordering::SeqCst), "open-transaction guard must run BEFORE stopping signal");
@@ -824,7 +824,7 @@ fn open_transaction_guard_fails_immediately_before_stopping_and_never_resumes() 
     // 2. step.advance() inside nails::transaction after earlier progress (must NOT auto-resume!)
     let run2 = next_run();
     match execute_envelope(make_envelope(&TxAdvanceJob { run: run2 }), "Test", None) {
-        ExecutionOutcome::Failed { error } => assert_eq!(error, "Cannot checkpoint job with open transactions"),
+        ExecutionOutcome::Failed { error, .. } => assert_eq!(error, "Cannot checkpoint job with open transactions"),
         other => panic!("expected Checkpoint failure without auto-resume, got {other:?}"),
     }
     assert_eq!(discards(run2), vec!["ActiveJob::Continuation::CheckpointError: Cannot checkpoint job with open transactions"]);
@@ -832,7 +832,7 @@ fn open_transaction_guard_fails_immediately_before_stopping_and_never_resumes() 
     // 3. Auto-checkpoint before second step inside nails::transaction
     let run3 = next_run();
     match execute_envelope(make_envelope(&TxBetweenStepsJob { run: run3 }), "Test", None) {
-        ExecutionOutcome::Failed { error } => assert_eq!(error, "Cannot checkpoint job with open transactions"),
+        ExecutionOutcome::Failed { error, .. } => assert_eq!(error, "Cannot checkpoint job with open transactions"),
         other => panic!("expected Checkpoint failure between steps, got {other:?}"),
     }
     assert_eq!(discards(run3), vec!["ActiveJob::Continuation::CheckpointError: Cannot checkpoint job with open transactions"]);
@@ -914,7 +914,7 @@ fn step_validations_fail_with_invalid_step_and_never_auto_resume() {
     // 1. Duplicate step name (note step 1 already completed so `advanced == true`, must still NOT auto-resume)
     let run1 = next_run();
     match execute_envelope(make_envelope(&DuplicateStepJob { run: run1 }), "Test", None) {
-        ExecutionOutcome::Failed { error } => assert_eq!(error, "Step 'duplicate' has already been encountered"),
+        ExecutionOutcome::Failed { error, .. } => assert_eq!(error, "Step 'duplicate' has already been encountered"),
         other => panic!("expected InvalidStep failure, got {other:?}"),
     }
     assert_eq!(discards(run1), vec!["ActiveJob::Continuation::InvalidStepError: Step 'duplicate' has already been encountered"]);
@@ -926,7 +926,7 @@ fn step_validations_fail_with_invalid_step_and_never_auto_resume() {
         other => panic!("expected Rescheduled after step_three, got {other:?}"),
     };
     match execute_envelope(env2, "Test", None) {
-        ExecutionOutcome::Failed { error } => assert_eq!(error, "Step 'step_two_and_a_half' found, expected to see 'step_three'"),
+        ExecutionOutcome::Failed { error, .. } => assert_eq!(error, "Step 'step_two_and_a_half' found, expected to see 'step_three'"),
         other => panic!("expected InvalidStep failure for changed order, got {other:?}"),
     }
     assert_eq!(discards(run2), vec!["ActiveJob::Continuation::InvalidStepError: Step 'step_two_and_a_half' found, expected to see 'step_three'"]);
@@ -940,7 +940,7 @@ fn step_validations_fail_with_invalid_step_and_never_auto_resume() {
             other => panic!("expected Rescheduled during iterating, got {other:?}"),
         };
     match execute_envelope(env3, "Test", None) {
-        ExecutionOutcome::Failed { error } => assert_eq!(error, "Step 'unexpected' found, expected to resume from 'iterating'"),
+        ExecutionOutcome::Failed { error, .. } => assert_eq!(error, "Step 'unexpected' found, expected to resume from 'iterating'"),
         other => panic!("expected InvalidStep failure for wrong resume step, got {other:?}"),
     }
     assert_eq!(discards(run3), vec!["ActiveJob::Continuation::InvalidStepError: Step 'unexpected' found, expected to resume from 'iterating'"]);
@@ -977,7 +977,7 @@ fn corrupted_persisted_cursor_returns_deserialization_error_cleanly() {
     env.continuation = Some(ContinuationState { completed: vec![], current: Some(("scan".into(), serde_json::json!("not-an-integer"))) });
 
     match execute_envelope(env, "Test", None) {
-        ExecutionOutcome::Discarded { error } => assert!(error.contains("could not deserialize cursor for step 'scan'"), "{error}"),
+        ExecutionOutcome::Discarded { error, .. } => assert!(error.contains("could not deserialize cursor for step 'scan'"), "{error}"),
         other => panic!("expected clean Deserialization discard, got {other:?}"),
     }
     assert_eq!(discards(run).len(), 1);
@@ -1177,7 +1177,7 @@ fn pre_step_interrupt_counts_toward_max_resumptions() {
 
     // Attempt 3 -> resumptions becomes 2 >= max_resumptions(2) -> ResumeLimitError
     match execute_envelope(env3, "Test", None) {
-        ExecutionOutcome::Failed { error } => assert_eq!(error, "Job was resumed a maximum of 2 times"),
+        ExecutionOutcome::Failed { error, .. } => assert_eq!(error, "Job was resumed a maximum of 2 times"),
         other => panic!("expected Failed with ResumeLimitError, got {other:?}"),
     }
     assert_eq!(events(run), vec!["pre_step:resumptions=0", "pre_step:resumptions=1", "pre_step:resumptions=2"]);

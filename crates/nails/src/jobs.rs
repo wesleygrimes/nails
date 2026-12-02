@@ -148,7 +148,7 @@ pub trait Job: Serialize + DeserializeOwned + 'static {
     where
         Self: Sized,
     {
-        JobBuilder { job: self, queue: None, priority: None, scheduled_at: None }
+        JobBuilder { job: self, queue: None, priority: None, scheduled_at: None, metadata: BTreeMap::new() }
     }
 
     /// Converts this job into a type-erased [`PendingJob`] for [`perform_all_later`].
@@ -164,7 +164,7 @@ pub trait Job: Serialize + DeserializeOwned + 'static {
     where
         Self: Sized,
     {
-        registry::enqueue_job(self, None, None, None)
+        registry::enqueue_job(self, None, None, None, BTreeMap::new())
     }
 
     /// Runs the job inline, with callbacks, middleware, and job logging.
@@ -172,7 +172,7 @@ pub trait Job: Serialize + DeserializeOwned + 'static {
     where
         Self: Sized,
     {
-        registry::perform_now_typed(self, None, None)
+        registry::perform_now_typed(self, None, None, BTreeMap::new())
     }
 }
 
@@ -182,6 +182,7 @@ pub struct JobBuilder<J: Job> {
     queue: Option<String>,
     priority: Option<i32>,
     scheduled_at: Option<DateTime>,
+    metadata: BTreeMap<String, String>,
 }
 
 impl<J: Job> JobBuilder<J> {
@@ -206,12 +207,18 @@ impl<J: Job> JobBuilder<J> {
         self
     }
 
+    /// Attaches a persisted key-value entry to the job's metadata bag (`JobCtx::metadata`).
+    pub fn metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.metadata.insert(key.into(), value.into());
+        self
+    }
+
     pub fn perform_later(self) -> Result<EnqueuedJob> {
-        registry::enqueue_job(self.job, self.queue, self.priority, self.scheduled_at)
+        registry::enqueue_job(self.job, self.queue, self.priority, self.scheduled_at, self.metadata)
     }
 
     pub fn perform_now(self) -> Result<()> {
-        registry::perform_now_typed(self.job, self.queue, self.priority)
+        registry::perform_now_typed(self.job, self.queue, self.priority, self.metadata)
     }
 
     pub fn into_pending(self) -> Result<PendingJob> {
@@ -238,7 +245,7 @@ impl<J: Job> JobBuilder<J> {
                 scheduled_at: self.scheduled_at,
                 continuation: None,
                 resumptions: 0,
-                metadata: BTreeMap::new(),
+                metadata: self.metadata,
             },
         })
     }
