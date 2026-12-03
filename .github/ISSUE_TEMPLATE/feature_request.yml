@@ -1,23 +1,28 @@
 name: Feature request
-description: A Rails feature Nails is missing, or an idea for one.
+description: Suggest a feature or improvement for Nails.
 labels: [enhancement]
 body:
   - type: textarea
-    id: rails
+    id: goal
     attributes:
-      label: The Rails feature
-      description: What it is in Rails, with a link to the guide or API docs.
+      label: What are you trying to do?
+      description: Describe the result you want from Nails.
     validations:
       required: true
   - type: textarea
-    id: why
+    id: today
     attributes:
-      label: Why you need it
-      description: What you're building and where you got stuck without it.
+      label: What happens today?
+      description: Where do you get stuck, or what workaround do you use?
     validations:
       required: true
+  - type: textarea
+    id: rails
+    attributes:
+      label: Rails reference
+      description: Optional. Link to the Rails guide, API docs, or source for similar behavior.
   - type: textarea
     id: shape
     attributes:
-      label: How it might look in Nails
-      description: Optional. A sketch of the Rust API, if you have one in mind.
+      label: Rust API sketch
+      description: Optional. Show how you'd like to write this in Rust.

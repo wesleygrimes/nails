@@ -35,8 +35,12 @@ mise cli -- --help
 The first command tests that crate. The second runs the CLI from your checkout.
 Use `mise test` to test the whole workspace.
 
-For anything bigger than a small fix, open an issue first so we can agree on
-the API. The [Rails parity issues](https://github.com/wesleygrimes/nails/issues?q=is%3Aissue+is%3Aopen+label%3A%22rails+parity%22)
+Open an issue first if you propose a new or changed public API, a change to
+the shape of a generated app (such as its file layout), or a deliberate
+departure from Rails behavior. A small bug fix that restores clearly expected
+behavior can go straight to a pull request with a regression test.
+
+The [Rails parity issues](https://github.com/wesleygrimes/nails/issues?q=is%3Aissue+is%3Aopen+label%3A%22rails+parity%22)
 are the backlog.
 
 ## Before a pull request
