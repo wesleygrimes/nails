@@ -4,27 +4,86 @@
 #
 #   script/e2e.sh [--api] [-d postgresql]
 #
-# For Postgres, PGUSER and PGPASSWORD (if set) are written into the app's
+# For Postgres, PGPORT, PGUSER and PGPASSWORD (if set) are written into the app's
 # config/database.yml.
 set -euo pipefail
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$repo"
+unset DATABASE_URL DATABASE_PATH NAILS_ENV
 export NAILS_PATH="$repo/crates/nails"
+export NAILS_QUEUE_PATH="$repo/crates/nails-queue"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo/target}"
+if [[ "$CARGO_TARGET_DIR" != /* ]]; then
+  export CARGO_TARGET_DIR="$repo/$CARGO_TARGET_DIR"
+fi
 
-cargo build --quiet -p nails-cli
+cargo build --locked --quiet -p nails-cli
 nails="$CARGO_TARGET_DIR/debug/nails"
 
-work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
+work="$(mktemp -d "${TMPDIR:-/tmp}/nails_e2e_XXXXXXXXXX")"
+db_prefix="${work##*/}"
+cleanup_databases=false
+cleanup() {
+  local status=$?
+  if [[ $cleanup_databases == true ]]; then
+    dropdb --if-exists --host=localhost "${db_prefix}_development" || status=1
+    dropdb --if-exists --host=localhost "${db_prefix}_test" || status=1
+  fi
+  rm -rf "$work"
+  exit "$status"
+}
+trap cleanup EXIT
 cd "$work"
+cp "$repo/rust-toolchain.toml" .
 "$nails" new e2e_app "$@"
 cd e2e_app
 
-if [[ " $* " == *" postgresql "* ]]; then
-  if [[ -n "${PGUSER:-}" ]]; then
-    perl -0pi -e "s/  host: localhost\n/  host: localhost\n  username: $PGUSER\n  password: ${PGPASSWORD:-}\n/" config/database.yml
-  fi
+adapter=sqlite3
+api=false
+while (( $# )); do
+  case "$1" in
+    --api) api=true ;;
+    -d|--database) adapter="$2"; shift ;;
+    --database=*) adapter="${1#*=}" ;;
+  esac
+  shift
+done
+case "$adapter" in
+  postgres) adapter=postgresql ;;
+  sqlite) adapter=sqlite3 ;;
+esac
+
+if [[ "$adapter" == postgresql ]]; then
+  command -v dropdb >/dev/null || { echo "Postgres checks need dropdb on PATH" >&2; exit 1; }
+  # JSON strings are valid YAML scalars, including passwords with punctuation.
+  E2E_DB_PREFIX="$db_prefix" perl -MJSON::PP -i -pe '
+    s/^  database: e2e_app_(development|test)$/  database: $ENV{E2E_DB_PREFIX}_$1/;
+    if (/^  host: localhost$/) {
+      my $json = JSON::PP->new->allow_nonref;
+      $_ .= "  port: "     . $json->encode($ENV{PGPORT})     . "\n" if length $ENV{PGPORT};
+      $_ .= "  username: " . $json->encode($ENV{PGUSER})     . "\n" if length $ENV{PGUSER};
+      $_ .= "  password: " . $json->encode($ENV{PGPASSWORD}) . "\n" if length $ENV{PGPASSWORD};
+    }
+  ' config/database.yml
+fi
+
+E2E_DB_PREFIX="$db_prefix" EXPECTED_ADAPTER="$adapter" "$nails" runner '
+  for env in ["development", "test"] {
+      let config = nails::db::Config::load_file(std::path::Path::new("."), env)?;
+      let actual = match &config {
+          nails::db::Config::Postgres(_) => "postgresql",
+          nails::db::Config::Sqlite(_) => "sqlite3",
+      };
+      assert_eq!(std::env::var("EXPECTED_ADAPTER").unwrap(), actual, "generated {env} adapter");
+      if actual == "postgresql" {
+          let prefix = std::env::var("E2E_DB_PREFIX").unwrap();
+          assert_eq!(config.name(), format!("{prefix}_{env}"), "per-run {env} database");
+      }
+  }'
+
+if [[ "$adapter" == postgresql ]]; then
+  cleanup_databases=true
   "$nails" db:create
 fi
 
@@ -36,7 +95,7 @@ perl -pi -e 's/commentable_type: Commentable/commentable_type: Post/' test/fixtu
 "$nails" g job ProcessPost
 "$nails" g job SendDigest --queue=mailers
 "$nails" g mailer Notifier welcome
-if [[ " $* " != *" --api "* ]]; then
+if [[ "$api" == false ]]; then
   "$nails" g authentication
 fi
 "$nails" db:migrate

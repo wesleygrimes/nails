@@ -47,16 +47,20 @@ let posts = Post::where_eq("published", true).order("created_at DESC").load()?;
 
 ## Quick start
 
-You need a Rust toolchain. Install the CLI from a checkout of this repo:
+To work on Nails itself, follow the [contributor setup](CONTRIBUTING.md#setup).
+To build an app, install [Rust with rustup](https://rustup.rs/) and the C
+build tools for your platform, then install the CLI from a checkout.
 
 ```sh
 git clone https://github.com/wesleygrimes/nails
 cd nails
-cargo install --path crates/nails-cli
+cargo install --locked --path crates/nails-cli
+cd ..
 ```
 
 Generated apps depend on this checkout by path, so keep it where it is. Set
-`NAILS_PATH` to use a different copy.
+`NAILS_PATH` to the absolute path of another checkout's `crates/nails`
+directory to use that copy.
 
 Then make an app:
 
