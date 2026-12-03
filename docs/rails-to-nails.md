@@ -114,9 +114,18 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 
 | Rails | Nails |
 |---|---|
-| `CleanupJob.perform_later(post)` | `CleanupJob { post_id }.perform_later()?` |
-| `set(wait: 1.hour).perform_later` | `.perform_later_in(Duration::from_secs(3600))` |
-| Solid Queue / `bin/jobs` | `nails_jobs` SQLite table / `nails jobs` (in-server in development) |
+| `class CleanupJob < ApplicationJob; def perform(post)` | `impl Job for CleanupJob { fn perform(&mut self, ctx: &mut JobCtx) -> Result<()> }` |
+| `GlobalID` (`CleanupJob.perform_later(post)`) | `RecordRef<Post>` (`CleanupJob { post: RecordRef::of(&post)? }.perform_later()?`, `.load()?`) |
+| `set(wait: 1.hour, queue: :low, priority: 10).perform_later` | `.set().wait(Duration::from_secs(3600)).queue("low").priority(10).perform_later()?` |
+| `ActiveJob.perform_all_later(jobs)` | `nails::jobs::perform_all_later(vec![job.into_pending()?])?` |
+| `retry_on`, `discard_on`, `after_discard` | `on_error` returning `OnError::retry_polynomial(5)` or `OnError::Discard`, plus `after_discard` |
+| `ActiveJob::Continuable` (`step :a`, `step :b, start: 0`, `isolated: true`) | `ctx.step("a", \|_\| ...)`, `ctx.step_from("b", 0, \|s\| ...)`, `ctx.step_isolated("c", 0, \|s\| ...)` |
+| `limits_concurrency(key:, to:, duration:, on_conflict:)` | `Job::concurrency(&self) -> Option<ConcurrencyLimit>` (`OnConflict::Block \| Discard`, fenced semaphores) |
+| `SolidQueue::Batch` (`on_finish`, `on_success`, `on_failure`, `metadata`) | `nails_queue::Batch::builder().metadata(...).on_finish(...).enqueue(\|b\| ...)` + `Batch::for_ctx(ctx)` (`JobCtxBatchExt::batch`) + `Batch::sweep_stalled` |
+| `config/recurring.yml` (`every 5 minutes`, `every day at 3am America/Toronto`) | Same `config/recurring.yml` (`class:` or `command:` via `nails_queue::install_with` / `QueueConfig::register_command`) + `UNIQUE(task_key, run_at)` dedupe (`nails-queue`) |
+| `config/queue.yml` multi-pool workers & `SolidQueue::Queue.pause` | Same `config/queue.yml` via `nails jobs` (`nails jobs:check`, `jobs:pause`, `jobs:resume`, `jobs:retry`) + `nails_queue::Queue::pause` / `Jobs::on_terminal_failure` |
+| `config.active_job.queue_adapter` (`:solid_queue`, `:inline`, `:test`) | `QueueAdapter` (`nails_queue::DatabaseAdapter` via `nails_queue::install`, `InlineAdapter`, `TestAdapter`) via `Jobs::adapter` |
+| Solid Queue / `bin/jobs` | `nails-queue` crate (`nails_jobs` + coordination tables) / `nails jobs` (loads `config/queue.yml` & `config/recurring.yml`; in-server in development) |
 | `UserMailer.with(user:).welcome.deliver_later` | `UserMailer::welcome(&user).deliver_later()?` |
 | `config.action_mailer.default_url_options = { host:, protocol: }` | `APP_HOST` and `APP_PROTOCOL` env vars (protocol defaults to `https` when force_ssl is on) |
 | letter_opener / `ActionMailer::Base.deliveries` | `/nails/mails` in development / `nails::mailer::deliveries()` in test |
@@ -133,8 +142,10 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | `assert_select "h1", "Posts"`, `count: 2` | `t.assert_select_text("h1", "Posts")`, `t.assert_select_count("li", 2)` |
 | `assert_difference("Post.count") { }` | `assert_difference(\|\| Post::count().unwrap(), 1, \|\| { ... })` |
 | `assert_queries_count(2) { }` | `assert_queries_count(2, \|\| { ... })` |
-| `assert_enqueued_jobs`, `assert_no_enqueued_jobs`, `assert_performed_jobs`, `assert_emails`, `assert_no_emails` | same names, plus `perform_enqueued_jobs()` |
-| `assert_enqueued_with(job: CleanupJob, args: [1]) { }` | `assert_enqueued_with(\|job: &CleanupJob\| job.post_id == 1, \|\| { ... })` |
+| `assert_enqueued_jobs`, `assert_no_enqueued_jobs`, `assert_performed_jobs`, `assert_no_performed_jobs` | same names, plus `perform_enqueued_jobs()` and `JobFilter` (`only`, `except`, `queue`) |
+| `assert_enqueued_with(job: CleanupJob, args: [1]) { }`, `assert_performed_with` | `assert_enqueued_with(\|job: &CleanupJob\| job.post.id() == 1, \|\| { ... })`, `assert_performed_with` |
+| `assert_emails`, `assert_no_emails`, `assert_enqueued_emails`, `perform_enqueued_jobs` | `assert_emails`, `assert_no_emails`, `assert_enqueued_emails`, `deliver_enqueued_emails` |
+| `interrupt_job_during_step`, `interrupt_job_after_step` | same names, for testing resumable continuations |
 | `assert_changes -> { post.title }, from: "a", to: "b" { }`, `assert_no_changes` | `assert_changes(\|\| post.reload().unwrap().title, "a", "b", \|\| { ... })`, `assert_no_changes(\|\| ..., \|\| { ... })` |
 | `travel_to(time) { }`, `travel 1.day { }`, `freeze_time { }` | `travel_to(time, \|\| ...)`, `travel(Duration::from_secs(86_400), \|\| ...)`, `freeze_time(\|\| ...)` (moves `nails::now()` on the test's thread) |
 | `sign_in_as(user)` (from `g authentication`) | `sign_in_as(&mut t, &user)`, `sign_out(&mut t)` in test/test_helpers/session_test_helper.rs |

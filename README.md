@@ -121,6 +121,7 @@ blog/
 ├── test/
 │   ├── controllers/posts_controller_test.rs
 │   ├── fixtures/posts.yml
+│   ├── jobs/mod.rs
 │   ├── models/post_test.rs
 │   ├── main.rs
 │   └── test_helper.rs
@@ -141,8 +142,10 @@ blog/
   `form_with`, `content_for`, partials and JSON views.
 - **Generators:** `scaffold`, `model`, `migration`, `controller`, `job`,
   `mailer`, `script`, `system_test` and `authentication`.
-- **Jobs and mail:** `perform_later`, mailers with `deliver_later`, and a
-  mail preview at `/nails/mails` in development.
+- **Jobs and mail:** `perform_later`, retries, continuations, concurrency
+  limits, tracked batches, recurring schedules (`config/recurring.yml`),
+  multi-pool workers (`config/queue.yml`), `RecordRef`, mailers with
+  `deliver_later`, and a mail preview at `/nails/mails` in development.
 - **Testing:** fixtures, integration tests, `assert_select`, and system tests
   in headless Chrome.
 - **Databases:** SQLite by default, Postgres with `-d postgresql`.
@@ -326,7 +329,7 @@ associations, jobs, mail, testing and the CLI.
 | `resources :posts` | `r.resources::<PostsController>("posts")` |
 | `params.expect(post: [:title])` | `c.params().expect("post", &["title"])` |
 | `app/views/posts/index.html.erb` | `app/views/posts/index.html.jinja` |
-| `CleanupJob.perform_later(post)` | `CleanupJob { post_id }.perform_later()?` |
+| `CleanupJob.perform_later(post)` | `CleanupJob { post: RecordRef::of(&post)? }.perform_later()?` |
 | `bin/rails test` | `nails test` |
 | `bin/rails console` | `nails console` |
 

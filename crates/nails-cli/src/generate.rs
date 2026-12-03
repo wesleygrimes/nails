@@ -12,7 +12,7 @@ Generators:
   model      NAME [field:type ...]   Model and migration
   migration  NAME [field:type ...]   Migration (CreateXs, AddXToYs, RemoveXFromYs)
   controller NAME [action ...]       Controller, views and GET routes
-  job        NAME                    Background job (perform_later)
+  job        NAME [--queue QUEUE]    Background job (perform_later)
   mailer     NAME [action ...]       Mailer with HTML and text views
   script     NAME                    One-off script in script/ (nails runner script/NAME.rs)
   system_test NAME                   Browser test in test/system (nails test:system)
@@ -33,7 +33,7 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
         "model" => model(root, name, rest),
         "migration" => migration(root, name, rest),
         "controller" => controller(root, name, rest),
-        "job" => job(root, name),
+        "job" => job(root, name, rest),
         "mailer" => mailer(root, name, rest),
         "script" => crate::runner::generate_script(root, name),
         "system_test" => system_test(root, name),
@@ -325,6 +325,7 @@ fn ensure_test_setup(root: &Path) -> Result<(), String> {
         ("test/test_helper.rs", a::TEST_HELPER),
         ("test/models/mod.rs", a::TEST_MODELS_MOD),
         ("test/controllers/mod.rs", a::TEST_CONTROLLERS_MOD),
+        ("test/jobs/mod.rs", a::TEST_JOBS_MOD),
     ] {
         if !root.join(rel).exists() {
             create_file(root, rel, &fill(contents))?;
@@ -499,7 +500,31 @@ fn ensure_app_module(root: &Path, module: &str, mod_template: &str) -> Result<()
     append_line(root, "app/mod.rs", &format!("pub mod {module};"))
 }
 
-fn job(root: &Path, name: &str) -> Result<(), String> {
+/// Parses `--queue NAME` or `--queue=NAME` for `nails generate job`, defaulting to `"default"`.
+fn parse_job_queue(args: &[String]) -> Result<String, String> {
+    let mut queue = "default".to_string();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--queue" {
+            let value = iter.next().ok_or("Usage: nails generate job NAME [--queue QUEUE]")?;
+            if value.is_empty() || value.starts_with('-') {
+                return Err("Usage: nails generate job NAME [--queue QUEUE]".into());
+            }
+            queue = value.clone();
+        } else if let Some(value) = arg.strip_prefix("--queue=") {
+            if value.is_empty() {
+                return Err("Usage: nails generate job NAME [--queue QUEUE]".into());
+            }
+            queue = value.to_string();
+        } else {
+            return Err(format!("Unknown option '{arg}'. Usage: nails generate job NAME [--queue QUEUE]"));
+        }
+    }
+    Ok(queue)
+}
+
+fn job(root: &Path, name: &str, args: &[String]) -> Result<(), String> {
+    let queue = parse_job_queue(args)?;
     let base = cruet::to_snake_case(name.trim_end_matches("Job"));
     let class = cruet::to_pascal_case(&base);
     let file = format!("{base}_job");
@@ -513,14 +538,23 @@ fn job(root: &Path, name: &str) -> Result<(), String> {
         std::fs::write(&main_path, updated).map_err(|e| e.to_string())?;
     }
     let cargo_path = root.join("Cargo.toml");
-    let cargo = std::fs::read_to_string(&cargo_path).map_err(|e| e.to_string())?;
+    let mut cargo = std::fs::read_to_string(&cargo_path).map_err(|e| e.to_string())?;
+    let mut cargo_changed = false;
     if !cargo.contains("\nserde") {
-        let updated = cargo.replacen("[dependencies]\n", "[dependencies]\nserde = { version = \"1\", features = [\"derive\"] }\n", 1);
-        std::fs::write(&cargo_path, updated).map_err(|e| e.to_string())?;
+        cargo = cargo.replacen("[dependencies]\n", "[dependencies]\nserde = { version = \"1\", features = [\"derive\"] }\n", 1);
+        cargo_changed = true;
+    }
+    if !cargo.contains("\nnails-queue") {
+        let queue_path = crate::queue_crate_path().display().to_string();
+        cargo = cargo.replacen("[dependencies]\n", &format!("[dependencies]\nnails-queue = {{ path = \"{queue_path}\" }}\n"), 1);
+        cargo_changed = true;
+    }
+    if cargo_changed {
+        std::fs::write(&cargo_path, cargo).map_err(|e| e.to_string())?;
     }
 
     println!("      \x1b[1;32minvoke\x1b[0m  job");
-    create_file(root, &format!("app/jobs/{file}.rs"), &t::JOB.replace("__CLASS__", &class))?;
+    create_file(root, &format!("app/jobs/{file}.rs"), &t::JOB.replace("__CLASS__", &class).replace("__QUEUE__", &queue))?;
     let mod_path = root.join("app/jobs/mod.rs");
     let jobs_mod = std::fs::read_to_string(&mod_path).map_err(|e| e.to_string())?;
     let register = format!("    j.register::<{class}Job>();\n");
@@ -530,7 +564,15 @@ fn job(root: &Path, name: &str) -> Result<(), String> {
         std::fs::write(&mod_path, updated).map_err(|e| e.to_string())?;
     }
     append_line(root, "app/jobs/mod.rs", &format!("pub mod {file};"))?;
-    append_line(root, "app/jobs/mod.rs", &format!("pub use {file}::{class}Job;"))
+    append_line(root, "app/jobs/mod.rs", &format!("pub use {file}::{class}Job;"))?;
+
+    ensure_test_setup(root)?;
+    let app = crate::package_name(root)?;
+    append_line(root, "test/main.rs", "mod jobs;")?;
+    append_line(root, "test/test_helper.rs", &format!("pub use {app}::app::jobs::*;"))?;
+    println!("      \x1b[1;32minvoke\x1b[0m  test_unit");
+    create_file(root, &format!("test/jobs/{file}_test.rs"), &t::JOB_TEST.replace("__CLASS__", &class))?;
+    append_line(root, "test/jobs/mod.rs", &format!("mod {file}_test;"))
 }
 
 fn ensure_mailers(root: &Path) -> Result<(), String> {
@@ -708,4 +750,64 @@ fn authentication(root: &Path) -> Result<(), String> {
     println!("\nRequire sign-in in a controller with `fn before_action(c: &mut Ctx) -> Result<Option<Response>> {{ require_authentication(c) }}`");
     println!("(from `crate::app::controllers::authentication`), and read the signed-in user with `Current::user(c)`.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_job_queue_option() {
+        assert_eq!(parse_job_queue(&args(&[])).unwrap(), "default");
+        assert_eq!(parse_job_queue(&args(&["--queue", "urgent"])).unwrap(), "urgent");
+        assert_eq!(parse_job_queue(&args(&["--queue=urgent"])).unwrap(), "urgent");
+        assert!(parse_job_queue(&args(&["--queue"])).is_err());
+        assert!(parse_job_queue(&args(&["--queue="])).is_err());
+        assert!(parse_job_queue(&args(&["--queue", "--other"])).is_err());
+        assert!(parse_job_queue(&args(&["--unknown"])).is_err());
+    }
+
+    #[test]
+    fn generates_job_and_wires_test_on_older_app() {
+        let dir = std::env::temp_dir().join(format!("nails_cli_job_gen_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("app")).unwrap();
+        std::fs::create_dir_all(dir.join("test")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[dependencies]\nnails = { path = \"/tmp/nails\" }\n\n[[test]]\nname = \"test\"\npath = \"test/main.rs\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "pub fn application() -> nails::Application { nails::Application::new(\"demo\").routes(routes::draw) }\n")
+            .unwrap();
+        std::fs::write(dir.join("app/mod.rs"), "pub mod models;\n").unwrap();
+        std::fs::write(dir.join("test/main.rs"), "mod controllers;\nmod models;\nmod test_helper;\n").unwrap();
+        std::fs::write(dir.join("test/test_helper.rs"), "pub use demo::app::models::*;\n").unwrap();
+
+        run(&dir, &args(&["job", "Cleanup", "--queue=urgent"])).unwrap();
+
+        let job_src = std::fs::read_to_string(dir.join("app/jobs/cleanup_job.rs")).unwrap();
+        assert!(job_src.contains("fn queue(&self) -> &str"));
+        assert!(job_src.contains("\"urgent\""));
+        assert!(job_src.contains("fn perform(&mut self, _ctx: &mut JobCtx) -> Result<()>"));
+
+        let jobs_mod = std::fs::read_to_string(dir.join("app/jobs/mod.rs")).unwrap();
+        assert!(jobs_mod.contains("j.register::<CleanupJob>();"));
+        assert!(jobs_mod.contains("pub use cleanup_job::CleanupJob;"));
+
+        let job_test = std::fs::read_to_string(dir.join("test/jobs/cleanup_job_test.rs")).unwrap();
+        assert!(job_test.contains("CleanupJob {}.perform_later().unwrap()"));
+        assert!(job_test.contains("perform_enqueued_jobs()"));
+
+        assert!(std::fs::read_to_string(dir.join("test/jobs/mod.rs")).unwrap().contains("mod cleanup_job_test;"));
+        assert!(std::fs::read_to_string(dir.join("test/main.rs")).unwrap().contains("mod jobs;"));
+        assert!(std::fs::read_to_string(dir.join("test/test_helper.rs")).unwrap().contains("pub use demo::app::jobs::*;"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

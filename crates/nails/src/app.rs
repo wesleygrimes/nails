@@ -138,10 +138,13 @@ impl Application {
         self
     }
 
-    fn install_registries(&self) {
+    fn install_registries(&self, for_test: bool) {
         let mut jobs = Jobs::default();
         if let Some(register) = self.jobs {
             register(&mut jobs);
+        }
+        if for_test && !jobs.has_explicit_adapter() {
+            jobs.adapter(Arc::new(crate::jobs::TestAdapter::new()));
         }
         crate::jobs::install(jobs);
         let mut previews = crate::mailer::MailerPreviews::default();
@@ -156,6 +159,7 @@ impl Application {
     pub(crate) fn boot_for_test(self) -> Arc<AppState> {
         let root = std::env::current_dir().expect("current directory");
         crate::log_to_file(root.join("log/test.log"));
+        self.install_registries(true);
         let config = crate::db::Config::load_file(&root, "test").unwrap_or_else(|e| panic!("{e}"));
         if let crate::db::Config::Postgres(_) = config {
             // One shared database: schema and fixtures load once and are
@@ -169,7 +173,7 @@ impl Application {
         let fixtures = root.join("test/fixtures");
         crate::record::on_connect(move || {
             migration::migrate(&migrations)?;
-            crate::jobs::ensure_table()?;
+            crate::jobs::prepare_schema()?;
             crate::rate_limit::ensure_table()?;
             crate::testing::load_fixtures(&fixtures)
         });
@@ -183,6 +187,7 @@ impl Application {
     pub(crate) fn boot_for_system_test(self) -> Arc<AppState> {
         let root = std::env::current_dir().expect("current directory");
         crate::log_to_file(root.join("log/test.log"));
+        self.install_registries(true);
         let config = crate::db::Config::load_file(&root, "test").unwrap_or_else(|e| panic!("{e}"));
         if let crate::db::Config::Postgres(_) = config {
             recreate_test_database(&config, &self.migrations);
@@ -194,14 +199,13 @@ impl Application {
         }
         crate::record::establish_connection(&db);
         migration::migrate(&self.migrations)
-            .and_then(|_| crate::jobs::ensure_table())
+            .and_then(|_| crate::jobs::prepare_schema())
             .and_then(|_| crate::rate_limit::ensure_table())
             .expect("load schema into the system test database");
         self.test_state(root)
     }
 
     fn test_state(self, root: PathBuf) -> Arc<AppState> {
-        self.install_registries();
         let state = Arc::new(AppState {
             name: self.name.clone(),
             cookie_encryption_key: cookie_keys(b"test-secret").0,
@@ -228,7 +232,10 @@ impl Application {
             std::process::exit(1);
         });
         crate::record::establish(db.clone());
-        self.install_registries();
+        self.install_registries(false);
+        if serving {
+            let _ = crate::jobs::prepare_schema();
+        }
 
         let secret = if serving { secret_key_base(&root, &env) } else { vec![] };
         let (cookie_encryption_key, cookie_signing_key) = cookie_keys(&secret);
@@ -272,13 +279,14 @@ impl Application {
                 serve(state, &bind, &port);
                 Ok(())
             }
-            "jobs" => {
-                println!("=> Nails job worker started in {env} (Ctrl-C to stop)");
-                crate::jobs::work(std::time::Duration::from_secs(1));
+            cmd if cmd == "jobs" || cmd.starts_with("jobs:") => {
+                match crate::jobs::backend::active_backend().and_then(|b| b.run_command(cmd, &args, &root, &env)) {
+                    Some(res) => res,
+                    None => Err(Error::Other(format!(
+                        "command '{cmd}' requires a queue backend (add `nails-queue` and call `nails_queue::install(jobs)` in `app/jobs/mod.rs`)"
+                    ))),
+                }
             }
-            "jobs:status" => crate::jobs::status(),
-            "jobs:work_off" => crate::jobs::work_off().map(|n| println!("Performed {n} job(s)")),
-            "jobs:clear" => crate::jobs::clear_finished().map(|n| println!("Cleared {n} finished job(s)")),
             "db:migrate" => migration::migrate(&self.migrations).and_then(|_| migration::dump_schema(&root.join("db/schema.sql"))),
             "db:rollback" => {
                 let steps = step_arg(&args);
@@ -307,7 +315,7 @@ impl Application {
             }
             other => {
                 eprintln!(
-                    "Unrecognized command \"{other}\"\n\nCommands: server, jobs, jobs:status, jobs:work_off, jobs:clear, db:migrate, db:rollback, db:migrate:status, db:schema:dump, db:seed, db:create, db:prepare, db:drop, routes"
+                    "Unrecognized command \"{other}\"\n\nCommands: server, jobs, jobs:check, jobs:status, jobs:work_off, jobs:clear, jobs:retry, jobs:pause, jobs:resume, db:migrate, db:rollback, db:migrate:status, db:schema:dump, db:seed, db:create, db:prepare, db:drop, routes"
                 );
                 std::process::exit(1);
             }
@@ -327,13 +335,30 @@ fn serve(state: Arc<AppState>, bind: &str, port: &str) {
     println!("=> Nails {} application starting in {env} http://{addr}", crate::VERSION);
     println!("=> Run `nails server --help` for more startup options");
 
-    // Like SOLID_QUEUE_IN_PUMA: run a job worker inside the server in
-    // development, or anywhere NAILS_JOBS_IN_SERVER=1.
+    // Like SOLID_QUEUE_IN_PUMA: run the full job supervisor (worker pools,
+    // recurring scheduler, concurrency/batch maintenance, and heartbeats)
+    // inside the server in development, or anywhere NAILS_JOBS_IN_SERVER=1.
     let in_server = std::env::var("NAILS_JOBS_IN_SERVER").map(|v| v == "1").unwrap_or(env == "development");
-    if in_server {
-        crate::jobs::spawn_worker();
-        println!("* Job worker running in-process");
-    }
+    let supervisor = if in_server {
+        if let Some(backend) = crate::jobs::backend::active_backend() {
+            match backend.spawn_in_server(&state.root, &env) {
+                Ok(handle) => {
+                    if handle.is_some() {
+                        println!("* Job supervisor running in-process");
+                    }
+                    handle
+                }
+                Err(e) => {
+                    eprintln!("* Failed to start in-process job supervisor: {e}");
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     let pool = crate::db::Config::pool(&state.root, &env);
     println!("* Max threads: {pool}");
@@ -352,11 +377,18 @@ fn serve(state: Arc<AppState>, bind: &str, port: &str) {
         println!("* Listening on http://{addr}");
         println!("Use Ctrl-C to stop");
         let shutdown = async {
-            let _ = tokio::signal::ctrl_c().await;
-            println!("\n- Gracefully stopping, waiting for requests to finish\n- Goodbye!");
+            crate::jobs::backend::wait_for_shutdown_signal().await;
+            println!("\n- Gracefully stopping, waiting for requests to finish");
         };
         axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(shutdown).await.expect("server");
     });
+    drop(runtime);
+    // Drain HTTP first so in-flight requests finish enqueuing, then drain active jobs.
+    if let Some(supervisor) = supervisor {
+        crate::jobs::backend::spawn_second_signal_exit();
+        supervisor.shutdown();
+    }
+    println!("- Goodbye!");
 }
 
 /// The databases `db:create` and `db:drop` act on: in development, the test
@@ -379,7 +411,7 @@ fn recreate_test_database(config: &crate::db::Config, migrations: &[Migration]) 
     crate::db::drop_database(config).and_then(|_| crate::db::create_database(config)).unwrap_or_else(|e| panic!("recreating the test database: {e}"));
     crate::record::establish(config.clone());
     migration::migrate(migrations)
-        .and_then(|_| crate::jobs::ensure_table())
+        .and_then(|_| crate::jobs::prepare_schema())
         .and_then(|_| crate::rate_limit::ensure_table())
         .unwrap_or_else(|e| panic!("loading the schema: {e}"));
 }
@@ -403,7 +435,17 @@ pub(crate) fn spawn_test_server(state: Arc<AppState>) -> SocketAddr {
 }
 
 fn flag(args: &[String], names: &[&str]) -> Option<String> {
-    args.iter().position(|a| names.contains(&a.as_str())).and_then(|i| args.get(i + 1).cloned())
+    for (i, arg) in args.iter().enumerate() {
+        if names.contains(&arg.as_str()) {
+            return args.get(i + 1).cloned();
+        }
+        for name in names {
+            if let Some(rest) = arg.strip_prefix(name).and_then(|r| r.strip_prefix('=')) {
+                return Some(rest.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn step_arg(args: &[String]) -> usize {

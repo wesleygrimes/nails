@@ -201,7 +201,7 @@ impl Mail {
     }
 
     /// `.deliver_later`: renders now, delivers from a background job.
-    pub fn deliver_later(self) -> Result<i64> {
+    pub fn deliver_later(self) -> Result<crate::jobs::EnqueuedJob> {
         MailDeliveryJob { message: self.render()? }.perform_later()
     }
 }
@@ -356,11 +356,11 @@ pub struct MailDeliveryJob {
 }
 
 impl Job for MailDeliveryJob {
-    fn queue() -> &'static str {
+    fn queue(&self) -> &str {
         "mailers"
     }
 
-    fn perform(&self) -> Result<()> {
+    fn perform(&mut self, _ctx: &mut crate::jobs::JobCtx) -> Result<()> {
         self.message.deliver()
     }
 }

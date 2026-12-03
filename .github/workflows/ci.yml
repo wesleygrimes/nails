@@ -57,6 +57,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p nails --features postgres --test postgres -- --nocapture
+      - run: cargo test -p nails-queue --features postgres --test postgres -- --nocapture
 
   generated-app:
     name: generated app (${{ matrix.name }})

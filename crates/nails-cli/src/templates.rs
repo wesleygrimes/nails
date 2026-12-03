@@ -9,6 +9,7 @@ edition = "2024"
 
 [dependencies]
 nails = { path = "__NAILS_PATH__" }
+nails-queue = { path = "__NAILS_QUEUE_PATH__" }
 serde = { version = "1", features = ["derive"] }
 
 # `nails test` runs the suite in test/, like Rails' test directory.
@@ -112,6 +113,7 @@ pub fn application() -> nails::Application {
 
     pub const TEST_MAIN: &str = r##"// The test suite, run with `nails test`. Every file under test/ is a module.
 mod controllers;
+mod jobs;
 mod models;
 mod test_helper;
 "##;
@@ -119,6 +121,7 @@ mod test_helper;
     pub const TEST_HELPER: &str = r##"// Shared setup for every test, like test/test_helper.rb.
 #![allow(dead_code, unused_imports)]
 
+pub use __APP__::app::jobs::*;
 pub use __APP__::app::models::*;
 pub use nails::prelude::*;
 pub use nails::testing::*;
@@ -159,14 +162,16 @@ pub fn browser() -> SystemTest {
 
     pub const TEST_CONTROLLERS_MOD: &str = "// Controller tests are added here by `nails generate`.\n";
 
+    pub const TEST_JOBS_MOD: &str = "// Job tests are added here by `nails generate job`.\n";
+
     pub const APP_MOD: &str = "pub mod controllers;\npub mod jobs;\npub mod mailers;\npub mod models;\n";
 
     pub const JOBS_MOD: &str = r##"// Jobs are added here by `nails generate job`. Workers only run jobs
 // registered below.
 use nails::Jobs;
 
-#[allow(unused_variables)]
 pub fn register(j: &mut Jobs) {
+    nails_queue::install(j);
 }
 "##;
 
@@ -648,19 +653,26 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
 pub struct __CLASS__Job {
-    // The job's arguments, stored as JSON: `pub post_id: i64,`
+    // The job's arguments, stored as JSON: `pub post: RecordRef<Post>,`
 }
 
 impl Job for __CLASS__Job {
-    // queue_as :default
-    fn queue() -> &'static str {
-        "default"
+    // queue_as :__QUEUE__
+    fn queue(&self) -> &str {
+        "__QUEUE__"
     }
 
-    fn perform(&self) -> Result<()> {
+    fn perform(&mut self, _ctx: &mut JobCtx) -> Result<()> {
         // Do something later
         Ok(())
     }
+
+    // fn on_error(&self, _ctx: &JobCtx, err: &Error) -> OnError {
+    //     match err {
+    //         Error::RecordNotFound(_) => OnError::Discard,
+    //         _ => OnError::retry_polynomial(5),
+    //     }
+    // }
 }
 "##;
 
@@ -694,6 +706,16 @@ use crate::test_helper::*;
 //     let _db = setup();
 //     assert!(true);
 // }
+"##;
+
+    pub const JOB_TEST: &str = r##"use crate::test_helper::*;
+
+#[test]
+fn enqueues_and_performs() {
+    let _db = setup();
+    assert_enqueued_jobs(1, || __CLASS__Job {}.perform_later().unwrap());
+    assert_eq!(perform_enqueued_jobs(), 1);
+}
 "##;
 
     pub const CONTROLLER_TEST: &str = r##"use crate::test_helper::*;

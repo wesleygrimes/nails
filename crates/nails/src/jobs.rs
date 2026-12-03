@@ -1,440 +1,392 @@
-//! Active Job with a Solid Queue-style backend: jobs are rows in the
-//! `nails_jobs` table, claimed atomically by workers polling SQLite.
-//! `nails server` runs a worker thread in development; `nails jobs` runs a
-//! dedicated worker process (Rails' `bin/jobs`).
+//! Active Job with a lean [`QueueAdapter`] boundary, resumable multi-step
+//! continuations, typed retry and discard policies, per-job concurrency
+//! configuration, and an in-memory [`TestAdapter`].
+//!
+//! For a persistent SQLite/PostgreSQL queue with workers, semaphores, tracked
+//! batches, recurring schedules, and a multi-pool supervisor, install the
+//! companion `nails-queue` crate (`nails_queue::install(jobs)`).
+//!
+//! Queue backend crate authors should import SPI traits and hooks from [`backend`].
 
-use std::any::type_name;
-use std::collections::HashMap;
-use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::OnceLock;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::time::{Duration, Instant};
+mod adapter;
+mod concurrency;
+mod continuation;
+mod envelope;
+mod registry;
+mod retry;
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::marker::PhantomData;
+use std::time::Duration;
 
 use chrono::TimeDelta;
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::DateTime;
-use crate::db::{Dialect, ToValue};
 use crate::error::{Error, Result};
-use crate::record::with_connection;
+use crate::record::Model;
 
-/// A background job. Its fields are the job's arguments and are stored as
-/// JSON, so derive `Serialize` and `Deserialize`.
+pub use adapter::{InlineAdapter, QueueAdapter, TestAdapter};
+pub use concurrency::{ConcurrencyLimit, DEFAULT_CONCURRENCY_DURATION, OnConflict};
+pub use continuation::{Advanceable, ContinuationConfig, ContinuationState, Step};
+pub use envelope::{Callback, EnqueueAfterCommit, EnqueueCtx, EnqueueResult, EnqueueStatus, EnqueuedJob, JobCtx, JobEnvelope, JobError, default_job_name};
+pub use registry::{Jobs, NextPerform, Perform, active_adapter, install, perform_all_later};
+pub use retry::{Attempts, Backoff, DEFAULT_JITTER, DEFAULT_RETRY_WAIT, OnError, RetryPolicy};
+
+pub(crate) use registry::prepare_schema;
+
+/// Service Provider Interface (SPI) for queue backend crates (such as `nails-queue`).
+///
+/// Application code should import from `nails::prelude::*` or `nails::jobs::*`
+/// rather than this module.
+pub mod backend {
+    pub use super::adapter::{
+        JobBackend, QueueWatermark, ShutdownHandle, TestJobFilter, TestableQueueAdapter, block_on_shutdown_signal, spawn_second_signal_exit,
+        wait_for_shutdown_signal,
+    };
+    pub use super::envelope::{StoppingFn, TestStoppingPredicate, test_stopping_reason, uuid_v4, with_test_stopping};
+    pub use super::registry::{ExecutionOutcome, active_backend, current_registry, execute_envelope, without_after_commit_deferral};
+}
+
+/// A background job. Its struct fields are its typed arguments (serialized as JSON).
 ///
 /// ```ignore
 /// #[derive(Serialize, Deserialize)]
-/// pub struct CleanupJob { pub post_id: i64 }
+/// pub struct CleanupJob { pub post: RecordRef<Post> }
 ///
 /// impl Job for CleanupJob {
-///     fn perform(&self) -> Result<()> { Ok(()) }
+///     fn perform(&mut self, _ctx: &mut JobCtx) -> Result<()> {
+///         let post = self.post.load()?;
+///         post.destroy()
+///     }
 /// }
 ///
-/// CleanupJob { post_id: 1 }.perform_later()?;
+/// CleanupJob { post: RecordRef::of(&post)? }.perform_later()?;
 /// ```
 pub trait Job: Serialize + DeserializeOwned + 'static {
-    fn perform(&self) -> Result<()>;
+    /// Runs the job. `&mut self` allows mutating state in memory (persisted across
+    /// continuation resumptions, replacing Rails' `ActiveJob::Attributes`).
+    fn perform(&mut self, ctx: &mut JobCtx) -> Result<()>;
 
-    /// `queue_as :default`
-    fn queue() -> &'static str
+    /// Stable wire name stored in `nails_jobs.class_name` and `JobEnvelope::job_class`.
+    /// Override to rename a Rust struct without breaking in-flight rows.
+    fn name() -> &'static str
     where
         Self: Sized,
     {
+        default_job_name::<Self>()
+    }
+
+    /// `queue_as`: static or dynamic per job instance.
+    fn queue(&self) -> &str {
         "default"
     }
 
-    /// `retry_on StandardError, attempts: n`. Defaults to no retries, like Rails.
-    fn max_attempts() -> u32
+    /// `queue_with_priority`: lower numbers run first (Rails convention).
+    /// Returns `None` to inherit [`Jobs::default_priority`] (default `0`).
+    fn priority(&self) -> Option<i32> {
+        None
+    }
+
+    /// Per-job concurrency limit (`limits_concurrency(key:, to:, duration:, on_conflict:)`).
+    fn concurrency(&self) -> Option<ConcurrencyLimit> {
+        None
+    }
+
+    /// `enqueue_after_transaction_commit`: defaults to [`EnqueueAfterCommit::AdapterDefault`].
+    fn enqueue_after_transaction_commit() -> EnqueueAfterCommit
     where
         Self: Sized,
     {
-        1
+        EnqueueAfterCommit::AdapterDefault
     }
 
-    /// Runs the job inline, with the usual job logging.
-    fn perform_now(&self) -> Result<()>
+    /// Set to `false` (`self.log_arguments = false`) to suppress argument logging.
+    fn log_arguments() -> bool
     where
         Self: Sized,
     {
-        let name = job_name::<Self>();
-        crate::log(format!("[ActiveJob] [{name}] Performing {name} from Inline({}) with arguments: {}", Self::queue(), preview(name, &arguments(self)?)));
-        let started = Instant::now();
-        let result = self.perform();
-        crate::log(format!("[ActiveJob] [{name}] Performed {name} from Inline({}) in {:.1}ms", Self::queue(), ms(started)));
-        result
+        true
     }
 
-    /// Enqueues the job to run as soon as a worker is free. Returns the job id.
-    fn perform_later(&self) -> Result<i64>
+    /// Hard cap on stale-lease crash reclaims, independent of [`Job::on_error`].
+    fn max_reclaims() -> u32
     where
         Self: Sized,
     {
-        enqueue(self, crate::now())
+        2
     }
 
-    /// `set(wait: 10.minutes).perform_later`
-    fn perform_later_in(&self, wait: Duration) -> Result<i64>
+    /// Resumable continuation settings (`max_resumptions`, `resume_wait`, etc.).
+    fn continuation_config() -> ContinuationConfig
     where
         Self: Sized,
     {
-        enqueue(self, crate::now() + TimeDelta::from_std(wait).unwrap_or_default())
+        ContinuationConfig::default()
     }
 
-    /// `set(wait_until: time).perform_later`
-    fn perform_later_at(&self, at: DateTime) -> Result<i64>
+    /// Error policy (`retry_on` / `discard_on` / `rescue_from`). Defaults to failing immediately.
+    fn on_error(&self, _ctx: &JobCtx, _err: &Error) -> OnError {
+        OnError::Fail
+    }
+
+    /// Error policy when persisted JSON cannot be deserialized into `Self`.
+    fn on_deserialization_error(_ctx: &JobCtx, _err: &Error) -> OnError
     where
         Self: Sized,
     {
-        enqueue(self, at)
+        OnError::Fail
+    }
+
+    /// Runs whenever a job is discarded, exhausts retries, or fails unhandled.
+    fn after_discard(&self, _ctx: &JobCtx, _err: &Error) {}
+
+    /// Return `Ok(Callback::Halt)` to cancel enqueuing and skip `after_enqueue`.
+    fn before_enqueue(&mut self, _ctx: &mut EnqueueCtx) -> Result<Callback> {
+        Ok(Callback::Continue)
+    }
+
+    fn after_enqueue(&self, _ctx: &EnqueueCtx) {}
+
+    /// Return `Ok(Callback::Halt)` to skip `around_perform`, `perform`, and `after_perform`.
+    fn before_perform(&mut self, _ctx: &mut JobCtx) -> Result<Callback> {
+        Ok(Callback::Continue)
+    }
+
+    fn around_perform(&mut self, ctx: &mut JobCtx, next: Perform<'_, Self>) -> Result<()>
+    where
+        Self: Sized,
+    {
+        next.run(self, ctx)
+    }
+
+    fn after_perform(&self, _ctx: &JobCtx) {}
+
+    /// `Job.set(queue:, priority:, wait:, wait_until:)` builder.
+    fn set(self) -> JobBuilder<Self>
+    where
+        Self: Sized,
+    {
+        JobBuilder { job: self, queue: None, priority: None, scheduled_at: None, metadata: BTreeMap::new() }
+    }
+
+    /// Converts this job into a type-erased [`PendingJob`] for [`perform_all_later`].
+    fn into_pending(self) -> Result<PendingJob>
+    where
+        Self: Sized,
+    {
+        self.set().into_pending()
+    }
+
+    /// Enqueues the job to run as soon as a worker is free.
+    fn perform_later(self) -> Result<EnqueuedJob>
+    where
+        Self: Sized,
+    {
+        registry::enqueue_job(self, None, None, None, BTreeMap::new())
+    }
+
+    /// Runs the job inline, with callbacks, middleware, and job logging.
+    fn perform_now(self) -> Result<()>
+    where
+        Self: Sized,
+    {
+        registry::perform_now_typed(self, None, None, BTreeMap::new())
     }
 }
 
-/// `CleanupJob`, from the job's Rust type.
-pub fn job_name<J: ?Sized>() -> &'static str {
-    let full = type_name::<J>();
-    full.rsplit("::").next().unwrap_or(full)
+/// Configured job returned by [`Job::set`] (`ActiveJob::ConfiguredJob`).
+pub struct JobBuilder<J: Job> {
+    job: J,
+    queue: Option<String>,
+    priority: Option<i32>,
+    scheduled_at: Option<DateTime>,
+    metadata: BTreeMap<String, String>,
 }
 
-fn arguments<J: Serialize>(job: &J) -> Result<String> {
-    serde_json::to_string(job).map_err(|e| Error::Other(format!("could not serialize job arguments: {e}")))
-}
-
-/// Job arguments for the log, shortened like Rails' log truncation. Mail
-/// bodies can hold working reset links, so mail jobs log only the mailer and
-/// subject, as Rails logs the mailer rather than the message.
-fn preview(name: &str, args: &str) -> String {
-    let filtered = serde_json::from_str::<serde_json::Value>(args).map(|mut v| {
-        if name == "MailDeliveryJob" {
-            v = serde_json::json!({ "mailer": v["message"]["mailer"], "subject": v["message"]["subject"] });
-        }
-        crate::params::filter_json(&mut v);
-        v.to_string()
-    });
-    let args = filtered.as_deref().unwrap_or(args);
-    if args.chars().count() <= 200 { args.to_string() } else { format!("{}...", args.chars().take(200).collect::<String>()) }
-}
-
-fn ms(started: Instant) -> f64 {
-    started.elapsed().as_secs_f64() * 1000.0
-}
-
-type Handler = Box<dyn Fn(&str) -> Result<()> + Send + Sync>;
-
-/// The job classes a worker can run, registered in `app/jobs/mod.rs`.
-#[derive(Default)]
-pub struct Jobs {
-    handlers: HashMap<&'static str, (Handler, u32)>,
-}
-
-impl Jobs {
-    pub fn register<J: Job>(&mut self) -> &mut Self {
-        let handler: Handler = Box::new(|args: &str| {
-            let job: J = serde_json::from_str(args).map_err(|e| Error::Other(format!("could not deserialize {}: {e}", job_name::<J>())))?;
-            job.perform()
-        });
-        self.handlers.insert(job_name::<J>(), (handler, J::max_attempts()));
+impl<J: Job> JobBuilder<J> {
+    pub fn queue(mut self, queue: impl Into<String>) -> Self {
+        self.queue = Some(queue.into());
         self
     }
-}
 
-static REGISTRY: OnceLock<Jobs> = OnceLock::new();
-
-thread_local! {
-    // Per connection (connections are per thread): has the table been ensured?
-    static TABLE_READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Installs the job registry (plus the built-in mail delivery job). Called
-/// at boot by `Application::run`; tests call it directly.
-pub fn install(mut jobs: Jobs) {
-    jobs.register::<crate::mailer::MailDeliveryJob>();
-    let _ = REGISTRY.set(jobs);
-}
-
-pub(crate) fn ensure_table() -> Result<()> {
-    if TABLE_READY.get() {
-        return Ok(());
+    pub fn priority(mut self, priority: i32) -> Self {
+        self.priority = Some(priority);
+        self
     }
-    with_connection(|c| {
-        let (id, timestamp) = match c.dialect() {
-            Dialect::Sqlite => ("id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL", "datetime(6)"),
-            Dialect::Postgres => ("id bigserial PRIMARY KEY", "timestamp(6)"),
-        };
-        c.execute_batch(&format!(
-            "CREATE TABLE IF NOT EXISTS nails_jobs (
-                {id},
-                queue varchar NOT NULL,
-                class_name varchar NOT NULL,
-                arguments text NOT NULL,
-                attempts integer NOT NULL DEFAULT 0,
-                scheduled_at {timestamp} NOT NULL,
-                claimed_at {timestamp},
-                finished_at {timestamp},
-                failed_at {timestamp},
-                last_error text,
-                created_at {timestamp} NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS index_nails_jobs_for_polling ON nails_jobs (finished_at, failed_at, claimed_at, scheduled_at);",
-        ))?;
-        Ok(())
-    })?;
-    TABLE_READY.set(true);
-    Ok(())
+
+    pub fn wait(mut self, delay: Duration) -> Self {
+        let delta = TimeDelta::from_std(delay).unwrap_or_default();
+        self.scheduled_at = Some(crate::now() + delta);
+        self
+    }
+
+    pub fn wait_until(mut self, at: DateTime) -> Self {
+        self.scheduled_at = Some(at);
+        self
+    }
+
+    /// Attaches a persisted key-value entry to the job's metadata bag (`JobCtx::metadata`).
+    pub fn metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.metadata.insert(key.into(), value.into());
+        self
+    }
+
+    pub fn perform_later(self) -> Result<EnqueuedJob> {
+        registry::enqueue_job(self.job, self.queue, self.priority, self.scheduled_at, self.metadata)
+    }
+
+    pub fn perform_now(self) -> Result<()> {
+        registry::perform_now_typed(self.job, self.queue, self.priority, self.metadata)
+    }
+
+    pub fn into_pending(self) -> Result<PendingJob> {
+        let queue_name = self.queue.unwrap_or_else(|| self.job.queue().to_string());
+        let priority = self.priority.or_else(|| self.job.priority());
+        let mut envelope = JobEnvelope::build_for(&self.job, queue_name, priority.unwrap_or(0), self.metadata)?;
+        envelope.scheduled_at = self.scheduled_at;
+        active_adapter().capture_extensions(&mut envelope.extensions);
+        Ok(PendingJob { job_class: J::name(), after_commit: J::enqueue_after_transaction_commit(), priority, envelope })
+    }
 }
 
-fn enqueue<J: Job>(job: &J, at: DateTime) -> Result<i64> {
-    ensure_table()?;
-    let args = arguments(job)?;
-    let now = crate::now();
-    let id: i64 = with_connection(|c| {
-        c.query_row(
-            "INSERT INTO nails_jobs (queue, class_name, arguments, scheduled_at, created_at) VALUES (?, ?, ?, ?, ?) RETURNING id",
-            &[J::queue().to_value(), job_name::<J>().to_value(), args.to_value(), at.to_value(), now.to_value()],
-        )
-    })?;
-    let when = if at > now { format!(" at {}", at.format("%Y-%m-%d %H:%M:%S UTC")) } else { String::new() };
-    crate::log(format!(
-        "[ActiveJob] Enqueued {} (Job ID: {id}) to NailsQueue({}){when} with arguments: {}",
-        job_name::<J>(),
-        J::queue(),
-        preview(job_name::<J>(), &args)
-    ));
-    Ok(id)
+/// Type-erased job payload for bulk [`perform_all_later`] enqueuing.
+pub struct PendingJob {
+    pub(crate) job_class: &'static str,
+    pub(crate) after_commit: EnqueueAfterCommit,
+    pub(crate) priority: Option<i32>,
+    pub(crate) envelope: JobEnvelope,
 }
 
-struct Claimed {
+impl PendingJob {
+    /// Resolves queue prefixing and default priority against the active registry
+    /// and returns the ready-to-enqueue [`JobEnvelope`].
+    pub fn into_resolved_envelope(mut self) -> JobEnvelope {
+        let registry = registry::current_registry();
+        self.envelope.queue_name = registry.qualified_queue(&self.envelope.queue_name);
+        self.envelope.priority = self.priority.unwrap_or_else(|| registry.configured_default_priority());
+        self.envelope
+    }
+}
+
+/// Typed database record reference (`GlobalID` equivalent).
+///
+/// Serializes as `{"model": M::MODEL_NAME, "id": id}` so refactoring a field from
+/// `RecordRef<Post>` to `RecordRef<User>` fails loudly at deserialization instead
+/// of loading the wrong table. Rejects unsaved / non-positive IDs (`id <= 0`).
+pub struct RecordRef<M: Model> {
     id: i64,
-    class_name: String,
-    arguments: String,
-    attempts: u32,
-    queue: String,
-    created_at: DateTime,
+    _model: PhantomData<fn() -> M>,
 }
 
-/// How long a claim lasts before another worker may take the job, for a
-/// worker that died mid-job. `NAILS_JOB_CLAIM_TIMEOUT` (seconds) overrides
-/// the 10 minute default. A live worker renews its claim while the job runs,
-/// so only a dead worker's claim gets this old.
-fn claim_timeout() -> TimeDelta {
-    let secs = std::env::var("NAILS_JOB_CLAIM_TIMEOUT").ok().and_then(|s| s.parse::<u32>().ok()).filter(|&s| s > 0).unwrap_or(600);
-    TimeDelta::seconds(secs.into())
-}
-
-/// Renews job `id`'s claim every third of the timeout until `stop` hangs up.
-/// It runs on its own thread, so it opens its own connection, and only once
-/// the job outlasts the first interval.
-fn heartbeat(id: i64, stop: &Receiver<()>) {
-    let interval = (claim_timeout() / 3).to_std().unwrap_or(Duration::from_secs(1));
-    while stop.recv_timeout(interval) == Err(RecvTimeoutError::Timeout) {
-        if let Err(e) = with_connection(|c| c.execute("UPDATE nails_jobs SET claimed_at = ? WHERE id = ?", &[crate::now().to_value(), id.to_value()])) {
-            crate::log(format!("[NailsQueue] Could not renew the claim on job {id}: {e}"));
+impl<M: Model> RecordRef<M> {
+    pub fn new(id: i64) -> Result<Self> {
+        if id <= 0 {
+            return Err(Error::Job(JobError::Serialization(format!("Unable to reference {} with non-positive id {id}", M::MODEL_NAME))));
         }
+        Ok(Self { id, _model: PhantomData })
     }
-}
 
-/// Atomically claims the next due job, including one whose claim has timed
-/// out. One UPDATE ... RETURNING, so two workers can never take the same row.
-fn claim_next() -> Result<Option<Claimed>> {
-    ensure_table()?;
-    let now = crate::now();
-    let stale = now - claim_timeout();
-    with_connection(|c| {
-        // On Postgres, SKIP LOCKED lets workers claim different rows at
-        // once instead of queueing behind each other's locks.
-        let lock = if c.dialect() == Dialect::Postgres { " FOR UPDATE SKIP LOCKED" } else { "" };
-        let rows = c.query(
-            &format!(
-                "UPDATE nails_jobs SET claimed_at = ?, attempts = attempts + 1
-                 WHERE id = (SELECT id FROM nails_jobs
-                             WHERE finished_at IS NULL AND failed_at IS NULL AND (claimed_at IS NULL OR claimed_at <= ?) AND scheduled_at <= ?
-                             ORDER BY scheduled_at, id LIMIT 1{lock})
-                 RETURNING id, class_name, arguments, attempts, queue, created_at"
-            ),
-            &[now.to_value(), stale.to_value(), now.to_value()],
-        )?;
-        Ok(match rows.first() {
-            Some(r) => Some(Claimed {
-                id: r.get("id")?,
-                class_name: r.get("class_name")?,
-                arguments: r.get("arguments")?,
-                attempts: r.get("attempts")?,
-                queue: r.get("queue")?,
-                created_at: r.get("created_at")?,
-            }),
-            None => None,
-        })
-    })
-}
-
-fn execute(job: Claimed) -> Result<()> {
-    let registry = REGISTRY.get_or_init(|| {
-        let mut jobs = Jobs::default();
-        jobs.register::<crate::mailer::MailDeliveryJob>();
-        jobs
-    });
-    let name = job.class_name.as_str();
-    let tag = format!("[ActiveJob] [{name}] [{}]", job.id);
-    crate::log(format!(
-        "{tag} Performing {name} (Job ID: {}) from NailsQueue({}) enqueued at {} with arguments: {}",
-        job.id,
-        job.queue,
-        job.created_at.format("%Y-%m-%dT%H:%M:%SZ"),
-        preview(name, &job.arguments)
-    ));
-    let started = Instant::now();
-    let (outcome, max_attempts) = match registry.handlers.get(name) {
-        // Only a reclaim after a worker died can push attempts past the max.
-        Some((_, max)) if job.attempts > *max => (Err(Error::Other("the worker running this job stopped before it finished".into())), *max),
-        Some((handler, max)) => {
-            let run = std::thread::scope(|s| {
-                let (running, stop) = mpsc::channel();
-                s.spawn(move || heartbeat(job.id, &stop));
-                let run = catch_unwind(AssertUnwindSafe(|| handler(&job.arguments)));
-                drop(running);
-                run
-            });
-            (run.unwrap_or_else(|panic| Err(Error::Other(panic_message(panic)))), *max)
+    pub fn of(record: &M) -> Result<Self> {
+        if record.is_new_record() || record.id() <= 0 {
+            return Err(Error::Job(JobError::Serialization(format!(
+                "Unable to serialize unsaved {} without an id (maybe you forgot to call save?)",
+                M::MODEL_NAME
+            ))));
         }
-        None => (Err(Error::Other(format!("uninitialized constant {name} (register it in app/jobs/mod.rs)"))), 1),
-    };
-    let now = crate::now();
-    match outcome {
-        Ok(()) => {
-            // A delivered mail's rendered body, reset links included, is no longer needed.
-            let sql = if name == job_name::<crate::mailer::MailDeliveryJob>() {
-                "UPDATE nails_jobs SET finished_at = ?, arguments = '{}' WHERE id = ?"
-            } else {
-                "UPDATE nails_jobs SET finished_at = ? WHERE id = ?"
-            };
-            with_connection(|c| c.execute(sql, &[now.to_value(), job.id.to_value()]))?;
-            crate::log(format!("{tag} Performed {name} (Job ID: {}) from NailsQueue({}) in {:.1}ms", job.id, job.queue, ms(started)));
-        }
-        Err(e) if job.attempts < max_attempts => {
-            // Rails' :polynomially_longer backoff: attempts**4 + 2 seconds.
-            let wait = (job.attempts as i64).pow(4) + 2;
-            let at = now + TimeDelta::seconds(wait);
-            with_connection(|c| {
-                c.execute(
-                    "UPDATE nails_jobs SET claimed_at = NULL, scheduled_at = ?, last_error = ? WHERE id = ?",
-                    &[at.to_value(), e.to_string().to_value(), job.id.to_value()],
-                )
-            })?;
-            crate::log(format!(
-                "{tag} Retrying {name} (Job ID: {}) after {} attempts in {wait} seconds, due to a {} ({e}).",
-                job.id,
-                job.attempts,
-                e.class_name()
-            ));
-        }
-        Err(e) => {
-            with_connection(|c| {
-                c.execute("UPDATE nails_jobs SET failed_at = ?, last_error = ? WHERE id = ?", &[now.to_value(), e.to_string().to_value(), job.id.to_value()])
-            })?;
-            crate::log(format!(
-                "{tag} Error performing {name} (Job ID: {}) from NailsQueue({}) in {:.1}ms: {} ({e})",
-                job.id,
-                job.queue,
-                ms(started),
-                e.class_name()
-            ));
-        }
+        Ok(Self { id: record.id(), _model: PhantomData })
     }
-    Ok(())
-}
 
-fn panic_message(panic: Box<dyn std::any::Any + Send>) -> String {
-    let msg = panic.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| panic.downcast_ref::<String>().cloned());
-    format!("job panicked: {}", msg.unwrap_or_else(|| "unknown panic".into()))
-}
-
-/// Runs every job that is due right now and returns how many ran. Tests use
-/// this like Rails' `perform_enqueued_jobs`.
-pub fn work_off() -> Result<usize> {
-    let mut count = 0;
-    while let Some(job) = claim_next()? {
-        execute(job)?;
-        count += 1;
+    pub fn id(&self) -> i64 {
+        self.id
     }
-    Ok(count)
-}
 
-/// Deletes finished jobs older than `NAILS_CLEAR_FINISHED_JOBS_AFTER` seconds
-/// (default one day), 500 at a time so no delete holds a long lock, like
-/// Solid Queue's `clear_finished_in_batches`. Failed jobs are kept.
-pub fn clear_finished() -> Result<usize> {
-    ensure_table()?;
-    let secs = std::env::var("NAILS_CLEAR_FINISHED_JOBS_AFTER").ok().and_then(|s| s.parse::<u32>().ok()).unwrap_or(86_400);
-    let before = crate::now() - TimeDelta::seconds(secs.into());
-    let mut total = 0;
-    loop {
-        let deleted = with_connection(|c| {
-            c.execute(
-                "DELETE FROM nails_jobs WHERE id IN (SELECT id FROM nails_jobs WHERE finished_at IS NOT NULL AND finished_at < ? LIMIT 500)",
-                &[before.to_value()],
-            )
-        })?;
-        total += deleted;
-        if deleted < 500 {
-            return Ok(total);
-        }
+    pub fn load(&self) -> Result<M> {
+        M::find(self.id)
     }
-}
 
-/// The worker loop: run due jobs, then poll again after `interval`. Old
-/// finished jobs are cleared at most every five minutes.
-pub fn work(interval: Duration) -> ! {
-    let mut cleared: Option<Instant> = None;
-    loop {
-        if cleared.is_none_or(|at| at.elapsed() >= Duration::from_secs(300)) {
-            if let Err(e) = clear_finished() {
-                crate::log(format!("[NailsQueue] Could not clear finished jobs: {e}"));
-            }
-            cleared = Some(Instant::now());
+    /// Batch loads all referenced records in a single `WHERE id IN (...)` query,
+    /// preserving the caller's order and duplicates. Returns `Error::RecordNotFound`
+    /// if any referenced ID is missing.
+    pub fn load_all(refs: &[Self]) -> Result<Vec<M>> {
+        if refs.is_empty() {
+            return Ok(Vec::new());
         }
-        match work_off() {
-            Ok(0) => std::thread::sleep(interval),
-            Ok(_) => {}
-            Err(e) => {
-                crate::log(format!("[NailsQueue] Worker error: {e}"));
-                std::thread::sleep(interval);
+        let mut unique_ids: Vec<i64> = Vec::with_capacity(refs.len());
+        let mut seen = std::collections::HashSet::with_capacity(refs.len());
+        for r in refs {
+            if seen.insert(r.id) {
+                unique_ids.push(r.id);
             }
         }
+        let loaded = M::query().where_in("id", &unique_ids).load()?;
+        let by_id: HashMap<i64, M> = loaded.into_iter().map(|m| (m.id(), m)).collect();
+        let mut out = Vec::with_capacity(refs.len());
+        for r in refs {
+            let record = by_id.get(&r.id).ok_or_else(|| Error::RecordNotFound(format!("Couldn't find {} with 'id'={}", M::MODEL_NAME, r.id)))?;
+            out.push(record.clone());
+        }
+        Ok(out)
     }
 }
 
-pub(crate) fn spawn_worker() {
-    std::thread::Builder::new().name("nails-jobs".into()).spawn(|| work(Duration::from_secs(1))).expect("spawn job worker");
+impl<M: Model> fmt::Debug for RecordRef<M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "RecordRef<{}>({})", M::MODEL_NAME, self.id)
+    }
 }
 
-/// Counts by state, for `nails jobs:status`.
-pub fn status() -> Result<()> {
-    ensure_table()?;
-    let stale = crate::now() - claim_timeout();
-    let counts: Vec<(String, i64)> = with_connection(|c| {
-        c.query(
-            "SELECT CASE WHEN finished_at IS NOT NULL THEN 'finished' WHEN failed_at IS NOT NULL THEN 'failed'
-                         WHEN claimed_at <= ? THEN 'stale' WHEN claimed_at IS NOT NULL THEN 'claimed' ELSE 'pending' END AS state, COUNT(*)
-             FROM nails_jobs GROUP BY state ORDER BY state",
-            &[stale.to_value()],
-        )?
-        .iter()
-        .map(|r| Ok((r.get_index(0)?, r.get_index(1)?)))
-        .collect::<Result<Vec<_>>>()
-    })?;
-    if counts.is_empty() {
-        println!("No jobs.");
+impl<M: Model> Clone for RecordRef<M> {
+    fn clone(&self) -> Self {
+        *self
     }
-    for (state, n) in counts {
-        println!("{state:>9}  {n}");
-    }
-    Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn mail_job_preview_hides_the_body() {
-        let args = r#"{"message":{"mailer":"passwords_mailer/reset","subject":"Reset your password","html":"/passwords/abc123/edit"}}"#;
-        assert_eq!(super::preview("MailDeliveryJob", args), r#"{"mailer":"passwords_mailer/reset","subject":"Reset your password"}"#);
+impl<M: Model> Copy for RecordRef<M> {}
+
+impl<M: Model> PartialEq for RecordRef<M> {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
     }
+}
+
+impl<M: Model> Eq for RecordRef<M> {}
+
+impl<M: Model> Hash for RecordRef<M> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct RecordRefWire {
+    model: String,
+    id: i64,
+}
+
+impl<M: Model> Serialize for RecordRef<M> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        RecordRefWire { model: M::MODEL_NAME.to_string(), id: self.id }.serialize(serializer)
+    }
+}
+
+impl<'de, M: Model> Deserialize<'de> for RecordRef<M> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let wire = RecordRefWire::deserialize(deserializer)?;
+        if wire.model != M::MODEL_NAME {
+            return Err(serde::de::Error::custom(format!("expected RecordRef<{}>, got model {:?}", M::MODEL_NAME, wire.model)));
+        }
+        if wire.id <= 0 {
+            return Err(serde::de::Error::custom(format!("invalid non-positive RecordRef<{}> id {}", M::MODEL_NAME, wire.id)));
+        }
+        Ok(Self { id: wire.id, _model: PhantomData })
+    }
+}
+
+/// Wire name for a job type (`J::name()`).
+pub fn job_name<J: Job>() -> &'static str {
+    J::name()
 }
