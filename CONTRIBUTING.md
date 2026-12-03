@@ -95,6 +95,9 @@ Stop the disposable container afterward with `docker stop nails-dev-postgres`.
 | [nails-macros](crates/nails-macros/src) | The `#[nails::model]` procedural macro |
 | [nails-queue](crates/nails-queue/src) | Database-backed jobs, workers and scheduling |
 
+Start new features in the crate that owns the behavior. Consider a separate crate
+when projects need to use the feature independently or can skip a substantial dependency.
+
 ## Style
 
 - Run `mise format` to apply the formatting rules in `rustfmt.toml`.
@@ -107,7 +110,18 @@ Stop the disposable container afterward with `docker stop nails-dev-postgres`.
 ## Pull requests
 
 Keep each pull request to one change. Say why it's needed and how you tested
-it; the template asks for both. CI must pass before merge.
+it. CI must pass before merge.
+
+Write the PR title as a [Conventional Commit](https://www.conventionalcommits.org/en/v1.0.0/).
+Nails squash-merges each PR, so its title becomes the commit title used for
+release notes. Use any commit style while working on your branch.
+
+- `feat(queue): add recurring jobs` introduces a feature. The scope in parentheses is optional.
+- `fix: preserve edited migration files` describes a bug fix.
+- `feat(cli)!: rename the generate command` marks a breaking change. Explain how to upgrade in the PR body.
+
+Other accepted types are `build`, `chore`, `ci`, `docs`, `perf`, `refactor`,
+`revert`, `style`, and `test`.
 
 By contributing, you agree that your contributions are dual-licensed under
 the MIT and Apache 2.0 licenses, as described in the README.
