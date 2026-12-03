@@ -18,7 +18,7 @@ mise bootstrap
 
 Bootstrap installs the native build tools on macOS and Debian/Ubuntu, sets up
 Rust from `rust-toolchain.toml`, and builds the workspace. SQLite is bundled.
-On other Linux distributions, install a C compiler, linker, Bash and Perl
+On other Linux distributions, install a C compiler, linker and Bash
 with your system package manager before bootstrap.
 
 ## Make a change

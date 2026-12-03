@@ -8,7 +8,6 @@ command_line_tools = true
 
 [bootstrap.packages]
 "apt:build-essential" = { os = "linux" }
-"apt:perl" = { os = "linux" }
 
 [tasks.bootstrap]
 description = "Build Nails after mise provisions the machine"
