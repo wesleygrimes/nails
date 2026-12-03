@@ -47,7 +47,7 @@ let posts = Post::where_eq("published", true).order("created_at DESC").load()?;
 
 ## Quick start
 
-To work on Nails itself, follow the [contributor setup](CONTRIBUTING.md#setup).
+To work on Nails itself, follow the [mise contributor setup](CONTRIBUTING.md#setup).
 To build an app, install [Rust with rustup](https://rustup.rs/) and the C
 build tools for your platform, then install the CLI from a checkout.
 

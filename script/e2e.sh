@@ -22,22 +22,27 @@ cargo build --locked --quiet -p nails-cli
 nails="$CARGO_TARGET_DIR/debug/nails"
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/nails_e2e_XXXXXXXXXX")"
-db_prefix="${work##*/}"
+# Cargo can cache dependencies across runs. Give the generated crate its own
+# name so simultaneous runs don't reuse another app's compiled migrations.
+app_name=$(basename "$work" | tr '[:upper:]' '[:lower:]')
 cleanup_databases=false
 cleanup() {
   local status=$?
   if [[ $cleanup_databases == true ]]; then
-    dropdb --if-exists --host=localhost "${db_prefix}_development" || status=1
-    dropdb --if-exists --host=localhost "${db_prefix}_test" || status=1
+    dropdb --if-exists --host=localhost "${app_name}_development" || status=1
+    dropdb --if-exists --host=localhost "${app_name}_test" || status=1
   fi
   rm -rf "$work"
   exit "$status"
 }
 trap cleanup EXIT
+# Each app's generated runner has the same example name.
+export CARGO_BUILD_BUILD_DIR="${CARGO_BUILD_BUILD_DIR:-$CARGO_TARGET_DIR}"
+export CARGO_TARGET_DIR="$work/target"
 cd "$work"
 cp "$repo/rust-toolchain.toml" .
-"$nails" new e2e_app "$@"
-cd e2e_app
+"$nails" new "$app_name" "$@"
+cd "$app_name"
 
 adapter=sqlite3
 api=false
@@ -57,8 +62,7 @@ esac
 if [[ "$adapter" == postgresql ]]; then
   command -v dropdb >/dev/null || { echo "Postgres checks need dropdb on PATH" >&2; exit 1; }
   # JSON strings are valid YAML scalars, including passwords with punctuation.
-  E2E_DB_PREFIX="$db_prefix" perl -MJSON::PP -i -pe '
-    s/^  database: e2e_app_(development|test)$/  database: $ENV{E2E_DB_PREFIX}_$1/;
+  perl -MJSON::PP -i -pe '
     if (/^  host: localhost$/) {
       my $json = JSON::PP->new->allow_nonref;
       $_ .= "  port: "     . $json->encode($ENV{PGPORT})     . "\n" if length $ENV{PGPORT};
@@ -68,7 +72,7 @@ if [[ "$adapter" == postgresql ]]; then
   ' config/database.yml
 fi
 
-E2E_DB_PREFIX="$db_prefix" EXPECTED_ADAPTER="$adapter" "$nails" runner '
+E2E_DB_PREFIX="$app_name" EXPECTED_ADAPTER="$adapter" "$nails" runner '
   for env in ["development", "test"] {
       let config = nails::db::Config::load_file(std::path::Path::new("."), env)?;
       let actual = match &config {

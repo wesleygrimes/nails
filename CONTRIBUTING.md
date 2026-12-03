@@ -4,49 +4,50 @@ Thanks for helping. Nails aims to feel familiar to Rails developers, so the
 best changes start from "here's what Rails does" and get as close as Rust
 allows.
 
-## Before you start
-
-For anything bigger than a small fix, open an issue first so we can agree on
-the shape of the API. The [Rails parity issues](https://github.com/wesleygrimes/nails/issues?q=is%3Aissue+is%3Aopen+label%3A%22rails+parity%22)
-are the backlog.
-
 ## Setup
 
-Install [Rust with rustup](https://rustup.rs/) and a C compiler and linker
-(Xcode Command Line Tools on macOS, `build-essential` on Ubuntu). Rustup
-reads `rust-toolchain.toml` and installs stable Rust, rustfmt and Clippy on
-the first Cargo command. SQLite is bundled.
+Contributing to Nails requires [mise](https://mise.jdx.dev/getting-started.html)
+2026.11.16 or newer. From a terminal:
 
 ```sh
 git clone https://github.com/wesleygrimes/nails
 cd nails
-cargo build --locked --workspace
-cargo run --locked -p nails-cli -- --help
+mise trust
+mise bootstrap
 ```
 
-## Local checks
+Bootstrap installs the native build tools on macOS and Debian/Ubuntu, sets up
+Rust from `rust-toolchain.toml`, and builds the workspace. SQLite is bundled.
+On other Linux distributions, install a C compiler, linker, Bash and Perl
+with your system package manager before bootstrap.
 
-From the checkout, run the same formatting, Clippy and workspace tests as
-CI with this Bash script. Use `script/check lint` or `script/check test`
-to run just one part.
+## Make a change
+
+Run **`mise tasks`** to see the available commands and what each does.
+For example, to fix a CLI bug, edit `crates/nails-cli`, add a regression
+test, and run:
 
 ```sh
-script/check
+mise test nails-cli
+mise cli -- --help
 ```
 
-For generator, CLI or framework changes, run the generated-app check. It
-also needs Perl. It builds the CLI from this checkout, creates a temporary
-SQLite app, generates code, migrates the database and runs the app's tests.
+The first command tests that crate. The second runs the CLI from your checkout.
+Use `mise test` to test the whole workspace.
 
-```sh
-script/e2e.sh
-script/e2e.sh --api
-```
+For anything bigger than a small fix, open an issue first so we can agree on
+the API. The [Rails parity issues](https://github.com/wesleygrimes/nails/issues?q=is%3Aissue+is%3Aopen+label%3A%22rails+parity%22)
+are the backlog.
 
-The generated-app check compiles browser tests. To run them from a scaffolded
-app, install Chrome or Chromium and run `cargo test --test system` from the
-app directory. If you installed the CLI using the [README quick start](README.md#quick-start),
-you can also use `nails test:system`. Set `CHROME_PATH` to the browser executable if needed.
+## Before a pull request
+
+Run **`mise check`** for formatting, Clippy, and workspace tests. For framework,
+CLI, or generator changes, also run `mise e2e` and `mise e2e:api`. These build
+fresh SQLite apps against your checkout, migrate them, and run their tests.
+
+The generated-app checks compile browser tests. To execute them, install
+Chrome or Chromium and run `cargo test --test system` from a scaffolded app.
+Set `CHROME_PATH` to the browser executable if needed.
 
 ### Postgres
 
@@ -68,7 +69,7 @@ port and credentials if you use your own server.
 
 ```sh
 NAILS_TEST_DATABASE_URL=postgres://postgres:postgres@localhost:55432/nails_test \
-  cargo test --locked -p nails -p nails-queue --features postgres --test postgres
+  mise test:postgres
 ```
 
 The Postgres generated-app check creates a fresh pair of databases on
@@ -76,44 +77,23 @@ localhost for each run and removes them with `dropdb` on exit. Keep
 `dropdb` and `pg_dump` on PATH. You can reuse the same server across runs.
 
 ```sh
-PGPORT=55432 PGUSER=postgres PGPASSWORD=postgres script/e2e.sh -d postgresql
+PGPORT=55432 PGUSER=postgres PGPASSWORD=postgres mise e2e:postgres
 ```
 
 Stop the disposable container afterward with `docker stop nails-dev-postgres`.
 
 ## How the code is laid out
 
-```text
-nails/
-├── crates/
-│   ├── nails/                  # the framework
-│   │   ├── src/
-│   │   │   ├── app.rs          # Application, boot, the HTTP server, db:* commands
-│   │   │   ├── record.rs       # Active Record: Model, Relation, validations, transactions
-│   │   │   ├── assoc.rs        # associations and includes
-│   │   │   ├── db.rs           # Value, Row, Connection (SQLite and Postgres)
-│   │   │   ├── db/             # config/database.yml, the Postgres backend
-│   │   │   ├── migration.rs    # migration DSL, schema_migrations, schema dump
-│   │   │   ├── controller.rs   # Controller, Ctx, respond_to, filters
-│   │   │   ├── routing.rs      # resources and path helpers
-│   │   │   ├── view.rs         # minijinja views and helpers
-│   │   │   ├── session.rs  cookies.rs  credentials.rs  params.rs
-│   │   │   ├── jobs.rs  mailer.rs
-│   │   │   ├── testing.rs      # IntegrationTest, fixtures, assertions
-│   │   │   └── system_testing* # SystemTest and a small Chrome DevTools client
-│   │   └── tests/              # records, queries, migrations, postgres
-│   ├── nails-queue/            # database-backed jobs, scheduling and workers
-│   ├── nails-macros/           # #[nails::model]
-│   └── nails-cli/              # the `nails` command
-│       └── src/                # new, generate, dev server, runner, credentials, templates
-├── .github/                    # CI, issue and PR templates
-├── CONTRIBUTING.md
-└── README.md
-```
+| Crate | What it contains |
+| --- | --- |
+| [nails](crates/nails/src) | Framework APIs for records, queries, controllers, views, migrations and testing |
+| [nails-cli](crates/nails-cli/src) | The `nails` executable, commands, generators and templates |
+| [nails-macros](crates/nails-macros/src) | The `#[nails::model]` procedural macro |
+| [nails-queue](crates/nails-queue/src) | Database-backed jobs, workers and scheduling |
 
 ## Style
 
-- Run `cargo fmt --all` to apply the formatting rules in `rustfmt.toml`.
+- Run `mise format` to apply the formatting rules in `rustfmt.toml`.
 - Match Rails names where you can (`find_by`, `assert_redirected_to`,
   `db:migrate`), and add a row to the [Rails → Nails tables](docs/rails-to-nails.md) for
   anything new.
