@@ -95,7 +95,7 @@ often means the change isn't ready.
 
 ## 5. Create
 
-Write the body to `target/pr-body.md` and land it with
-`mise worktree:land "<title>" target/pr-body.md`, which pushes and opens or
+Write the body to `tmp/pr-body.md` and land it with
+`mise worktree:land "<title>" tmp/pr-body.md`, which pushes and opens or
 updates the PR. Report the PR URL, then follow the
 [worktree](../worktree/SKILL.md) skill from step 4.

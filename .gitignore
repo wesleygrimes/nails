@@ -1,3 +1,4 @@
 /target
 /.claude/worktrees/
 /.worktree.env
+/tmp/
