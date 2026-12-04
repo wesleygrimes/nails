@@ -28,3 +28,5 @@ directory or in Postgres.
   files under `target/`, which git ignores. Some agent sandboxes refuse long
   piped commands or writes outside the checkout.
 - If a permission check blocks a command, stop and ask. Don't work around it.
+- Follow the [style rules](CONTRIBUTING.md#style). In particular, write a
+  comment only when it explains why; never restate the code.

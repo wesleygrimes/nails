@@ -102,7 +102,8 @@ Stop the disposable container afterward with `docker stop nails-dev-postgres`.
   `db:migrate`), and add a row to the [Rails → Nails tables](docs/rails-to-nails.md) for
   anything new.
 - Keep app code synchronous, like Rails. Async stays inside the framework.
-- Comments explain why, not what.
+- Comments explain why, not what. Skip any comment that restates the next
+  line; no comment beats a weak one.
 
 ## Pull requests
 

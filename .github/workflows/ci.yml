@@ -22,7 +22,6 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      # Pushes to main always run everything.
       code: ${{ github.event_name == 'push' || steps.filter.outputs.code == 'true' }}
     steps:
       - uses: dorny/paths-filter@v4
