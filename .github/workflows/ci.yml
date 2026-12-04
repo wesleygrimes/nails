@@ -59,6 +59,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: mise lint
 
+  docs:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+        with:
+          bootstrap: true
+          bootstrap_skip: task
+      - uses: Swatinem/rust-cache@v2
+      - run: mise docs
+
   deny:
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -188,7 +201,7 @@ jobs:
   ci-passed:
     name: CI passed
     if: always()
-    needs: [changes, lint, deny, msrv, test, postgres, generated-app]
+    needs: [changes, lint, docs, deny, msrv, test, postgres, generated-app]
     runs-on: ubuntu-latest
     steps:
       - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')

@@ -2,7 +2,16 @@
 //! purpose and an expiry, which stop working once the value they're bound to
 //! changes, so a password reset link dies with the password it was sent for.
 //!
-//! ```ignore
+//! ```no_run
+//! # use std::time::Duration;
+//! # use nails::prelude::*;
+//! # #[nails::model]
+//! # #[derive(Debug, Clone, Default)]
+//! # pub struct User {
+//! #     pub id: i64,
+//! #     pub email_address: String,
+//! # }
+//! # impl Validations for User {}
 //! impl GeneratesTokenFor for User {
 //!     fn token_definition(&self, purpose: &str) -> Option<(Duration, String)> {
 //!         match purpose {
@@ -12,8 +21,11 @@
 //!     }
 //! }
 //!
+//! # fn confirm(user: User) -> nails::Result<()> {
 //! let token = user.generate_token_for("email_confirmation");
 //! let user = User::find_by_token_for("email_confirmation", &token)?;
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! A token is `{id}-{expires_at}-{signature}`. The signature is an HMAC over

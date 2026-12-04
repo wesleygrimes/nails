@@ -2,7 +2,7 @@
 //! Active Job (SQLite and PostgreSQL).
 //!
 //! Install in `app/jobs/mod.rs`:
-//! ```ignore
+//! ```
 //! pub fn register(jobs: &mut nails::Jobs) {
 //!     nails_queue::install(jobs);
 //!     // jobs.register::<SendWelcomeJob>();
@@ -10,7 +10,7 @@
 //! ```
 //!
 //! Or configure recurring commands and a default IANA timezone via [`install_with`]:
-//! ```ignore
+//! ```
 //! pub fn register(jobs: &mut nails::Jobs) {
 //!     nails_queue::install_with(jobs, |q| {
 //!         q.time_zone("America/Toronto")?;
