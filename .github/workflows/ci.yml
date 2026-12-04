@@ -29,6 +29,7 @@ jobs:
         if: github.event_name == 'pull_request'
         with:
           # A file counts as code unless it matches one of the docs patterns.
+          # Keep in step with land in script/worktree, which skips mise check for the same paths.
           predicate-quantifier: every
           filters: |
             code:

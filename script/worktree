@@ -66,7 +66,7 @@ land() {
   git merge-base --is-ancestor origin/main HEAD ||
     die "behind origin/main: run git merge origin/main, then land again"
 
-  # Matches the docs and tooling paths for which CI skips the Rust jobs.
+  # Keep in step with the code filter in .github/workflows/ci.yml.
   changed=$(git diff --name-only origin/main...HEAD)
   if grep -qEv '\.md$|^docs/|^LICENSE-|^\.all-contributorsrc$|^\.github/(ISSUE_TEMPLATE/|FUNDING\.yml$)|^\.agents/|^\.claude/|^script/(worktree|tidy)$' <<<"$changed"; then
     mise check

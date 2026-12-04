@@ -48,7 +48,7 @@ mise worktree:land "fix: preserve edited migration files" tmp/pr-body.md
 ```
 
 It refuses a dirty tree or a branch behind `origin/main`, runs `mise check`
-unless the change is Markdown only, pushes, opens or updates the PR, and
+unless the change only touches docs or agent tooling, pushes, opens or updates the PR, and
 prints its URL. Run the matching `mise e2e` task first if the change affects
 generated apps. Land again after every fix.
 
