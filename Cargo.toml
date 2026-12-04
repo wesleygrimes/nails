@@ -16,7 +16,7 @@ missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 # Would put #[must_use] on hundreds of getters and constructors without catching real bugs.
 must_use_candidate = "allow"
-# Same for builder methods that return Self; dropping one is already obvious at the call site.
+# Same for builder methods that return Self.
 return_self_not_must_use = "allow"
 # Fixing these means changing public signatures (taking &T instead of T).
 needless_pass_by_value = "allow"
@@ -38,7 +38,7 @@ assert_is_empty = "allow"
 items_after_statements = "allow"
 # Controller actions and job callbacks return Result to fit the handler signature, even when they can't fail.
 unnecessary_wraps = "allow"
-# Flags pairs like is_am/is_pm that are already clear.
+# Flags clear pairs like is_am/is_pm.
 similar_names = "allow"
 # Separate arms often name distinct cases (e.g. "ok" before the catch-all) even when the bodies match.
 match_same_arms = "allow"

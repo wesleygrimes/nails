@@ -3,6 +3,12 @@ min_version = "2026.11.16"
 [settings]
 idiomatic_version_file_enable_tools = ["rust"]
 
+# mbx caches compiled crates across checkouts and worktrees, and removes a
+# worktree's build folder after the worktree is deleted.
+[tools]
+rust = { version = "stable", mr_boxington = true }
+mr-boxington = "latest"
+
 [bootstrap.macos]
 command_line_tools = true
 
@@ -20,6 +26,10 @@ run = "cargo build --locked --workspace"
 [tasks.clean]
 description = "Remove Cargo build artifacts"
 run = "cargo clean"
+
+[tasks.tidy]
+description = "Remove this checkout's build folder and leftovers from interrupted checks"
+run = "script/tidy"
 
 [tasks.cli]
 description = "Run the nails CLI from this checkout"

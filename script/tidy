@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Removes what a work session leaves behind: this checkout's build folder,
+# temporary files from interrupted checks and their Postgres databases.
+# Other checkouts may be running checks, so recent files are left alone.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+# mbx keeps the shared compile cache, so the next build restores quickly.
+if command -v mbx >/dev/null; then
+  mbx clean
+else
+  cargo clean
+fi
+
+tmp="${TMPDIR:-/tmp}"
+find "$tmp" -maxdepth 1 -mmin +60 \
+  \( -name 'nails_e2e_*' -o -name 'nails_cli_job_gen_*' -o -name 'nails-console-*' \) \
+  -exec rm -rf {} +
+
+# A generated app's databases are named after its temporary folder, so a
+# database whose folder is gone belongs to an interrupted run.
+# script/e2e.sh lowercases the folder name, so compare lowercase names.
+if command -v psql >/dev/null && psql --host=localhost -d postgres -c '' >/dev/null 2>&1; then
+  live=$(find "$tmp" -maxdepth 1 -name 'nails_e2e_*' -exec basename {} \; | tr '[:upper:]' '[:lower:]')
+  psql --host=localhost -d postgres -Atc \
+    "select datname from pg_database where datname ~ '^nails_e2e_[a-z0-9]+_(development|test)$'" |
+    while read -r db; do
+      if ! grep -qx "${db%_*}" <<<"$live"; then
+        dropdb --if-exists --host=localhost "$db"
+      fi
+    done
+fi

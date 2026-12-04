@@ -24,12 +24,18 @@ with your system package manager before bootstrap.
 ## Make a change
 
 Run `mise test nails-cli` to test the CLI crate, or `mise test` for the whole
-workspace. Use `mise tasks` to list all development commands. To reclaim build
-space, run `mise clean`. The next build or test recompiles the workspace and
-its dependencies. If disk space is tight, use
+workspace. Use `mise tasks` to list all development commands. Builds go through
+[mbx](https://mr-boxington.jdx.dev), a compile cache shared by every checkout
+on your machine. To reclaim space, run `mise tidy`. It removes this checkout's
+build folder and leftovers from interrupted checks, and the next build restores
+compiled crates from the cache. If disk space is tight, use
 `CARGO_PROFILE_TEST_DEBUG=line-tables-only mise test` after cleaning. Test
 backtraces still show file names and line numbers, but interactive debuggers
 have less information about local variables.
+
+Keep tests lean: one focused test per behavior. Put assertions that need a
+live Postgres database in `crates/nails/tests/postgres.rs`, which CI runs
+against Postgres 16.
 
 Open an issue first if you propose a new or changed public API, a change to
 the shape of a generated app (such as its file layout), or a deliberate
@@ -96,12 +102,17 @@ Stop the disposable container afterward with `docker stop nails-dev-postgres`.
   `db:migrate`), and add a row to the [Rails → Nails tables](docs/rails-to-nails.md) for
   anything new.
 - Keep app code synchronous, like Rails. Async stays inside the framework.
-- Comments explain why, not what.
+- Comments explain why, not what. Skip any comment that restates the next
+  line; no comment beats a weak one.
 
 ## Pull requests
 
 Keep each pull request to one change. Say why it's needed and how you verified
 it. CI must pass before merge.
+
+To bring in changes from `main`, merge `origin/main` into your branch. Don't
+rebase or force-push a branch that has an open pull request, because that
+rewrites history reviewers have already seen.
 
 Use a [Conventional Commit](https://www.conventionalcommits.org/en/v1.0.0/)
 title such as `fix: preserve edited migration files` because the PR title
