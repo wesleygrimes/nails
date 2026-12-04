@@ -28,6 +28,8 @@ other's.
 ## 2. Work
 
 - One change per branch. If the work grows a second change, stop and ask.
+- Run `mise format` before each commit. It takes a second, while a
+  formatting miss only shows up when `land` runs the full `mise check`.
 - Commit messages use the
   [Conventional Commit](https://www.conventionalcommits.org/en/v1.0.0/)
   format, like the PR title.
