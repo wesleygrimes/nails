@@ -12,11 +12,11 @@ there, not every option. Each gap links the one issue that tracks it.
 |---|---|---|
 | Active Record | partial | MySQL adapter ([#13](https://github.com/wesleygrimes/nails/issues/13)) |
 | Active Model (validations, dirty tracking, secure password) | done | |
-| Action Pack (routes, controllers) | done | |
+| Action Pack (routes, controllers) | partial | Content Security Policy and host authorization ([#183](https://github.com/wesleygrimes/nails/issues/183)) |
 | Action View | done | |
 | Active Job and Solid Queue | done | |
 | Action Mailer | done | |
-| Testing | partial | `fixture_file_upload` and multipart posts ([#166](https://github.com/wesleygrimes/nails/issues/166)) |
+| Testing | partial | `fixture_file_upload` and multipart posts ([#166](https://github.com/wesleygrimes/nails/issues/166), after Active Storage) |
 | Command line and generators | done | |
 | Active Storage | missing | [#7](https://github.com/wesleygrimes/nails/issues/7) |
 | Action Cable | missing | [#8](https://github.com/wesleygrimes/nails/issues/8) |
@@ -177,7 +177,7 @@ When a gap closes, update its row in the same pull request.
 | `travel_to(time) { }`, `travel 1.day { }`, `freeze_time { }` | `travel_to(time, \|\| ...)`, `travel(Duration::from_secs(86_400), \|\| ...)`, `freeze_time(\|\| ...)` (moves `nails::now()` on the test's thread) |
 | `sign_in_as(user)` (from `g authentication`) | `sign_in_as(&mut t, &user)`, `sign_out(&mut t)` in test/test_helpers/session_test_helper.rs |
 | fixtures: `<%= 2.days.ago %>`, `<%= Time.current %>`, `<%= Date.current %>` | `{{ 2.days.ago }}`, `{{ 3.hours.from_now }}`, `{{ now }}`, `{{ today }}` (seconds to weeks; no other Ruby) |
-| `fixture_file_upload`, multipart posts | not yet (needs multipart params, [#7](https://github.com/wesleygrimes/nails/issues/7)) |
+| `fixture_file_upload`, multipart posts | not yet ([#166](https://github.com/wesleygrimes/nails/issues/166), after Active Storage) |
 | `bin/rails test:system` | `nails test:system` (headless Chrome; fixtures reloaded per test, one test at a time) |
 | `bin/rails g system_test posts` | `nails g system_test posts` (the first adds test/system and the `system-tests` feature) |
 | `visit posts_url; click_on "New post"` | `t.visit(&t.path("posts")); t.click_on("New post")` |
