@@ -37,10 +37,10 @@ other's.
 ## 3. Land
 
 Write the title and body with the [pull-request](../pull-request/SKILL.md)
-skill, save the body under `target/`, then run:
+skill, save the body under `tmp/`, then run:
 
 ```sh
-mise worktree:land "fix: preserve edited migration files" target/pr-body.md
+mise worktree:land "fix: preserve edited migration files" tmp/pr-body.md
 ```
 
 It refuses a dirty tree or a branch behind `origin/main`, runs `mise check`
