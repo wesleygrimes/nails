@@ -130,7 +130,7 @@ impl Mail {
         self
     }
 
-    /// Defaults to `MAIL_FROM`, then `from@example.com` like ApplicationMailer.
+    /// Defaults to `MAIL_FROM`, then `from@example.com` like `ApplicationMailer`.
     pub fn from(mut self, address: &str) -> Self {
         self.from = Some(address.to_string());
         self
@@ -173,7 +173,7 @@ impl Mail {
             return Err(Error::Other(format!("Missing template {0}.html.jinja or {0}.text.jinja in app/views", self.template)));
         }
         let (mailer, action) = self.template.rsplit_once('/').unwrap_or(("", &self.template));
-        let host = crate::app::current().map(|a| a.default_host.clone()).unwrap_or_else(|| "localhost".into());
+        let host = crate::app::current().map_or_else(|| "localhost".into(), |a| a.default_host.clone());
         let now = crate::now().and_utc();
         Ok(Message {
             id: message_id(now.timestamp_micros(), host.split(':').next().unwrap_or("localhost")),
@@ -219,7 +219,7 @@ fn message_id(timestamp_micros: i64, host: &str) -> String {
 fn smtp_transport() -> Result<lettre::SmtpTransport> {
     static TRANSPORT: Mutex<Option<(String, lettre::SmtpTransport)>> = Mutex::new(None);
     let url = std::env::var("SMTP_URL").map_err(|_| Error::Other("SMTP_URL is not set".into()))?;
-    let mut cached = TRANSPORT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cached = TRANSPORT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some((cached_url, transport)) = cached.as_ref()
         && *cached_url == url
     {
@@ -268,7 +268,7 @@ impl Message {
                 smtp_transport()?.send(&self.to_lettre()?).map_err(|e| Error::Other(format!("SMTP delivery failed: {e}")))?;
             }
             _ => {
-                let dir = crate::app::current().map(|a| a.root.clone()).unwrap_or_else(|| std::env::current_dir().unwrap_or_default()).join("tmp/mails");
+                let dir = crate::app::current().map_or_else(|| std::env::current_dir().unwrap_or_default(), |a| a.root.clone()).join("tmp/mails");
                 std::fs::create_dir_all(&dir)?;
                 let file = dir.join(format!("{}.json", self.file_id()));
                 std::fs::write(file, serde_json::to_vec_pretty(self).map_err(|e| Error::Other(e.to_string()))?)?;
@@ -320,9 +320,12 @@ impl Message {
         }
         // mixed(alternative(text, related(html, inline...)), attachments...), like Rails.
         let (inline, attached): (Vec<_>, Vec<_>) = self.attachments.iter().partition(|a| a.inline && self.html.is_some());
-        let html = self.html.clone().map(|html| match inline.is_empty() {
-            true => Part::Single(SinglePart::html(html)),
-            false => Part::Multi(inline.iter().fold(MultiPart::related().singlepart(SinglePart::html(html)), |m, a| m.singlepart(a.part()))),
+        let html = self.html.clone().map(|html| {
+            if inline.is_empty() {
+                Part::Single(SinglePart::html(html))
+            } else {
+                Part::Multi(inline.iter().fold(MultiPart::related().singlepart(SinglePart::html(html)), |m, a| m.singlepart(a.part())))
+            }
         });
         let body = match (html, &self.text) {
             (Some(html), Some(text)) => Part::Multi(html.add_to(MultiPart::alternative().singlepart(SinglePart::plain(text.clone())))),
@@ -438,7 +441,7 @@ pub(crate) fn previews_page(path: &str) -> Option<Response> {
         return None;
     }
     let name = name.trim_matches('/');
-    let previews = PREVIEWS.get().map(|p| p.0.as_slice()).unwrap_or_default();
+    let previews = PREVIEWS.get().map_or_default(|p| p.0.as_slice());
     if !name.contains('/') {
         let rows: String = previews
             .iter()
@@ -462,7 +465,7 @@ pub(crate) fn previews_page(path: &str) -> Option<Response> {
     })
 }
 
-/// The development inbox at `/nails/mails`, like letter_opener_web.
+/// The development inbox at `/nails/mails`, like `letter_opener_web`.
 pub(crate) fn inbox(root: &std::path::Path, path: &str) -> Option<Response> {
     let rest = path.strip_prefix("/nails/mails")?;
     let dir = root.join("tmp/mails");

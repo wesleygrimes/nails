@@ -1,5 +1,5 @@
-//! has_one, has_many :through, belongs_to, dependent options, ordered
-//! associations, eager loading with includes, select and default_order.
+//! `has_one`, `has_many` :through, `belongs_to`, dependent options, ordered
+//! associations, eager loading with includes, select and `default_order`.
 
 use nails::migration::{self, Migration, Schema};
 use nails::prelude::*;
@@ -336,7 +336,7 @@ fn associations_and_includes() {
             seen.push(p.title);
             Ok(())
         })
-        .unwrap()
+        .unwrap();
     });
     assert_eq!(seen, ["One", "Two", "Three", "Four"]);
     let mut sizes = vec![];

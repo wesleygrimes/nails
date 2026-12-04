@@ -1,4 +1,4 @@
-//! ActiveRecord behavior against a real SQLite file: associations,
+//! `ActiveRecord` behavior against a real SQLite file: associations,
 //! callbacks, validations and transactions. One test fn because the
 //! connection is process-global.
 

@@ -26,7 +26,7 @@ static TERMINAL_FAILURES: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 static CMD_HITS: AtomicUsize = AtomicUsize::new(0);
 
 fn lock_and_reset() -> std::sync::MutexGuard<'static, ()> {
-    let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let guard = TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     common::setup_database("solid_queue_recurring_ops.sqlite3", || {
         let _ = work_off();
     });
@@ -199,7 +199,7 @@ fn recurring_yml_anchors_dedupe_dynamic_tasks_and_commands() {
     let recurring_path = tmp.path().join("recurring.yml");
     std::fs::write(
         &recurring_path,
-        r#"
+        r"
 production: &production
   maint_task:
     class: MaintenanceJob
@@ -220,7 +220,7 @@ production: &production
 
 staging:
   <<: *production
-"#,
+",
     )
     .unwrap();
 
@@ -487,13 +487,13 @@ fn terminal_failure_hook_and_ops_retry_cancel_prune_stats() {
         assert_eq!(retry_failed(doomed_id).unwrap(), RetryOutcome::Retried);
         assert_eq!(work_off().unwrap(), 1);
 
-        travel(Duration::from_secs(10 * 86_400), || {
+        travel(Duration::from_hours(240), || {
             // 7d finished retention deletes finished rows, keeps 10d-old failed row (< 30d).
-            assert!(clear_finished_before(Duration::from_secs(7 * 86_400), 100).unwrap() >= 1);
-            assert_eq!(clear_failed_before(Duration::from_secs(30 * 86_400), 100).unwrap(), 0);
+            assert!(clear_finished_before(Duration::from_hours(168), 100).unwrap() >= 1);
+            assert_eq!(clear_failed_before(Duration::from_hours(720), 100).unwrap(), 0);
         });
-        travel(Duration::from_secs(35 * 86_400), || {
-            assert_eq!(clear_failed_before(Duration::from_secs(30 * 86_400), 100).unwrap(), 1);
+        travel(Duration::from_hours(840), || {
+            assert_eq!(clear_failed_before(Duration::from_hours(720), 100).unwrap(), 1);
         });
     });
 

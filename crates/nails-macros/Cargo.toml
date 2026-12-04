@@ -16,3 +16,6 @@ syn = { version = "3", features = ["full"] }
 
 [lib]
 proc-macro = true
+
+[lints]
+workspace = true

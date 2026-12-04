@@ -56,7 +56,7 @@ impl Params {
         }
         match self.map.entry(key).or_insert_with(|| Value::Many(vec![])) {
             Value::Many(values) => values.push(value),
-            one => *one = Value::Many(vec![value]),
+            one @ Value::One(_) => *one = Value::Many(vec![value]),
         }
     }
 
@@ -70,7 +70,7 @@ impl Params {
     pub fn get_all(&self, key: &str) -> Vec<&str> {
         let name = key.strip_suffix("[]").unwrap_or(key);
         let value = self.map.get(&format!("{name}[]")).or_else(|| self.map.get(name));
-        value.map(|v| v.values().iter().map(String::as_str).collect()).unwrap_or_default()
+        value.map_or_default(|v| v.values().iter().map(String::as_str).collect())
     }
 
     pub fn contains_key(&self, key: &str) -> bool {
@@ -165,7 +165,7 @@ impl Params {
         render(root)
     }
 
-    /// Rails' ParamsWrapper: copies the JSON body's top-level `keys` under
+    /// Rails' `ParamsWrapper`: copies the JSON body's top-level `keys` under
     /// `wrapper`, so `{"title": ..}` also arrives as `post[title]`.
     pub(crate) fn wrap(&mut self, wrapper: &str, keys: &[String]) {
         let wrapped: Vec<(String, Value)> = self

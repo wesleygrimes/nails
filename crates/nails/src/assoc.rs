@@ -358,8 +358,7 @@ impl<M> Loaded<M> {
         self.associations
             .iter()
             .find(|(n, _)| *n == name)
-            .map(|(_, (value, _))| value.as_ref())
-            .unwrap_or_else(|| panic!("association `{name}` was not preloaded; add .includes(...) for it"))
+            .map_or_else(|| panic!("association `{name}` was not preloaded; add .includes(...) for it"), |(_, (value, _))| value.as_ref())
     }
 
     /// The preloaded records of a `has_many` (or `through`) association.

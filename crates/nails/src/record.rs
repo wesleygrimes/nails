@@ -1,4 +1,4 @@
-//! ActiveRecord: a connection per thread, the `Model` trait that
+//! `ActiveRecord`: a connection per thread, the `Model` trait that
 //! `#[nails::model]` implements, a chainable `Relation` query builder, and
 //! ActiveModel-style validation errors.
 
@@ -140,7 +140,7 @@ fn transaction_inner<T>(immediate: bool, f: impl FnOnce() -> Result<T>) -> Resul
         OPEN_TRANSACTIONS.set(OPEN_TRANSACTIONS.get() - 1);
         AFTER_COMMIT.with_borrow_mut(|q| q.truncate(queued));
         let started = Instant::now();
-        let _ = with_connection(|c| c.rollback());
+        let _ = with_connection(super::db::Connection::rollback);
         if outermost {
             log_sql("TRANSACTION", "ROLLBACK", &[], started);
         }
@@ -149,8 +149,8 @@ fn transaction_inner<T>(immediate: bool, f: impl FnOnce() -> Result<T>) -> Resul
     OPEN_TRANSACTIONS.set(OPEN_TRANSACTIONS.get() - 1);
     let started = Instant::now();
     let ended = match &result {
-        Ok(_) => with_connection(|c| c.commit()),
-        Err(_) => with_connection(|c| c.rollback()),
+        Ok(_) => with_connection(super::db::Connection::commit),
+        Err(_) => with_connection(super::db::Connection::rollback),
     };
     if result.is_err() || ended.is_err() {
         AFTER_COMMIT.with_borrow_mut(|q| q.truncate(queued));
@@ -305,7 +305,7 @@ macro_rules! to_param_display {
 }
 to_param_display!(i64, i32, u32, u64, str, String);
 
-/// The ActiveRecord API. Implemented by `#[nails::model]`; every query and
+/// The `ActiveRecord` API. Implemented by `#[nails::model]`; every query and
 /// persistence method is provided.
 pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks + 'static {
     const TABLE: &'static str;
@@ -406,7 +406,7 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks +
         Self::query().limit(n)
     }
 
-    /// `Post.find(id)`, raising RecordNotFound (404) when missing.
+    /// `Post.find(id)`, raising `RecordNotFound` (404) when missing.
     fn find(id: i64) -> Result<Self> {
         Self::query().where_eq("id", id).take()?.ok_or_else(|| Error::RecordNotFound(format!("Couldn't find {} with 'id'={id}", Self::MODEL_NAME)))
     }
@@ -483,7 +483,7 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks +
         Self::query().where_eq("id", id).update_set(&sets.join(", "), binds)
     }
 
-    /// `Post.reset_counters(id, :comments)`: recounts a has_many into its
+    /// `Post.reset_counters(id, :comments)`: recounts a `has_many` into its
     /// counter cache column.
     fn reset_counters<T: Model>(id: i64, association: Association<Self, T>) -> Result<()> {
         let AssociationKind::HasMany { foreign_key } = association.kind else {
@@ -611,16 +611,16 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks +
             let creating = self.is_new_record();
             self.before_save()?;
             if creating {
-                self.before_create()?
+                self.before_create()?;
             } else {
-                self.before_update()?
+                self.before_update()?;
             }
             self.persist(creating)?;
             self.sync_belongs_to(if creating { Write::Create } else { Write::Update })?;
             if creating {
-                self.after_create()?
+                self.after_create()?;
             } else {
-                self.after_update()?
+                self.after_update()?;
             }
             self.after_save()?;
             if Self::HAS_CALLBACKS {
@@ -918,7 +918,7 @@ fn insert_rows<M: Model>(rows: &[&[(&str, &dyn ToValue)]], unique_by: Option<&[&
             let target = keys.iter().map(|k| quote_ident(k)).collect::<Vec<_>>().join(", ");
             let sets: Vec<String> = columns
                 .iter()
-                .filter(|c| !keys.contains(c) && !(**c == "created_at" && stamps.contains(c)))
+                .filter(|c| !keys.contains(c) && (**c != "created_at" || !stamps.contains(c)))
                 .map(|c| format!("{0} = excluded.{0}", quote_ident(c)))
                 .collect();
             if sets.is_empty() { format!("ON CONFLICT ({target}) DO NOTHING") } else { format!("ON CONFLICT ({target}) DO UPDATE SET {}", sets.join(", ")) }
@@ -1706,15 +1706,12 @@ impl RawAttributes {
     /// Assigns `value` cast to `T`; when it doesn't cast, resets the
     /// attribute and keeps the raw input.
     pub fn cast<T: crate::params::FromParam + Default>(&mut self, attribute: &mut T, name: &str, value: &str) {
-        match T::from_param(value) {
-            Some(v) => {
-                *attribute = v;
-                self.0.remove(name);
-            }
-            None => {
-                *attribute = T::default();
-                self.0.insert(name.to_string(), (value.to_string(), T::INVALID));
-            }
+        if let Some(v) = T::from_param(value) {
+            *attribute = v;
+            self.0.remove(name);
+        } else {
+            *attribute = T::default();
+            self.0.insert(name.to_string(), (value.to_string(), T::INVALID));
         }
     }
 

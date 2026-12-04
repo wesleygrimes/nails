@@ -24,3 +24,6 @@ postgres = ["nails/postgres"]
 [dev-dependencies]
 libc = "0.2"
 tempfile = "3.27.0"
+
+[lints]
+workspace = true

@@ -101,7 +101,7 @@ impl SupervisorConfig {
     /// back cleanly to defaults when either file does not exist.
     pub fn load(root: &Path, env: &str, queue_file: Option<&Path>, recurring_file: Option<&Path>) -> Result<Self> {
         let mut cfg = Self::default();
-        let qpath = queue_file.map(Path::to_path_buf).unwrap_or_else(|| root.join("config/queue.yml"));
+        let qpath = queue_file.map_or_else(|| root.join("config/queue.yml"), Path::to_path_buf);
         if qpath.exists() {
             let parsed = load_queue_yml(&qpath, env)?;
             if !parsed.workers.is_empty() {
@@ -113,7 +113,7 @@ impl SupervisorConfig {
                 cfg.shutdown_timeout = t;
             }
         }
-        let rpath = recurring_file.map(Path::to_path_buf).unwrap_or_else(|| root.join("config/recurring.yml"));
+        let rpath = recurring_file.map_or_else(|| root.join("config/recurring.yml"), Path::to_path_buf);
         if rpath.exists() {
             cfg.recurring_tasks = load_recurring_config(&rpath, env)?;
         }
@@ -218,7 +218,7 @@ fn load_queue_yml(path: &Path, env: &str) -> Result<ParsedQueueYml> {
         .workers
         .into_iter()
         .map(|w| WorkerConfig {
-            queues: w.queues.map(YamlQueues::into_vec).unwrap_or_default(),
+            queues: w.queues.map_or_default(YamlQueues::into_vec),
             threads: w.threads.unwrap_or(3).max(1) as usize,
             poll_interval: Duration::from_secs_f64(w.polling_interval.unwrap_or(0.1).max(0.01)),
             shutdown_timeout: w.shutdown_timeout.map(|s| Duration::from_secs_f64(s.max(0.0))).or(shutdown_timeout).unwrap_or(Duration::from_secs(30)),
@@ -351,7 +351,7 @@ fn sanitize_like(s: &str) -> String {
 pub(crate) fn register_process(kind: &str, name: &str, supervisor_id: Option<i64>, metadata: serde_json::Value) -> Result<i64> {
     ensure_table()?;
     let now = nails::now();
-    let pid = std::process::id() as i64;
+    let pid = i64::from(std::process::id());
     let hostname = hostname::get()
         .ok()
         .and_then(|s| s.into_string().ok())

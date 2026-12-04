@@ -55,7 +55,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Timestamps are stored as UTC `datetime(6)` columns.
 pub type DateTime = chrono::NaiveDateTime;
 pub type Date = chrono::NaiveDate;
-/// `decimal` columns: exact, like Rails' BigDecimal. JSON gets a string, `"9.99"`.
+/// `decimal` columns: exact, like Rails' `BigDecimal`. JSON gets a string, `"9.99"`.
 pub use rust_decimal::Decimal;
 
 /// `Time.current`, truncated to microseconds like Rails stores it. Tests

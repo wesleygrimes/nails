@@ -1,4 +1,4 @@
-//! ActionView: templates live in `app/views/**/*.html.jinja`, render inside
+//! `ActionView`: templates live in `app/views/**/*.html.jinja`, render inside
 //! `layouts/application.html.jinja` via `{{ yield }}`, and get Rails' core
 //! helpers (`link_to`, `button_to`, `form_with`, route `*_path` helpers ...).
 
@@ -242,7 +242,7 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
         let attrs = html_attrs(&kwargs, &["method", "confirm"])?;
         let method = method.unwrap_or_else(|| "post".into()).to_lowercase();
         let override_field = if method == "post" { String::new() } else { hidden("_method", &method) };
-        let confirm = confirm.map(|c| format!(" data-turbo-confirm=\"{}\"", h(&c))).unwrap_or_default();
+        let confirm = confirm.map_or_default(|c| format!(" data-turbo-confirm=\"{}\"", h(&c)));
         Ok(safe(format!(
             "<form class=\"button_to\" method=\"post\" action=\"{}\"{confirm}>{override_field}<button type=\"submit\"{attrs}>{}</button>{}</form>",
             h_value(&url),
@@ -261,7 +261,7 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
         let multipart: Option<bool> = kwargs.get("multipart")?;
         let attrs = html_attrs(&kwargs, &["model", "scope", "url", "method", "multipart"])?;
         let model = model.unwrap_or(Value::UNDEFINED);
-        let persisted = model.get_attr("id").map(|id| id.is_true()).unwrap_or(false);
+        let persisted = model.get_attr("id").is_ok_and(|id| id.is_true());
         let (url, method) = match (url, &scope) {
             (Some(u), _) => (h_value(&u), method.unwrap_or_else(|| "post".into())),
             (None, Some(scope)) if persisted => {
@@ -453,7 +453,7 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
             let guard = request.state.lock().unwrap();
             match &guard.form {
                 Some((scope, model)) => {
-                    let verb = if model.get_attr("id").map(|v| v.is_true()).unwrap_or(false) { "Update" } else { "Create" };
+                    let verb = if model.get_attr("id").is_ok_and(|v| v.is_true()) { "Update" } else { "Create" };
                     format!("{verb} {}", cruet::to_sentence_case(scope))
                 }
                 None => "Save changes".into(),
@@ -491,7 +491,7 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
                 guard.content_for.entry(name).or_default().push_str(&h_value(&v));
                 Value::from("")
             }
-            None => guard.content_for.get(&name).cloned().map(safe).unwrap_or(Value::UNDEFINED),
+            None => guard.content_for.get(&name).cloned().map_or(Value::UNDEFINED, safe),
         })
     });
 

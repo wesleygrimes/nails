@@ -111,7 +111,7 @@ fn enum_collision(value: &str) -> Option<String> {
 /// Implements `nails::Model`, `nails::ToParam` and `serde::Serialize` for a struct.
 ///
 /// The struct must have an `id: i64` field. The table name is the pluralized
-/// snake_case struct name (`BlogPost` -> `blog_posts`) unless overridden with
+/// `snake_case` struct name (`BlogPost` -> `blog_posts`) unless overridden with
 /// `#[nails(table = "...")]`. `created_at` / `updated_at` fields are maintained
 /// automatically, like Rails timestamps.
 ///
@@ -132,12 +132,12 @@ fn enum_collision(value: &str) -> Option<String> {
 ///   `create_profile`.
 /// - `#[has_many(Tag, through = Tagging)]` adds `post.tags()` via a JOIN;
 ///   with `dependent = destroy` it deletes the join records, not the tags.
-///   When `Tagging` has no `tag_id` column, it goes through a has_many
+///   When `Tagging` has no `tag_id` column, it goes through a `has_many`
 ///   instead: `#[has_many(Comment, through = Post)]` on `User` reads the
 ///   comments whose `post_id` is one of the user's posts. `has_one` takes
 ///   `through` too.
 ///
-/// Every has_many also gets `add_comment(&mut comment)` (`<<`) and
+/// Every `has_many` also gets `add_comment(&mut comment)` (`<<`) and
 /// `comment_ids()`. Through associations add `remove_tag(&tag)` and
 /// `set_tag_ids(&[..])`, which create and delete the join records.
 ///
@@ -224,7 +224,7 @@ struct HasMany {
     order: Option<String>,
     through: Option<Path>,
     one: bool,
-    /// `as = commentable`: the other side is a polymorphic belongs_to.
+    /// `as = commentable`: the other side is a polymorphic `belongs_to`.
     as_name: Option<String>,
 }
 
@@ -238,7 +238,7 @@ struct BelongsTo {
 }
 
 fn last_ident(path: &Path) -> String {
-    path.segments.last().map(|s| s.ident.to_string()).unwrap_or_default()
+    path.segments.last().map_or_default(|s| s.ident.to_string())
 }
 
 fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
@@ -268,7 +268,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                         let content;
                         let input = e.value()?;
                         syn::bracketed!(content in input);
-                        let values = content.parse_terminated(|v| v.parse::<LitStr>(), syn::Token![,])?;
+                        let values = content.parse_terminated(syn::parse::ParseBuffer::parse::<LitStr>, syn::Token![,])?;
                         for v in &values {
                             syn::parse_str::<Ident>(&v.value()).map_err(|_| syn::Error::new_spanned(v, "enum values must be snake_case identifiers"))?;
                             if let Some(name) = enum_collision(&v.value()) {
@@ -403,14 +403,14 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         return Err(syn::Error::new_spanned(ident, "Model requires an `id: i64` field"));
     }
     let stored: Vec<_> = all.iter().filter(|f| !skipped.contains(f)).collect();
-    let stored_names: Vec<String> = stored.iter().map(|f| f.to_string()).collect();
+    let stored_names: Vec<String> = stored.iter().map(ToString::to_string).collect();
     let columns: Vec<_> = stored.iter().copied().filter(|f| *f != "id").collect();
-    let column_names: Vec<String> = columns.iter().map(|f| f.to_string()).collect();
+    let column_names: Vec<String> = columns.iter().map(ToString::to_string).collect();
     // With has_secure_password, `password` is assigned through `set_password`.
     let assignable: Vec<_> = skipped.iter().filter(|f| *f != RAW_FIELD && *f != DIRTY_FIELD && !(has_secure_password && *f == "password")).collect();
-    let assignable_names: Vec<String> = assignable.iter().map(|f| f.to_string()).collect();
+    let assignable_names: Vec<String> = assignable.iter().map(ToString::to_string).collect();
     let serialized: Vec<_> = stored.iter().copied().filter(|f| !(has_secure_password && *f == "password_digest")).collect();
-    let serialized_names: Vec<String> = serialized.iter().map(|f| f.to_string()).collect();
+    let serialized_names: Vec<String> = serialized.iter().map(ToString::to_string).collect();
     let field_count = serialized.len();
 
     if has_secure_password {
@@ -482,27 +482,24 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             let type_column = format!("{as_name}_type");
             quote! { ::nails::Model::assign_attribute(record, #type_column, #model_name); }
         });
-        let (scope, kind) = match &a.as_name {
-            Some(as_name) => {
-                let type_column = format!("{as_name}_type");
-                let variant = if a.one {
-                    quote! { HasOneAs }
-                } else {
-                    quote! { HasManyAs }
-                };
-                (
-                    quote! { .scoped(#fk, self.id).scoped_text(#type_column, #model_name) },
-                    quote! { ::nails::AssociationKind::#variant { foreign_key: #fk, type_column: #type_column, type_name: #model_name } },
-                )
-            }
-            None => {
-                let variant = if a.one {
-                    quote! { HasOne }
-                } else {
-                    quote! { HasMany }
-                };
-                (quote! { .scoped(#fk, self.id) }, quote! { ::nails::AssociationKind::#variant { foreign_key: #fk } })
-            }
+        let (scope, kind) = if let Some(as_name) = &a.as_name {
+            let type_column = format!("{as_name}_type");
+            let variant = if a.one {
+                quote! { HasOneAs }
+            } else {
+                quote! { HasManyAs }
+            };
+            (
+                quote! { .scoped(#fk, self.id).scoped_text(#type_column, #model_name) },
+                quote! { ::nails::AssociationKind::#variant { foreign_key: #fk, type_column: #type_column, type_name: #model_name } },
+            )
+        } else {
+            let variant = if a.one {
+                quote! { HasOne }
+            } else {
+                quote! { HasMany }
+            };
+            (quote! { .scoped(#fk, self.id) }, quote! { ::nails::AssociationKind::#variant { foreign_key: #fk } })
         };
         if let Some(through) = &a.through {
             let target_key = format!("{}_id", cruet::to_snake_case(&last_ident(model)));
@@ -717,9 +714,10 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let belongs_to_syncs = belongs_to.iter().filter(|a| a.counter_cache.is_some() || a.touch).map(|a| {
         let model = &a.model;
         let name = a.field.to_string();
-        let counter_cache = match &a.counter_cache {
-            Some(column) => quote! { Some(#column) },
-            None => quote! { None },
+        let counter_cache = if let Some(column) = &a.counter_cache {
+            quote! { Some(#column) }
+        } else {
+            quote! { None }
         };
         let touch = a.touch;
         quote! { ::nails::record::sync_belongs_to::<Self, #model>(self, #name, #counter_cache, #touch, write)?; }
@@ -816,9 +814,10 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         }
     });
 
-    let default_order = match &default_order {
-        Some(order) => quote! { Some(#order) },
-        None => quote! { None },
+    let default_order = if let Some(order) = &default_order {
+        quote! { Some(#order) }
+    } else {
+        quote! { None }
     };
 
     let callbacks_impl = (!has_callbacks).then(|| quote! { impl ::nails::Callbacks for #ident {} });

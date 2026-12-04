@@ -102,10 +102,10 @@ impl Config {
             Config::Sqlite(path) => path.display().to_string(),
             Config::Postgres(conninfo) => {
                 if let Some((_, rest)) = conninfo.split_once("://") {
-                    let path = rest.split_once('/').map(|(_, p)| p).unwrap_or_default();
+                    let path = rest.split_once('/').map_or_default(|(_, p)| p);
                     return path.split('?').next().unwrap_or_default().to_string();
                 }
-                conninfo.split(' ').find_map(|p| p.strip_prefix("dbname=")).map(|v| v.trim_matches('\'').to_string()).unwrap_or_default()
+                conninfo.split(' ').find_map(|p| p.strip_prefix("dbname=")).map_or_default(|v| v.trim_matches('\'').to_string())
             }
         }
     }

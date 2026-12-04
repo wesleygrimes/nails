@@ -117,7 +117,7 @@ fn postgres_queue_end_to_end() {
         assert_eq!(w1.join().unwrap() + w2.join().unwrap(), 2);
     });
     let mut ran = PG_WORK_LOG.lock().unwrap().clone();
-    ran.sort();
+    ran.sort_unstable();
     assert_eq!(ran, vec![1, 2], "both jobs must run exactly once across competing Postgres workers");
 
     // 3. In-transaction enqueue commits and rolls back atomically on Postgres.
@@ -168,7 +168,7 @@ fn postgres_queue_end_to_end() {
     // 5. Clearing finished jobs keeps recent and failed ones.
     clear_finished().unwrap();
     with_connection(|c| c.execute("DELETE FROM nails_jobs", &[])).unwrap();
-    let old = (nails::now() - std::time::Duration::from_secs(2 * 86_400)).to_value();
+    let old = (nails::now() - std::time::Duration::from_hours(48)).to_value();
     let now = nails::now().to_value();
     for (finished, failed) in [(&old, &Value::Null), (&now, &Value::Null), (&Value::Null, &old)] {
         let sql = "INSERT INTO nails_jobs (queue, class_name, arguments, scheduled_at, finished_at, failed_at, created_at) VALUES ('default', 'CountJob', '{}', ?, ?, ?, ?)";

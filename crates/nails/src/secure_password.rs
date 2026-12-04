@@ -1,7 +1,7 @@
 //! bcrypt digests behind `#[nails(has_secure_password)]`.
 
 /// How long a `password_reset_token` lasts, like Rails 8.
-pub const RESET_TOKEN_EXPIRES_IN: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+pub const RESET_TOKEN_EXPIRES_IN: std::time::Duration = std::time::Duration::from_mins(15);
 
 /// bcrypt only reads the first 72 bytes, so longer passwords fail validation
 /// instead of being silently truncated.

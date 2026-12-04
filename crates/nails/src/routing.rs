@@ -1,4 +1,4 @@
-//! ActionDispatch::Routing: `config/routes.rs` draws into a `Routes` table,
+//! `ActionDispatch::Routing`: `config/routes.rs` draws into a `Routes` table,
 //! which recognizes requests and generates named `*_path` helpers.
 
 use std::any::type_name;
@@ -179,7 +179,7 @@ fn names_for<F>() -> (String, String) {
     let full = type_name::<F>();
     // `<blog::app::PostsController as nails::Controller>::index` or `blog::app::pages::home`
     let cleaned = full.replace(['<', '>'], "");
-    let cleaned = cleaned.split(" as ").next().map(|s| s.to_string()).unwrap_or_default();
+    let cleaned = cleaned.split(" as ").next().map_or_default(ToString::to_string);
     let action = full.rsplit("::").next().unwrap_or("call").to_string();
     let segments: Vec<&str> = cleaned.split("::").collect();
     let owner = if full.contains(" as ") { segments.last().copied() } else { segments.iter().rev().nth(1).copied() };
@@ -220,6 +220,8 @@ struct ResourceScope {
     collection_name: String,
 }
 
+// `routes.routes` is the route table; renaming it would touch every router helper.
+#[allow(clippy::struct_field_names)]
 #[derive(Default, Clone)]
 pub struct Routes {
     pub(crate) routes: Vec<Route>,
@@ -395,7 +397,7 @@ impl Routes {
         self.scoped(scope, draw);
     }
 
-    /// `resources :posts`: the seven RESTful routes, drawn when the returned
+    /// `resources :posts`: the seven `RESTful` routes, drawn when the returned
     /// [`Resources`] is dropped, so options and a block chain on.
     pub fn resources<C: Controller>(&mut self, name: &str) -> Resources<'_, C> {
         Resources::new(self, name, false, &["index", "create", "new", "edit", "show", "update", "destroy"])
@@ -544,7 +546,7 @@ pub struct Resources<'a, C: Controller> {
 
 impl<'a, C: Controller> Resources<'a, C> {
     fn new(routes: &'a mut Routes, name: &str, singular: bool, actions: &[&str]) -> Self {
-        let actions = actions.iter().map(|a| a.to_string()).collect();
+        let actions = actions.iter().map(ToString::to_string).collect();
         Self { routes, name: name.to_string(), singular, actions, param: "id".into(), block: None, controller: PhantomData }
     }
 
@@ -700,7 +702,7 @@ mod tests {
         let (route, params) = r.recognize("GET", "/posts/1/comments/2/edit").unwrap();
         assert_eq!((route.controller.as_str(), route.action.as_str()), ("comments", "edit"));
         assert_eq!(params, vec![("post_id".to_string(), "1".to_string()), ("id".to_string(), "2".to_string())]);
-        let path = |name: &str, args: &[&str]| r.path(name, &args.iter().map(|a| a.to_string()).collect::<Vec<_>>()).unwrap();
+        let path = |name: &str, args: &[&str]| r.path(name, &args.iter().map(ToString::to_string).collect::<Vec<_>>()).unwrap();
         assert_eq!(path("post_comments", &["1"]), "/posts/1/comments");
         assert_eq!(path("new_post_comment", &["1"]), "/posts/1/comments/new");
         assert_eq!(path("edit_post_comment", &["1", "2"]), "/posts/1/comments/2/edit");

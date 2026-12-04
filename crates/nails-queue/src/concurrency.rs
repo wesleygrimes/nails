@@ -81,7 +81,7 @@ pub(crate) fn resolve_slot(key: &str, params: ConcurrencyParams, now: DateTime) 
 /// deleting expired rows inline (reclamation is owned by [`maintain_concurrency`]).
 pub(crate) fn acquire_semaphore(key: &str, limit: u32, duration: Duration) -> Result<Option<i64>> {
     ensure_table()?;
-    let limit = limit.max(1) as i64;
+    let limit = i64::from(limit.max(1));
     let now = nails::now();
     let expires_at = now + duration_delta(duration);
 
@@ -139,7 +139,7 @@ pub(crate) fn acquire_semaphore(key: &str, limit: u32, duration: Duration) -> Re
 /// that granted it (fenced by `id = ? AND value < limit`), matching
 /// `SolidQueue::Semaphore::Proxy#signal`.
 pub(crate) fn release_semaphore(semaphore_id: i64, limit: u32, duration: Duration) -> Result<bool> {
-    let limit = limit.max(1) as i64;
+    let limit = i64::from(limit.max(1));
     let now = nails::now();
     let expires_at = now + duration_delta(duration);
     let updated = with_connection(|c| {

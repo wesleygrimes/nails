@@ -99,7 +99,7 @@ pub struct Step<'a, C> {
     check_stop: CheckpointFn<'a>,
 }
 
-impl<'a, C: Serialize + PartialEq> Step<'a, C> {
+impl<C: Serialize + PartialEq> Step<'_, C> {
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -202,7 +202,7 @@ impl ContinuationRunner {
             return Err(Error::Job(JobError::InvalidStep(format!("Step '{name}' has already been encountered"))));
         }
         if self.running_step {
-            let cur = self.current.as_ref().map(|(n, _)| n.as_str()).unwrap_or("unknown");
+            let cur = self.current.as_ref().map_or("unknown", |(n, _)| n.as_str());
             return Err(Error::Job(JobError::InvalidStep(format!("Step '{name}' is nested inside step '{cur}'"))));
         }
         if let Some((cur, _)) = &self.current
@@ -440,6 +440,8 @@ mod tests {
     }
 
     #[test]
+    // `Step::advance` as a path is not general enough over the step's lifetime; the closure is required.
+    #[allow(clippy::redundant_closure_for_method_calls)]
     fn advance_overflow_returns_invalid_step() {
         let mut runner = ContinuationRunner::new(ContinuationState::default(), "OverflowJob".into(), "job-7".into());
         let err = runner.run_step("edge", i32::MAX, false, &never_stop, |step| step.advance()).unwrap_err();

@@ -395,15 +395,12 @@ pub(crate) fn select_enqueued_envelopes_after(after_id: i64, class_name: Option<
         if !c.table_exists("nails_jobs")? {
             return Ok(vec![]);
         }
-        let rows = match class_name {
-            Some(name) => {
-                let sql = format!("SELECT {JOB_ENVELOPE_COLUMNS} FROM nails_jobs WHERE id > ? AND class_name = ? ORDER BY id");
-                c.query(&sql, &[after_id.to_value(), name.to_value()])?
-            }
-            None => {
-                let sql = format!("SELECT {JOB_ENVELOPE_COLUMNS} FROM nails_jobs WHERE id > ? ORDER BY id");
-                c.query(&sql, &[after_id.to_value()])?
-            }
+        let rows = if let Some(name) = class_name {
+            let sql = format!("SELECT {JOB_ENVELOPE_COLUMNS} FROM nails_jobs WHERE id > ? AND class_name = ? ORDER BY id");
+            c.query(&sql, &[after_id.to_value(), name.to_value()])?
+        } else {
+            let sql = format!("SELECT {JOB_ENVELOPE_COLUMNS} FROM nails_jobs WHERE id > ? ORDER BY id");
+            c.query(&sql, &[after_id.to_value()])?
         };
         rows.iter().map(row_to_envelope).collect()
     })

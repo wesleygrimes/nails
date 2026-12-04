@@ -1,4 +1,4 @@
-//! The database layer under ActiveRecord: Nails' own value, row and
+//! The database layer under `ActiveRecord`: Nails' own value, row and
 //! connection types, so models, queries and app code don't depend on a
 //! particular database driver.
 //!
@@ -64,6 +64,8 @@ impl<T: ToValue> ToValue for Option<T> {
 macro_rules! integer_values {
     ($($t:ty),*) => {$(
         impl ToValue for $t {
+            // One macro covers usize and u64 too, which have no From<_> for i64.
+            #[allow(clippy::cast_lossless)]
             fn to_value(&self) -> Value {
                 Value::Integer(*self as i64)
             }
@@ -72,7 +74,7 @@ macro_rules! integer_values {
             fn from_value(value: &Value) -> std::result::Result<Self, String> {
                 let n = match value {
                     Value::Integer(n) => *n,
-                    Value::Bool(b) => *b as i64,
+                    Value::Bool(b) => i64::from(*b),
                     Value::Text(s) => s.trim().parse().map_err(|_| format!("invalid integer {s:?}"))?,
                     other => return Err(format!("expected an integer, got {other:?}")),
                 };
@@ -91,7 +93,7 @@ impl ToValue for f64 {
 
 impl ToValue for f32 {
     fn to_value(&self) -> Value {
-        Value::Real(*self as f64)
+        Value::Real(f64::from(*self))
     }
 }
 
@@ -374,7 +376,7 @@ fn to_sqlite(value: &Value) -> rusqlite::types::Value {
         Value::Decimal(d) => S::Text(d.to_string()),
         Value::Text(s) => S::Text(s.clone()),
         Value::Blob(b) => S::Blob(b.clone()),
-        Value::Bool(b) => S::Integer(*b as i64),
+        Value::Bool(b) => S::Integer(i64::from(*b)),
         Value::DateTime(t) => S::Text(format_datetime(t)),
         Value::Date(d) => S::Text(d.format("%F").to_string()),
     }
@@ -399,8 +401,8 @@ impl Connection {
             #[cfg(feature = "postgres")]
             Config::Postgres(conninfo) => Ok(Self {
                 backend: Backend::Postgres(Box::new(postgres::Postgres::connect(conninfo)?)),
-                depth: Default::default(),
-                immediate_root: Default::default(),
+                depth: std::cell::Cell::default(),
+                immediate_root: std::cell::Cell::default(),
             }),
             #[cfg(not(feature = "postgres"))]
             Config::Postgres(_) => Err(Error::Other(
@@ -423,7 +425,7 @@ impl Connection {
             conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;").map_err(sqlite_error)?;
             conn
         };
-        Ok(Self { backend: Backend::Sqlite(conn), depth: Default::default(), immediate_root: Default::default() })
+        Ok(Self { backend: Backend::Sqlite(conn), depth: std::cell::Cell::default(), immediate_root: std::cell::Cell::default() })
     }
 
     pub fn dialect(&self) -> Dialect {
@@ -460,7 +462,7 @@ impl Connection {
         match &self.backend {
             Backend::Sqlite(c) => {
                 let mut stmt = c.prepare_cached(sql).map_err(sqlite_error)?;
-                let columns: Rc<[String]> = stmt.column_names().map(|c| c.to_string()).collect();
+                let columns: Rc<[String]> = stmt.column_names().map(ToString::to_string).collect();
                 let width = columns.len();
                 let mut rows = stmt.query(rusqlite::params_from_iter(params.iter().map(to_sqlite))).map_err(sqlite_error)?;
                 let mut out = vec![];
@@ -596,13 +598,13 @@ impl Connection {
             }
             Dialect::Postgres => {
                 self.begin()?;
-                let result = self.execute_batch("SET CONSTRAINTS ALL DEFERRED").and_then(|_| f()).and_then(|v| {
+                let result = self.execute_batch("SET CONSTRAINTS ALL DEFERRED").and_then(|()| f()).and_then(|v| {
                     // Checks every deferred row now, inside the savepoint.
                     self.execute_batch("SET CONSTRAINTS ALL IMMEDIATE")?;
                     Ok(v)
                 });
                 match result {
-                    Ok(v) => self.commit().map(|_| v),
+                    Ok(v) => self.commit().map(|()| v),
                     Err(e) => {
                         let _ = self.rollback();
                         Err(e)
