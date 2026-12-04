@@ -19,5 +19,5 @@ pub fn setup_database(name: &str, initialize: impl FnOnce()) {
 }
 
 extern "C" fn cleanup() {
-    drop(DIRECTORY.lock().unwrap_or_else(|e| e.into_inner()).take());
+    drop(DIRECTORY.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take());
 }

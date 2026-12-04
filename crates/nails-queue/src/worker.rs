@@ -56,7 +56,7 @@ impl ShutdownSignal {
 
     pub(crate) fn trigger(&self) {
         let (lock, cvar) = &*self.gate;
-        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         self.flag.store(true, Ordering::Release);
         cvar.notify_all();
     }
@@ -71,14 +71,14 @@ impl ShutdownSignal {
             return false;
         }
         let (lock, cvar) = &*self.gate;
-        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let deadline = Instant::now() + duration;
         while !self.is_stopping() {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return false;
             }
-            guard = cvar.wait_timeout(guard, remaining).unwrap_or_else(|e| e.into_inner()).0;
+            guard = cvar.wait_timeout(guard, remaining).unwrap_or_else(std::sync::PoisonError::into_inner).0;
         }
         true
     }
@@ -681,14 +681,14 @@ pub fn status() -> Result<()> {
         ("stale", stale),
     ];
     let any_jobs = totals.iter().any(|(_, n)| *n > 0);
-    if !any_jobs {
-        println!("No jobs.");
-    } else {
+    if any_jobs {
         for (state, n) in totals {
             if n > 0 {
                 println!("{state:>9}  {n}");
             }
         }
+    } else {
+        println!("No jobs.");
     }
 
     if !queues.is_empty() {

@@ -164,7 +164,7 @@ impl Backoff {
                 base + jitter_amount(base, jitter, r)
             }
             Backoff::Polynomial { jitter } => {
-                let n = executions.max(1) as u64;
+                let n = u64::from(executions.max(1));
                 let base = n.saturating_pow(4).min(MAX_RETRY_DELAY_SECS as u64) as f64;
                 base + jitter_amount(base, jitter, r) + 2.0
             }

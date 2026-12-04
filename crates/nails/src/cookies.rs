@@ -21,7 +21,7 @@ pub(crate) fn escape(value: &str) -> String {
 }
 
 fn unescape(value: &str) -> String {
-    form_urlencoded::parse(format!("v={value}").as_bytes()).next().map(|(_, v)| v.into_owned()).unwrap_or_default()
+    form_urlencoded::parse(format!("v={value}").as_bytes()).next().map_or_default(|(_, v)| v.into_owned())
 }
 
 /// Rails' purpose for a cookie's value, so it only verifies under the name it

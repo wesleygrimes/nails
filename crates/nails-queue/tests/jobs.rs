@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn lock_and_reset() -> std::sync::MutexGuard<'static, ()> {
-    let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let guard = TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     common::setup_database("jobs.sqlite3", || {});
     let _ = with_connection(|c| {
         if c.table_exists("nails_jobs")? {

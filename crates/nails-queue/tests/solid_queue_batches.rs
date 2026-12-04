@@ -21,7 +21,7 @@ static TEST_LOCK: Mutex<()> = Mutex::new(());
 static EVENTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 
 fn lock_and_reset() -> std::sync::MutexGuard<'static, ()> {
-    let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let guard = TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     common::setup_database("solid_queue_batches.sqlite3", || {
         let _ = work_off();
     });
@@ -251,8 +251,8 @@ fn empty_batch_finishes_immediately_and_sweeper_plus_cleanup_work() {
         assert_eq!(Batch::find(stalled_id).unwrap().unwrap().status(), BatchStatus::Completed);
 
         // 3. clear_finished deletes old succeeded batches after retention window.
-        travel(Duration::from_secs(2 * 86_400), || {
-            let cleared = Batch::clear_finished(Duration::from_secs(86_400), 100).unwrap();
+        travel(Duration::from_hours(48), || {
+            let cleared = Batch::clear_finished(Duration::from_hours(24), 100).unwrap();
             assert_eq!(cleared, 2);
         });
     });

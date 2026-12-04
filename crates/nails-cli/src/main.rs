@@ -117,22 +117,23 @@ pub fn package_name(root: &Path) -> Result<String, String> {
 
 /// Where the `nails` crate lives, for the generated app's Cargo.toml.
 pub fn framework_path() -> PathBuf {
-    std::env::var("NAILS_PATH")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| Path::new(env!("CARGO_MANIFEST_DIR")).join("../nails").canonicalize().expect("nails crate path"))
+    std::env::var("NAILS_PATH").map_or_else(|_| Path::new(env!("CARGO_MANIFEST_DIR")).join("../nails").canonicalize().expect("nails crate path"), PathBuf::from)
 }
 
 /// Where the `nails-queue` crate lives, for the generated app's Cargo.toml.
 pub fn queue_crate_path() -> PathBuf {
-    std::env::var("NAILS_QUEUE_PATH").map(PathBuf::from).unwrap_or_else(|_| {
-        let sibling = framework_path().parent().map(|p| p.join("nails-queue"));
-        if let Some(p) = sibling
-            && p.exists()
-        {
-            return p;
-        }
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../nails-queue").canonicalize().expect("nails-queue crate path")
-    })
+    std::env::var("NAILS_QUEUE_PATH").map_or_else(
+        |_| {
+            let sibling = framework_path().parent().map(|p| p.join("nails-queue"));
+            if let Some(p) = sibling
+                && p.exists()
+            {
+                return p;
+            }
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../nails-queue").canonicalize().expect("nails-queue crate path")
+        },
+        PathBuf::from,
+    )
 }
 
 /// Writes a file, printing Rails' `create` line. Never overwrites.

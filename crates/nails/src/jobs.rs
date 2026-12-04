@@ -339,6 +339,8 @@ impl<M: Model> fmt::Debug for RecordRef<M> {
     }
 }
 
+// derive(Clone) would add an M: Clone bound that models don't need.
+#[allow(clippy::expl_impl_clone_on_copy)]
 impl<M: Model> Clone for RecordRef<M> {
     fn clone(&self) -> Self {
         *self

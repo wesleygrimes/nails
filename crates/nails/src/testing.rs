@@ -1,4 +1,4 @@
-//! ActiveSupport::TestCase and ActionDispatch::IntegrationTest for Nails apps.
+//! `ActiveSupport::TestCase` and `ActionDispatch::IntegrationTest` for Nails apps.
 //!
 //! Each test thread gets its own in-memory SQLite database with the schema
 //! and `test/fixtures/*.yml` loaded, and every test runs inside a transaction
@@ -46,7 +46,7 @@ pub struct TestTransaction {
 
 impl TestTransaction {
     fn begin() -> Self {
-        with_connection(|c| c.begin()).expect("begin test transaction");
+        with_connection(super::db::Connection::begin).expect("begin test transaction");
         IN_TEST_TRANSACTION.set(IN_TEST_TRANSACTION.get() + 1);
         Self { open: true }
     }
@@ -56,7 +56,7 @@ impl Drop for TestTransaction {
     fn drop(&mut self) {
         if self.open {
             IN_TEST_TRANSACTION.set(IN_TEST_TRANSACTION.get().saturating_sub(1));
-            let _ = with_connection(|c| c.rollback());
+            let _ = with_connection(super::db::Connection::rollback);
             if let Some(testable) = crate::jobs::active_adapter().as_testable() {
                 let _ = testable.clear_for_test();
             }
@@ -116,12 +116,12 @@ pub fn freeze_time<T>(block: impl FnOnce() -> T) -> T {
 pub fn fixture_id(label: &str) -> i64 {
     let mut crc: u32 = 0xFFFF_FFFF;
     for byte in label.bytes() {
-        crc ^= byte as u32;
+        crc ^= u32::from(byte);
         for _ in 0..8 {
             crc = if crc & 1 == 1 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
         }
     }
-    (!crc as i64) % ((1 << 30) - 1)
+    i64::from(!crc) % ((1 << 30) - 1)
 }
 
 /// `posts(:one)` is `fixture::<Post>("one")`.
@@ -134,7 +134,7 @@ fn yaml_to_value(v: &serde_yaml::Value) -> Value {
     match v {
         Y::Null => Value::Null,
         Y::Bool(b) => Value::Bool(*b),
-        Y::Number(n) => n.as_i64().map(Value::Integer).unwrap_or_else(|| Value::Real(n.as_f64().unwrap_or_default())),
+        Y::Number(n) => n.as_i64().map_or_else(|| Value::Real(n.as_f64().unwrap_or_default()), Value::Integer),
         Y::String(s) => Value::Text(s.clone()),
         other => Value::Text(serde_yaml::to_string(other).unwrap_or_default().trim().to_string()),
     }
@@ -216,7 +216,7 @@ fn load_fixture_file(c: &Connection, file: &Path) -> Result<()> {
                 // `commentable: one (Post)` also sets commentable_type.
                 let reference = value.as_str().unwrap_or_default();
                 let typed = reference.strip_suffix(')').and_then(|r| r.split_once(" ("));
-                let label = typed.map(|(label, _)| label).unwrap_or(reference);
+                let label = typed.map_or(reference, |(label, _)| label);
                 if let Some((_, type_name)) = typed {
                     if !columns.contains(&format!("{key}_type")) {
                         return Err(Error::Other(format!("fixture {table}({label}): table has no column {key}_type")));
@@ -426,7 +426,7 @@ pub fn assert_enqueued_with<J: crate::Job, T>(matches: impl Fn(&J) -> bool, bloc
 
 /// Asserts that `block` enqueued a job of type `J` whose [`JobEnvelope`] and
 /// deserialized arguments both satisfy `matches` (e.g. checking queue, priority,
-/// scheduled_at, or metadata alongside arguments).
+/// `scheduled_at`, or metadata alongside arguments).
 #[track_caller]
 pub fn assert_enqueued_envelope_with<J: crate::Job, T>(matches: impl Fn(&JobEnvelope, &J) -> bool, block: impl FnOnce() -> T) -> T {
     let before = last_job_id();
@@ -809,7 +809,7 @@ impl IntegrationTest {
     /// `assert_redirected_to post_url(@post)`
     #[track_caller]
     pub fn assert_redirected_to(&self, path: &str) {
-        let location = self.response().headers.iter().find(|(k, _)| k == "location").map(|(_, v)| v.as_str()).unwrap_or("");
+        let location = self.response().headers.iter().find(|(k, _)| k == "location").map_or("", |(_, v)| v.as_str());
         let location = location.strip_prefix("http://www.example.com").unwrap_or(location);
         assert!((300..400).contains(&self.response().status), "Expected response to be a redirect, but was a <{}>\n{}", self.response().status, self.excerpt());
         assert_eq!(location, path, "Expected redirect to <{path}>, but was <{location}>");

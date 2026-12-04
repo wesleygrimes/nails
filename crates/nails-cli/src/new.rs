@@ -21,7 +21,7 @@ fn parse(args: &[String]) -> Result<(String, Database), String> {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if arg == "-d" || arg == "--database" {
-            database = iter.next().ok_or("Usage: nails new APP_PATH [-d sqlite3|postgresql]")?.clone();
+            database.clone_from(iter.next().ok_or("Usage: nails new APP_PATH [-d sqlite3|postgresql]")?);
         } else if let Some(value) = arg.strip_prefix("--database=") {
             database = value.to_string();
         } else if !arg.starts_with('-') && path.is_none() {
@@ -145,7 +145,7 @@ mod tests {
     use super::*;
 
     fn args(list: &[&str]) -> Vec<String> {
-        list.iter().map(|s| s.to_string()).collect()
+        list.iter().map(ToString::to_string).collect()
     }
 
     #[test]

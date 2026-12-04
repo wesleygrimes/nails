@@ -69,7 +69,7 @@ pub fn server(root: &Path, args: &[String]) -> Result<(), String> {
                     .map(|(p, _)| p.clone())
                     .or_else(|| snapshot.keys().find(|p| !settled.contains_key(*p)).cloned());
                 snapshot = settled;
-                let what = changed.map(|p| p.strip_prefix(root).unwrap_or(&p).display().to_string()).unwrap_or_default();
+                let what = changed.map_or_default(|p| p.strip_prefix(root).unwrap_or(&p).display().to_string());
                 println!("\n=> {what} changed; rebuilding...");
                 break;
             }

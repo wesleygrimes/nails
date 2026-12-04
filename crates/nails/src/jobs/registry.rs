@@ -108,7 +108,7 @@ fn deserialize_job_from_config<J: Job>(args: &serde_json::Value) -> Result<J> {
         return Ok(job);
     }
     // Support unit structs (`struct MyJob;`) when recurring.yml omits `args:` (defaulting to `{}`).
-    if args.as_object().is_some_and(|m| m.is_empty())
+    if args.as_object().is_some_and(serde_json::Map::is_empty)
         && let Ok(job) = serde_json::from_value::<J>(serde_json::Value::Null)
     {
         return Ok(job);
@@ -265,16 +265,16 @@ pub fn install(mut jobs: Jobs) {
     if !jobs.handlers.contains_key(crate::mailer::MailDeliveryJob::name()) {
         jobs.register::<crate::mailer::MailDeliveryJob>();
     }
-    let mut slot = REGISTRY.write().unwrap_or_else(|e| e.into_inner());
+    let mut slot = REGISTRY.write().unwrap_or_else(std::sync::PoisonError::into_inner);
     *slot = Some(Arc::new(jobs));
 }
 
 /// Returns the currently installed [`Jobs`] registry (for external queue backend crates).
 pub fn current_registry() -> Arc<Jobs> {
-    if let Some(reg) = REGISTRY.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+    if let Some(reg) = REGISTRY.read().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
         return reg.clone();
     }
-    let mut slot = REGISTRY.write().unwrap_or_else(|e| e.into_inner());
+    let mut slot = REGISTRY.write().unwrap_or_else(std::sync::PoisonError::into_inner);
     slot.get_or_insert_with(|| {
         let mut jobs = Jobs::default();
         jobs.register::<crate::mailer::MailDeliveryJob>();
@@ -307,7 +307,7 @@ fn warn_unsupported_concurrency(adapter: &dyn QueueAdapter, envelope: &JobEnvelo
     }
     static WARNED: OnceLock<Mutex<HashSet<(&'static str, String)>>> = OnceLock::new();
     let seen = WARNED.get_or_init(|| Mutex::new(HashSet::new()));
-    if seen.lock().unwrap_or_else(|e| e.into_inner()).insert((adapter.name(), envelope.job_class.clone())) {
+    if seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert((adapter.name(), envelope.job_class.clone())) {
         crate::log(format!(
             "[ActiveJob] Adapter '{}' does not support concurrency limits; ignoring concurrency limit for {} (warning logged once per adapter/job).",
             adapter.name(),
@@ -384,7 +384,7 @@ fn enqueue_now<J: Job>(mut job: J, mut ctx: EnqueueCtx, adapter: Arc<dyn QueueAd
     }
 
     let mut envelope = JobEnvelope::build_for(&job, ctx.queue_name.clone(), ctx.priority, ctx.metadata.clone())?;
-    envelope.job_id = ctx.job_id.clone();
+    envelope.job_id.clone_from(&ctx.job_id);
     envelope.scheduled_at = ctx.scheduled_at;
     envelope.extensions = ctx.extensions.clone();
     warn_unsupported_concurrency(adapter.as_ref(), &envelope);
@@ -725,7 +725,7 @@ impl<'a> ExecContext<'a> {
             self.envelope.job_class,
             self.envelope.job_id,
             self.envelope.executions,
-            err.map(|e| format!(", due to a {} ({e})", e.class_name())).unwrap_or_default()
+            err.map_or_default(|e| format!(", due to a {} ({e})", e.class_name()))
         ));
 
         (ExecutionOutcome::Rescheduled { envelope: self.envelope, scheduled_at, last_error: err.map(ToString::to_string), is_resume: true }, None)
@@ -861,7 +861,7 @@ fn log_enqueued(adapter_name: &str, envelope: &JobEnvelope, log_arguments: bool)
 }
 
 fn log_perform_start(tag: &str, envelope: &JobEnvelope, adapter_name: &str, log_arguments: bool) {
-    let enqueued = envelope.enqueued_at.map(|t| format!(" enqueued at {}", t.format("%Y-%m-%dT%H:%M:%SZ"))).unwrap_or_default();
+    let enqueued = envelope.enqueued_at.map_or_default(|t| format!(" enqueued at {}", t.format("%Y-%m-%dT%H:%M:%SZ")));
     let args = if log_arguments { format!(" with arguments: {}", preview(&envelope.job_class, &envelope.arguments.to_string())) } else { String::new() };
     crate::log(format!("{tag} Performing {} (Job ID: {}) from {adapter_name}({}){enqueued}{args}", envelope.job_class, envelope.job_id, envelope.queue_name));
 }
@@ -885,7 +885,7 @@ fn ms(started: Instant) -> f64 {
 }
 
 fn panic_message(panic: Box<dyn std::any::Any + Send>) -> String {
-    let msg = panic.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| panic.downcast_ref::<String>().cloned());
+    let msg = panic.downcast_ref::<&str>().map(ToString::to_string).or_else(|| panic.downcast_ref::<String>().cloned());
     format!("job panicked: {}", msg.unwrap_or_else(|| "unknown panic".into()))
 }
 

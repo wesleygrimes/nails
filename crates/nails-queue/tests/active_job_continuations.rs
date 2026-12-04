@@ -160,7 +160,7 @@ impl Job for LinearJob {
 #[test]
 fn multi_step_job_runs_to_completion_in_one_execution() {
     setup();
-    let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = DB_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let run = next_run();
 
     let id: i64 = LinearJob { run }.perform_later().unwrap().provider_job_id().unwrap().parse().unwrap();
@@ -282,7 +282,7 @@ impl Job for SparseIdCursorJob {
     fn perform(&mut self, ctx: &mut JobCtx) -> Result<()> {
         ctx.step_advancing("rename", 0i64, |step| {
             let mut sorted = self.ids.clone();
-            sorted.sort();
+            sorted.sort_unstable();
             let start = *step.cursor();
             record_event(self.run, format!("start={start},resumed={}", step.is_resumed()));
             for id in sorted.into_iter().filter(|&id| id >= start) {
@@ -447,7 +447,7 @@ impl Job for StatefulAttributesJob {
 #[test]
 fn mutated_self_fields_persist_across_db_resumptions() {
     setup();
-    let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = DB_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let run = next_run();
 
     let id: i64 =
@@ -808,7 +808,7 @@ impl Job for TxBetweenStepsJob {
 #[test]
 fn open_transaction_guard_fails_immediately_before_stopping_and_never_resumes() {
     setup();
-    let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = DB_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 
     // 1. step.checkpoint() inside nails::transaction
     let run1 = next_run();

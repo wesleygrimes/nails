@@ -64,12 +64,12 @@ fn reset_database(app: &AppState) {
             Ok(())
         })
     })
-    .and_then(|_| crate::testing::load_fixtures(&app.root.join("test/fixtures")))
+    .and_then(|()| crate::testing::load_fixtures(&app.root.join("test/fixtures")))
     .expect("reset the system test database");
     crate::mailer::clear_deliveries();
 }
 
-/// Quotes `s` as an XPath string literal.
+/// Quotes `s` as an `XPath` string literal.
 fn xpath_literal(s: &str) -> String {
     if !s.contains('\'') {
         format!("'{s}'")
@@ -105,7 +105,7 @@ pub struct SystemTest {
 impl SystemTest {
     pub fn new(application: fn() -> Application) -> Self {
         // A failed test poisons the lock; the next one still runs.
-        let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let server = server(application);
         reset_database(&server.app);
         let page = server.chrome.new_page().unwrap_or_else(|e| panic!("could not open a browser tab: {e}"));
@@ -210,42 +210,42 @@ impl SystemTest {
     /// `assert_text "Post was successfully created."`
     #[track_caller]
     pub fn assert_text(&self, text: &str) {
-        let found = self.eventually(|| self.page_text().contains(text));
+        let found = Self::eventually(|| self.page_text().contains(text));
         assert!(found, "expected to find text {text:?} in {:?}", self.page_text());
     }
 
     /// `assert_no_text "Hello"`
     #[track_caller]
     pub fn assert_no_text(&self, text: &str) {
-        let gone = self.eventually(|| !self.page_text().contains(text));
+        let gone = Self::eventually(|| !self.page_text().contains(text));
         assert!(gone, "expected not to find text {text:?} in {:?}", self.page_text());
     }
 
     /// `assert_selector "h1"`
     #[track_caller]
     pub fn assert_selector(&self, css: &str) {
-        let found = self.eventually(|| self.visible_count(css, None) > 0);
+        let found = Self::eventually(|| self.visible_count(css, None) > 0);
         assert!(found, "expected to find visible css {css:?}");
     }
 
     /// `assert_selector "h1", text: "Posts"`
     #[track_caller]
     pub fn assert_selector_with_text(&self, css: &str, text: &str) {
-        let found = self.eventually(|| self.visible_count(css, Some(text)) > 0);
+        let found = Self::eventually(|| self.visible_count(css, Some(text)) > 0);
         assert!(found, "expected to find visible css {css:?} with text {text:?}");
     }
 
     /// `assert_selector "li", count: 2`
     #[track_caller]
     pub fn assert_selector_count(&self, css: &str, n: usize) {
-        let matches = self.eventually(|| self.visible_count(css, None) == n);
+        let matches = Self::eventually(|| self.visible_count(css, None) == n);
         assert!(matches, "expected to find {n} visible css {css:?}, found {}", self.visible_count(css, None));
     }
 
     /// `assert_no_selector ".error"`
     #[track_caller]
     pub fn assert_no_selector(&self, css: &str) {
-        let gone = self.eventually(|| self.visible_count(css, None) == 0);
+        let gone = Self::eventually(|| self.visible_count(css, None) == 0);
         assert!(gone, "expected not to find visible css {css:?}");
     }
 
@@ -254,7 +254,7 @@ impl SystemTest {
     #[track_caller]
     pub fn assert_current_path(&self, path: &str) {
         let with_query = path.contains('?');
-        let matches = self.eventually(|| self.current_path(with_query) == path);
+        let matches = Self::eventually(|| self.current_path(with_query) == path);
         assert!(matches, "expected the current path to be {path:?}, but was {:?}", self.current_path(true));
     }
 
@@ -266,7 +266,7 @@ impl SystemTest {
     /// page mid-script counts as done, so a click is never repeated.
     #[track_caller]
     fn act(&self, script: &str) -> bool {
-        self.eventually(|| match self.page.evaluate(script) {
+        Self::eventually(|| match self.page.evaluate(script) {
             Ok(v) => v.as_bool().unwrap_or(false),
             Err(e) if e.contains("context") => true,
             Err(e) => panic!("{e}"),
@@ -286,7 +286,7 @@ impl SystemTest {
     }
 
     fn visible_count(&self, css: &str, text: Option<&str>) -> usize {
-        let text_check = text.map(|t| format!(" && el.innerText.includes({})", js(t))).unwrap_or_default();
+        let text_check = text.map_or_default(|t| format!(" && el.innerText.includes({})", js(t)));
         let script = format!("[...document.querySelectorAll({})].filter(el => el.getClientRects().length > 0{text_check}).length", js(css));
         match self.page.evaluate(&script) {
             Ok(v) => v.as_u64().unwrap_or(0) as usize,
@@ -297,7 +297,7 @@ impl SystemTest {
 
     /// Waits for a document without the mark to finish loading.
     fn wait_for_new_page(&self) -> bool {
-        self.eventually(|| self.eval_bool("window.__nailsPage === undefined && document.readyState === 'complete'"))
+        Self::eventually(|| self.eval_bool("window.__nailsPage === undefined && document.readyState === 'complete'"))
     }
 
     fn eval_bool(&self, script: &str) -> bool {
@@ -313,7 +313,7 @@ impl SystemTest {
         self.page.evaluate(script).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
     }
 
-    fn eventually(&self, mut check: impl FnMut() -> bool) -> bool {
+    fn eventually(mut check: impl FnMut() -> bool) -> bool {
         let deadline = Instant::now() + WAIT;
         loop {
             if check() {
