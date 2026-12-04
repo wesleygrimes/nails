@@ -5,15 +5,17 @@ use std::collections::BTreeMap;
 use crate::session::{constant_time_eq, sign};
 
 /// Parses a `Cookie:` header into name -> raw (still escaped) value.
+///
+/// The first of two same-named cookies wins, like Rack: browsers send the
+/// most specific path first, and a sibling subdomain's planted cookie later.
 pub(crate) fn parse(header: Option<&str>) -> BTreeMap<String, String> {
-    header
-        .into_iter()
-        .flat_map(|h| h.split(';'))
-        .filter_map(|pair| {
-            let (k, v) = pair.trim().split_once('=')?;
-            Some((k.to_string(), unescape(v)))
-        })
-        .collect()
+    let mut cookies = BTreeMap::new();
+    for pair in header.into_iter().flat_map(|h| h.split(';')) {
+        if let Some((k, v)) = pair.trim().split_once('=') {
+            cookies.entry(k.to_string()).or_insert_with(|| unescape(v));
+        }
+    }
+    cookies
 }
 
 pub(crate) fn escape(value: &str) -> String {
@@ -111,6 +113,11 @@ impl Cookies {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_of_duplicate_cookies_wins() {
+        assert_eq!(parse(Some("_app_session=mine; theme=dark; _app_session=planted")).get("_app_session").map(String::as_str), Some("mine"));
+    }
 
     #[test]
     fn signed_and_encrypted_round_trip() {
