@@ -2,6 +2,7 @@
 name = "nails"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Rails conventions in Rust: Active Record-style models, controllers, views, migrations, jobs, mailers and tests"

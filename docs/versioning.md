@@ -44,7 +44,8 @@ These can change in any release:
 - Items marked `#[doc(hidden)]`, and the `nails::__private` module that
   generated code uses.
 - Human-readable output: log lines, error message wording, CLI help text.
-- The minimum supported Rust version. Raising it is noted in the changelog.
+- The minimum supported Rust version, `rust-version` in the workspace
+  `Cargo.toml`. CI builds with it, and raising it is noted in the changelog.
 - Dependencies Nails doesn't re-export.
 
 ## When in doubt
