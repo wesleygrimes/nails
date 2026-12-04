@@ -1251,7 +1251,42 @@ dependencies = [
 ]
 
 [[package]]
-name = "nails"
+name = "nails-cli"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "cruet",
+ "nails-rs",
+]
+
+[[package]]
+name = "nails-macros"
+version = "0.1.0"
+dependencies = [
+ "cruet",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "nails-queue"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "chrono-tz",
+ "croner",
+ "hostname",
+ "libc",
+ "nails-rs",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+]
+
+[[package]]
+name = "nails-rs"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
@@ -1291,41 +1326,6 @@ dependencies = [
  "tower-http",
  "uuid",
  "webpki-roots",
-]
-
-[[package]]
-name = "nails-cli"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "cruet",
- "nails",
-]
-
-[[package]]
-name = "nails-macros"
-version = "0.1.0"
-dependencies = [
- "cruet",
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
-name = "nails-queue"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "chrono-tz",
- "croner",
- "hostname",
- "libc",
- "nails",
- "serde",
- "serde_json",
- "serde_yaml",
- "tempfile",
 ]
 
 [[package]]

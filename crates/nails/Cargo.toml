@@ -1,13 +1,21 @@
 [package]
-name = "nails"
+# `nails` on crates.io belongs to an unrelated crate. The library keeps the
+# name `nails`, so code still says `use nails::...`.
+name = "nails-rs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Rails conventions in Rust: Active Record-style models, controllers, views, migrations, jobs, mailers and tests"
+documentation = "https://docs.rs/nails-rs"
+readme = "README.md"
+description = "Rails 8.1 conventions in Rust: models, controllers, views, migrations, jobs, mailers and tests"
 keywords = ["web", "framework", "rails", "mvc", "orm"]
 categories = ["web-programming::http-server", "database"]
+
+[lib]
+name = "nails"
 
 [dependencies]
 aes-gcm = "0.11"

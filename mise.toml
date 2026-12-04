@@ -91,7 +91,7 @@ description = "Test the framework and queue against a disposable PostgreSQL data
 run = '''
 if [ -f .worktree.env ]; then . ./.worktree.env; fi
 : "${NAILS_TEST_DATABASE_URL:?Set NAILS_TEST_DATABASE_URL to a disposable database. These tests drop and recreate it.}"
-cargo test --locked -p nails -p nails-queue --features postgres --test postgres -- --nocapture
+cargo test --locked -p nails-rs -p nails-queue --features postgres --test postgres -- --nocapture
 '''
 
 [tasks.e2e]

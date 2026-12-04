@@ -8,7 +8,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-nails = { path = "__NAILS_PATH__" }
+nails = { package = "nails-rs", path = "__NAILS_PATH__" }
 nails-queue = { path = "__NAILS_QUEUE_PATH__" }
 serde = { version = "1", features = ["derive"] }
 

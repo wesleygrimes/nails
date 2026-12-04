@@ -61,7 +61,7 @@ case "$adapter" in
   sqlite) adapter=sqlite3 ;;
 esac
 
-cargo run --quiet --locked --manifest-path "$repo/Cargo.toml" -p nails \
+cargo run --quiet --locked --manifest-path "$repo/Cargo.toml" -p nails-rs \
   --example prepare_e2e -- "$PWD" "$adapter"
 
 if [[ "$adapter" == postgresql ]]; then

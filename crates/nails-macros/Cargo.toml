@@ -3,10 +3,13 @@ name = "nails-macros"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "The #[nails::model] macro for Nails"
-keywords = ["derive", "orm", "rails"]
+documentation = "https://docs.rs/nails-macros"
+readme = "README.md"
+description = "Procedural macros for the Nails web framework"
+keywords = ["rails", "orm", "macros", "nails"]
 categories = ["development-tools::procedural-macro-helpers"]
 
 [dependencies]
