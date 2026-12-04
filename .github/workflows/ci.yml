@@ -36,7 +36,18 @@ jobs:
           bootstrap: true
           bootstrap_skip: task
       - uses: Swatinem/rust-cache@v2
-      - run: mise test
+      - name: Run tests and check for leftover SQLite databases
+        run: |
+          TMPDIR=$(mktemp -d)
+          export TMPDIR
+          trap 'rm -rf "$TMPDIR"' EXIT
+          mise test
+          leftovers=$(find "$TMPDIR" -type f -name '*.sqlite3*')
+          if [[ -n "$leftovers" ]]; then
+            echo "Tests left SQLite files in the temporary directory:"
+            echo "$leftovers"
+            exit 1
+          fi
 
   postgres:
     runs-on: ubuntu-latest

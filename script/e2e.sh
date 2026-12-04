@@ -22,8 +22,7 @@ cargo build --locked --quiet -p nails-cli
 nails="$CARGO_TARGET_DIR/debug/nails"
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/nails_e2e_XXXXXXXXXX")"
-# Cargo can cache dependencies across runs. Give the generated crate its own
-# name so simultaneous runs don't reuse another app's compiled migrations.
+# Parallel Postgres runs need distinct database names.
 app_name=$(basename "$work" | tr '[:upper:]' '[:lower:]')
 cleanup_databases=false
 cleanup() {
@@ -36,9 +35,9 @@ cleanup() {
   exit "$status"
 }
 trap cleanup EXIT
-# Each app's generated runner has the same example name.
-export CARGO_BUILD_BUILD_DIR="${CARGO_BUILD_BUILD_DIR:-$CARGO_TARGET_DIR}"
+# Remove the generated app's binaries and intermediate files together on exit.
 export CARGO_TARGET_DIR="$work/target"
+export CARGO_BUILD_BUILD_DIR="$CARGO_TARGET_DIR"
 cd "$work"
 cp "$repo/rust-toolchain.toml" .
 "$nails" new "$app_name" "$@"

@@ -1,6 +1,8 @@
 //! Solid Queue recurring schedules, multi-pool `config/queue.yml` supervisor,
 //! wildcard + pause `QueueSelector`, `Jobs::on_terminal_failure`, and ops APIs.
 
+mod common;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -17,22 +19,16 @@ use nails_queue::{
     prune_dead_processes, queue_stats, retry_all_failed, retry_failed, spawn_supervisor, sync_static_tasks, tick_recurring_tasks, work_off,
 };
 use serde::{Deserialize, Serialize};
-use tempfile::TempDir;
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
-static TEST_DB: OnceLock<TempDir> = OnceLock::new();
 static EVENTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 static TERMINAL_FAILURES: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 static CMD_HITS: AtomicUsize = AtomicUsize::new(0);
 
 fn lock_and_reset() -> std::sync::MutexGuard<'static, ()> {
     let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    TEST_DB.get_or_init(|| {
-        let tmp = tempfile::tempdir().unwrap();
-        let db = tmp.path().join("solid_queue_recurring_ops.sqlite3");
-        nails::record::establish_connection(&db);
+    common::setup_database("solid_queue_recurring_ops.sqlite3", || {
         let _ = work_off();
-        tmp
     });
     let _ = with_connection(|c| {
         for table in [

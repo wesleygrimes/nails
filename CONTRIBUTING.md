@@ -24,7 +24,12 @@ with your system package manager before bootstrap.
 ## Make a change
 
 Run `mise test nails-cli` to test the CLI crate, or `mise test` for the whole
-workspace. Use `mise tasks` to list all development commands.
+workspace. Use `mise tasks` to list all development commands. To reclaim build
+space, run `mise clean`. The next build or test recompiles the workspace and
+its dependencies. If disk space is tight, use
+`CARGO_PROFILE_TEST_DEBUG=line-tables-only mise test` after cleaning. Test
+backtraces still show file names and line numbers, but interactive debuggers
+have less information about local variables.
 
 Open an issue first if you propose a new or changed public API, a change to
 the shape of a generated app (such as its file layout), or a deliberate

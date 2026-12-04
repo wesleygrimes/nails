@@ -3,6 +3,8 @@
 //! future-scheduled jobs, retry slot release, bulk sorted dispatch, and
 //! `maintain_concurrency()`.
 
+mod common;
+
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -13,20 +15,14 @@ use nails::record::with_connection;
 use nails::testing::{freeze_time, travel};
 use nails_queue::{SupervisorConfig, WorkerConfig, maintain_concurrency, spawn_supervisor, work_off};
 use serde::{Deserialize, Serialize};
-use tempfile::TempDir;
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
-static TEST_DB: OnceLock<TempDir> = OnceLock::new();
 static EVENTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 
 fn lock_and_reset() -> std::sync::MutexGuard<'static, ()> {
     let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    TEST_DB.get_or_init(|| {
-        let tmp = tempfile::tempdir().unwrap();
-        let db = tmp.path().join("solid_queue_concurrency.sqlite3");
-        nails::record::establish_connection(&db);
+    common::setup_database("solid_queue_concurrency.sqlite3", || {
         let _ = work_off();
-        tmp
     });
     let _ = with_connection(|c| {
         for table in ["nails_job_batch_executions", "nails_job_batches", "nails_job_semaphores", "nails_job_pauses", "nails_jobs"] {
