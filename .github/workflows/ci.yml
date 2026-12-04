@@ -39,6 +39,11 @@ jobs:
               - '!.all-contributorsrc'
               - '!.github/ISSUE_TEMPLATE/**'
               - '!.github/FUNDING.yml'
+              # Agent tooling, which no job below runs.
+              - '!.agents/**'
+              - '!.claude/**'
+              - '!script/worktree'
+              - '!script/tidy'
 
   lint:
     needs: changes

@@ -66,9 +66,9 @@ land() {
   git merge-base --is-ancestor origin/main HEAD ||
     die "behind origin/main: run git merge origin/main, then land again"
 
-  # Matches CI, which skips the Rust jobs for Markdown-only changes.
+  # Matches the docs and tooling paths for which CI skips the Rust jobs.
   changed=$(git diff --name-only origin/main...HEAD)
-  if grep -qv '\.md$' <<<"$changed"; then
+  if grep -qEv '\.md$|^docs/|^LICENSE-|^\.all-contributorsrc$|^\.github/(ISSUE_TEMPLATE/|FUNDING\.yml$)|^\.agents/|^\.claude/|^script/(worktree|tidy)$' <<<"$changed"; then
     mise check
   fi
 
