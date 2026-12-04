@@ -1,6 +1,33 @@
 # Rails → Nails
 
 How Rails code and commands map to Nails. Back to the [README](../README.md).
+What counts as parity is set out in [the scope doc](scope.md).
+
+## Status
+
+How far each part of Rails 8.1 is covered. Done means the common API is
+there, not every option. Each gap links the one issue that tracks it.
+
+| Rails 8.1 | Status | What's left |
+|---|---|---|
+| Active Record | partial | MySQL adapter ([#13](https://github.com/wesleygrimes/nails/issues/13)) |
+| Active Model (validations, dirty tracking, secure password) | done | |
+| Action Pack (routes, controllers) | done | |
+| Action View | done | |
+| Active Job and Solid Queue | done | |
+| Action Mailer | done | |
+| Testing | partial | `fixture_file_upload` and multipart posts ([#166](https://github.com/wesleygrimes/nails/issues/166)) |
+| Command line and generators | done | |
+| Active Storage | missing | [#7](https://github.com/wesleygrimes/nails/issues/7) |
+| Action Cable | missing | [#8](https://github.com/wesleygrimes/nails/issues/8) |
+| Action Text | missing | [#171](https://github.com/wesleygrimes/nails/issues/171) |
+| Action Mailbox | missing | [#172](https://github.com/wesleygrimes/nails/issues/172) |
+| Caching and Solid Cache | missing | [#169](https://github.com/wesleygrimes/nails/issues/169) |
+| I18n | missing | [#170](https://github.com/wesleygrimes/nails/issues/170) |
+| Hotwire | partial | Stimulus and Turbo Stream helpers ([#173](https://github.com/wesleygrimes/nails/issues/173)) |
+| Kamal | missing | [#12](https://github.com/wesleygrimes/nails/issues/12) |
+
+When a gap closes, update its row in the same pull request.
 
 ## Active Record
 
@@ -150,7 +177,7 @@ How Rails code and commands map to Nails. Back to the [README](../README.md).
 | `travel_to(time) { }`, `travel 1.day { }`, `freeze_time { }` | `travel_to(time, \|\| ...)`, `travel(Duration::from_secs(86_400), \|\| ...)`, `freeze_time(\|\| ...)` (moves `nails::now()` on the test's thread) |
 | `sign_in_as(user)` (from `g authentication`) | `sign_in_as(&mut t, &user)`, `sign_out(&mut t)` in test/test_helpers/session_test_helper.rs |
 | fixtures: `<%= 2.days.ago %>`, `<%= Time.current %>`, `<%= Date.current %>` | `{{ 2.days.ago }}`, `{{ 3.hours.from_now }}`, `{{ now }}`, `{{ today }}` (seconds to weeks; no other Ruby) |
-| `fixture_file_upload`, multipart posts | not yet (needs multipart params, #7) |
+| `fixture_file_upload`, multipart posts | not yet (needs multipart params, [#7](https://github.com/wesleygrimes/nails/issues/7)) |
 | `bin/rails test:system` | `nails test:system` (headless Chrome; fixtures reloaded per test, one test at a time) |
 | `bin/rails g system_test posts` | `nails g system_test posts` (the first adds test/system and the `system-tests` feature) |
 | `visit posts_url; click_on "New post"` | `t.visit(&t.path("posts")); t.click_on("New post")` |
