@@ -71,9 +71,9 @@ and lists any that failed.
 
 When every check is green and `wait` reported no review comments since the
 last push, or the user has answered each one, run `mise worktree:merge`
-without asking. It merges only if the PR's head matches
-your HEAD and every check passed, squash-merges, deletes the remote branch,
-and drops the worktree's database.
+without asking. It merges only if the PR's head matches your HEAD and every
+check passed, squash-merges, deletes the remote branch, fast-forwards `main`
+in the main checkout, and drops the worktree's database.
 
 ## 6. Clean up
 
