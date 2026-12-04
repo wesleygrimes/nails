@@ -31,6 +31,31 @@ run = "cargo clean"
 description = "Remove build output, leftovers from interrupted checks, and merged agent worktrees"
 run = "script/tidy"
 
+[tasks."worktree:setup"]
+description = "Prepare this worktree, including its own test:postgres database"
+run = "script/worktree setup"
+
+[tasks."worktree:land"]
+description = "Check, push, and open or update this branch's pull request"
+usage = '''
+arg "<title>" help="Conventional Commit title"
+arg "<body>" help="File holding the pull request body"
+'''
+run = 'script/worktree land "${usage_title}" "${usage_body}"'
+
+[tasks."worktree:wait"]
+description = "Wait for this branch's pull request checks and list failures"
+run = "script/worktree wait"
+
+[tasks."worktree:merge"]
+description = "Squash-merge this branch's green pull request and clean up"
+run = "script/worktree merge"
+
+[tasks."worktree:teardown"]
+description = "Remove a worktree and its database (mise worktree:teardown NAME)"
+usage = 'arg "[name]" help="Worktree name under .claude/worktrees (default: this one)"'
+run = 'script/worktree teardown ${usage_name:-}'
+
 [tasks.cli]
 description = "Run the nails CLI from this checkout"
 run = "cargo run --locked -p nails-cli --"
@@ -55,6 +80,7 @@ run = "script/check"
 [tasks."test:postgres"]
 description = "Test the framework and queue against a disposable PostgreSQL database"
 run = '''
+if [ -f .worktree.env ]; then . ./.worktree.env; fi
 : "${NAILS_TEST_DATABASE_URL:?Set NAILS_TEST_DATABASE_URL to a disposable database. These tests drop and recreate it.}"
 cargo test --locked -p nails -p nails-queue --features postgres --test postgres -- --nocapture
 '''

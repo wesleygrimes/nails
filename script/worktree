@@ -1,0 +1,175 @@
+#!/usr/bin/env bash
+# The steps of the agent workflow for one worktree. The worktree skill
+# (.agents/skills/worktree) says when to run each one.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+
+die() {
+  echo "worktree: $*" >&2
+  exit 1
+}
+
+is_linked() {
+  [[ "$(git -C "$1" rev-parse --git-dir)" != "$(git -C "$1" rev-parse --git-common-dir)" ]]
+}
+
+primary() {
+  dirname "$(git rev-parse --path-format=absolute --git-common-dir)"
+}
+
+# `git worktree add -b x origin/main` makes main the upstream, so a branch
+# counts as pushed only when its upstream is itself.
+merged() {
+  local branch=$1
+  [[ "$(git config "branch.$branch.merge" || true)" == "refs/heads/$branch" ]] &&
+    ! git rev-parse --verify --quiet "refs/remotes/origin/$branch" >/dev/null
+}
+
+# test:postgres drops and recreates its database, so parallel worktrees each
+# get their own.
+test_db_url() {
+  local base=${NAILS_TEST_DATABASE_URL:-} name query=""
+  [[ -n $base ]] || return 1
+  if [[ $base == *\?* ]]; then
+    query="?${base#*\?}"
+    base=${base%%\?*}
+  fi
+  name=$(basename "$1" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9\n' '_')
+  echo "${base}_${name}${query}"
+}
+
+drop_test_db() {
+  local url=${1%%\?*}
+  command -v psql >/dev/null || return 0
+  psql "${url%/*}/postgres" -qc "drop database if exists \"${url##*/}\"" >/dev/null 2>&1 ||
+    echo "worktree: could not drop database ${url##*/}" >&2
+}
+
+setup() {
+  is_linked . || die "run setup inside a worktree, not the main checkout"
+  local url
+  if url=$(test_db_url "$PWD"); then
+    printf "export NAILS_TEST_DATABASE_URL='%s'\n" "$url" >.worktree.env
+    echo "worktree: mise test:postgres uses $url"
+  fi
+}
+
+land() {
+  local title=${1:-} body=${2:-} branch changed
+  [[ -n $title && -f $body ]] || die "usage: land TITLE BODY_FILE"
+  branch=$(git symbolic-ref --quiet --short HEAD) || die "not on a branch"
+  [[ $branch != main ]] || die "land from a feature branch, not main"
+  [[ -z "$(git status --porcelain)" ]] || die "commit or remove uncommitted changes first"
+  git fetch --quiet origin main
+  git merge-base --is-ancestor origin/main HEAD ||
+    die "behind origin/main: run git merge origin/main, then land again"
+
+  # Matches CI, which skips the Rust jobs for Markdown-only changes.
+  changed=$(git diff --name-only origin/main...HEAD)
+  if grep -qv '\.md$' <<<"$changed"; then
+    mise check
+  fi
+
+  git push --quiet -u origin HEAD
+  if [[ "$(gh pr view --json state -q .state 2>/dev/null)" == OPEN ]]; then
+    gh pr edit --title "$title" --body-file "$body" >/dev/null
+  else
+    gh pr create --title "$title" --body-file "$body" >/dev/null
+  fi
+  gh pr view --json url -q .url
+}
+
+wait_checks() {
+  local pr tries=0
+  pr=$(gh pr view --json number -q .number) || die "no pull request for this branch"
+  # Checks take a few seconds to appear after a push.
+  until gh pr checks "$pr" >/dev/null 2>&1 || [[ $? -ne 1 ]] || ((++tries > 6)); do
+    sleep 10
+  done
+  if gh pr checks "$pr" --watch --fail-fast >/dev/null; then
+    echo "worktree: all checks passed"
+    return
+  fi
+  echo "worktree: failing checks (read logs with gh run view RUN_ID --log-failed):"
+  gh pr checks "$pr" --json name,bucket,link -q '.[] | select(.bucket == "fail") | "\(.name)  \(.link)"'
+  exit 1
+}
+
+merge() {
+  local pr head branch
+  pr=$(gh pr view --json number -q .number) || die "no pull request for this branch"
+  head=$(gh pr view "$pr" --json headRefOid -q .headRefOid)
+  [[ $head == "$(git rev-parse HEAD)" ]] || die "the pull request's head isn't this HEAD: land again first"
+  gh pr checks "$pr" >/dev/null 2>&1 || die "checks aren't all green: run mise worktree:wait"
+  [[ "$(gh pr view "$pr" --json reviewDecision -q .reviewDecision)" != CHANGES_REQUESTED ]] ||
+    die "a reviewer requested changes"
+  gh pr merge "$pr" --squash --match-head-commit "$head"
+  branch=$(git symbolic-ref --short HEAD)
+  git push --quiet origin --delete "$branch" 2>/dev/null || true
+  teardown "$PWD"
+}
+
+teardown() {
+  local tree=${1:-$PWD} branch url
+  [[ -d $tree ]] || tree="$(primary)/.claude/worktrees/$tree"
+  tree=$(cd "$tree" 2>/dev/null && pwd -P) || die "no worktree named ${1:-}"
+  is_linked "$tree" || die "won't tear down the main checkout"
+  [[ -z "$(git -C "$tree" status --porcelain)" ]] ||
+    die "$tree has uncommitted changes: commit or remove them first"
+
+  if [[ -f $tree/.worktree.env ]]; then
+    url=$(sed -n "s/^export NAILS_TEST_DATABASE_URL='\(.*\)'$/\1/p" "$tree/.worktree.env")
+    [[ -z $url ]] || drop_test_db "$url"
+  fi
+
+  # A session can't delete the folder it runs in.
+  if [[ $tree == "$(pwd -P)" ]]; then
+    echo "worktree: cleaned up. Leave this worktree; mise tidy from the main checkout removes it."
+    return
+  fi
+
+  branch=$(git -C "$tree" symbolic-ref --quiet --short HEAD || true)
+  # Agent tools lock their worktrees until the session ends.
+  git worktree remove --force --force "$tree"
+  rm -rf "$tree"
+  if [[ -n $branch ]] && merged "$branch"; then
+    git branch --quiet -D "$branch"
+  fi
+  echo "worktree: removed $tree"
+}
+
+# Merging deletes the branch on GitHub, so a pushed branch whose remote copy
+# is gone is done. Worktrees with uncommitted changes are kept.
+sweep() {
+  is_linked . && return
+  git fetch --quiet --prune origin || return 0
+  git worktree list --porcelain | sed -n 's/^worktree //p' | while read -r tree; do
+    [[ $tree == "$PWD/.claude/worktrees/"* ]] || continue
+    branch=$(git -C "$tree" symbolic-ref --quiet --short HEAD) || continue
+    merged "$branch" || continue
+    [[ -z "$(git -C "$tree" status --porcelain)" ]] || continue
+    teardown "$tree"
+  done
+}
+
+# Claude Code and Codex run this when a session starts.
+hook() {
+  if is_linked .; then
+    setup
+  else
+    sweep
+  fi
+}
+
+case "${1:-}" in
+  setup | land | merge | teardown | sweep | hook)
+    cmd=$1
+    shift
+    "$cmd" "$@"
+    ;;
+  wait) wait_checks ;;
+  *)
+    echo "Usage: script/worktree setup|land TITLE BODY_FILE|wait|merge|teardown [NAME]|sweep|hook" >&2
+    exit 2
+    ;;
+esac
