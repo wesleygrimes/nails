@@ -1377,7 +1377,13 @@ impl<M: Model> Relation<M> {
         self.each_batch(batch_size, Self::ids, |id| *id, |ids| f(Self::new().where_in("id", &ids)))
     }
 
-    fn each_batch<T>(mut self, size: i64, load: impl Fn(Self) -> Result<Vec<T>>, id: impl Fn(&T) -> i64, mut f: impl FnMut(Vec<T>) -> Result<()>) -> Result<()> {
+    fn each_batch<T>(
+        mut self,
+        size: i64,
+        load: impl Fn(Self) -> Result<Vec<T>>,
+        id: impl Fn(&T) -> i64,
+        mut f: impl FnMut(Vec<T>) -> Result<()>,
+    ) -> Result<()> {
         self.check()?;
         // Each batch starts after the last id, so without it every batch would restart at 0.
         if let Some(select) = self.select.as_mut().filter(|s| !s.contains(&"id")) {
