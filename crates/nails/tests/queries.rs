@@ -347,6 +347,15 @@ fn associations_and_includes() {
         })
         .unwrap();
     assert_eq!(sizes, [2, 1]);
+    let mut titles = vec![];
+    Post::query()
+        .select(&["title"])
+        .find_each(2, |p| {
+            titles.push(p.title);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(titles, ["One", "Two", "Three", "Four"], "a select without id still pages by id");
     Post::query().in_batches(3, |batch| batch.update_all(&[("title", &"Renamed")]).map(|_| ())).unwrap();
     assert_eq!(Post::where_eq("title", "Renamed").count().unwrap(), 4);
 
