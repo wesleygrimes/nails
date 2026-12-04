@@ -63,15 +63,16 @@ and lists any that failed.
   once with `gh run rerun RUN_ID --failed`. Otherwise fix it, commit, and land
   again. After 3 rounds of fixes, stop and report what still fails.
 - **Conflict.** `git merge origin/main`, resolve, land again.
-- **Review comment.** `wait` reports how many there are. Read them with
-  `gh pr view --comments`. For each one,
+- **Review comment.** `wait` counts the comments and reviews posted since
+  your last commit. Read them with `gh pr view --comments`. For each one,
   tell the user what it asks and your take, and wait for their answer before
   changing code.
 
 ## 5. Merge
 
-When every check is green and no review comment is waiting on the user, run
-`mise worktree:merge` without asking. It merges only if the PR's head matches
+When every check is green and `wait` reported no review comments since the
+last push, or the user has answered each one, run `mise worktree:merge`
+without asking. It merges only if the PR's head matches
 your HEAD and every check passed, squash-merges, deletes the remote branch,
 and drops the worktree's database.
 

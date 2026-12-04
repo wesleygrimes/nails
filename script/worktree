@@ -100,18 +100,20 @@ wait_checks() {
 }
 
 # Agents need to know whether anyone commented before merging, without composing gh calls of their own.
+# Comments older than the head commit were answered before that push, so only newer ones wait on the user.
 feedback() {
-  local counts comments reviews query='"\(.comments | length) \(.reviews | length)"'
-  if ! counts=$(gh pr view "$1" --json comments,reviews -q "$query" 2>/dev/null) &&
-    ! counts=$(sleep 5 && gh pr view "$1" --json comments,reviews -q "$query" 2>/dev/null); then
+  local counts comments reviews
+  local query='.commits[-1].committedDate as $t | "\([.comments[] | select(.createdAt > $t)] | length) \([.reviews[] | select(.submittedAt > $t)] | length)"'
+  if ! counts=$(gh pr view "$1" --json commits,comments,reviews -q "$query" 2>/dev/null) &&
+    ! counts=$(sleep 5 && gh pr view "$1" --json commits,comments,reviews -q "$query" 2>/dev/null); then
     echo "worktree: couldn't check review comments: run gh pr view $1 --comments"
     return
   fi
   read -r comments reviews <<<"$counts"
   if ((comments + reviews > 0)); then
-    echo "worktree: $comments comments and $reviews reviews on the pull request: read them with gh pr view $1 --comments"
+    echo "worktree: $comments comments and $reviews reviews since the last push: read them with gh pr view $1 --comments"
   else
-    echo "worktree: no review comments"
+    echo "worktree: no review comments since the last push"
   fi
 }
 
