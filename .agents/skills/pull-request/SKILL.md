@@ -14,8 +14,6 @@ anything. This skill only fills in what they don't cover.
 
 - Keep the PR to one change. If the diff does two unrelated things, suggest
   splitting it before going further.
-- If the change affects generated apps, run the matching `mise e2e` task
-  from CONTRIBUTING.md. Landing runs `mise check`.
 - Remove scratch files, plan docs, debug output and temporary comments from
   the diff.
 

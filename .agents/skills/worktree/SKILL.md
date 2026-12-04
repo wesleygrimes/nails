@@ -24,18 +24,17 @@ the latest `main`:
 
 Then run `mise worktree:setup` inside the worktree. The session-start hook
 runs it too, but not for a worktree made mid-session, and running it twice is
-harmless. It creates `tmp/`, and with `NAILS_TEST_DATABASE_URL` set, it gives this worktree its
-own `mise test:postgres` database, so parallel worktrees can't drop each
-other's.
+harmless. It creates `tmp/`, and with `NAILS_TEST_DATABASE_URL` set, it
+gives this worktree its own `mise test:postgres` database, so parallel
+worktrees can't drop each other's.
 
 ## 2. Work
 
 - One change per branch. If the work grows a second change, stop and ask.
 - Run `mise format` before each commit. It takes a second, while a
   formatting miss only shows up when `land` runs the full `mise check`.
-- Commit messages use the
-  [Conventional Commit](https://www.conventionalcommits.org/en/v1.0.0/)
-  format, like the PR title.
+- Commit messages follow the title rules in the
+  [pull-request](../pull-request/SKILL.md#2-title) skill.
 - To pick up changes from `main`, run `git merge origin/main`. Never rebase or
   force-push.
 
