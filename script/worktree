@@ -101,8 +101,12 @@ wait_checks() {
 
 # Agents need to know whether anyone commented before merging, without composing gh calls of their own.
 feedback() {
-  local counts comments reviews
-  counts=$(gh pr view "$1" --json comments,reviews -q '"\(.comments | length) \(.reviews | length)"' 2>/dev/null) || return 0
+  local counts comments reviews query='"\(.comments | length) \(.reviews | length)"'
+  if ! counts=$(gh pr view "$1" --json comments,reviews -q "$query" 2>/dev/null) &&
+    ! counts=$(sleep 5 && gh pr view "$1" --json comments,reviews -q "$query" 2>/dev/null); then
+    echo "worktree: couldn't check review comments: run gh pr view $1 --comments"
+    return
+  fi
   read -r comments reviews <<<"$counts"
   if ((comments + reviews > 0)); then
     echo "worktree: $comments comments and $reviews reviews on the pull request: read them with gh pr view $1 --comments"
@@ -174,7 +178,15 @@ hook() {
     setup
   else
     sweep
+    fast_forward_main
   fi
+}
+
+# sweep has just fetched. The main checkout's main is never committed to, so
+# keep it current; a checkout on another branch or with changes is left alone.
+fast_forward_main() {
+  [[ "$(git symbolic-ref --quiet --short HEAD)" == main && -z "$(git status --porcelain)" ]] || return 0
+  git merge --ff-only --quiet origin/main 2>/dev/null || true
 }
 
 case "${1:-}" in
