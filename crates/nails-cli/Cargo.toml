@@ -2,6 +2,7 @@
 name = "nails-cli"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "The nails command: new apps, generators, server, console and tests"
