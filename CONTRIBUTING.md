@@ -49,6 +49,10 @@ affects generated apps, run the relevant checks. Use `mise e2e` for a
 SQLite app, `mise e2e:api` for an API-only app, or `mise e2e:postgres` for
 [Postgres](#postgres).
 
+If you add or update a dependency, run `mise deny`. It fails on security
+advisories, licenses outside the list in `deny.toml`, and a second version of
+a crate that is already in the tree.
+
 The generated-app checks compile browser tests. To execute them, install
 Chrome or Chromium and run `cargo test --test system` from a scaffolded app.
 Set `CHROME_PATH` to the browser executable if needed.

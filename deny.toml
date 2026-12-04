@@ -1,0 +1,52 @@
+[graph]
+all-features = true
+# Crates only built for other targets, like wasi, would otherwise count as duplicates.
+targets = [
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "x86_64-apple-darwin",
+  "aarch64-apple-darwin",
+  "x86_64-pc-windows-msvc",
+]
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = [
+  { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; moving to jiff in #177" },
+  { id = "RUSTSEC-2026-0555", reason = "chrono-tz is unmaintained; moving to jiff in #177" },
+]
+
+[licenses]
+version = 2
+allow = [
+  "0BSD",
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "CDLA-Permissive-2.0",
+  "ISC",
+  "MIT",
+  "MPL-2.0",
+  "Unicode-3.0",
+  "Zlib",
+]
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+# Older versions that upstream crates still pin. Remove an entry once they move.
+skip = [
+  { crate = "base64@0.22", reason = "postgres-protocol" },
+  { crate = "const-oid@0.9", reason = "x509-cert 0.2, via tokio-postgres-rustls" },
+  { crate = "fallible-iterator@0.2", reason = "postgres" },
+  { crate = "phf@0.12", reason = "chrono-tz, until #177" },
+  { crate = "phf_shared@0.12", reason = "chrono-tz, until #177" },
+  { crate = "phf@0.13", reason = "tokio-postgres" },
+  { crate = "phf_shared@0.13", reason = "tokio-postgres" },
+  { crate = "syn@2", reason = "der_derive, derive_more-impl and phf_macros" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
