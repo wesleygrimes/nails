@@ -46,10 +46,16 @@ jobs:
               - '!script/worktree'
               - '!script/tidy'
 
+  # Contributors bootstrap on macOS, so lint and test run there as well.
   lint:
+    name: lint (${{ matrix.os }})
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v7
       - uses: jdx/mise-action@v5
@@ -103,9 +109,14 @@ jobs:
       - run: cargo "+$MSRV" check --locked --workspace --all-targets --all-features
 
   test:
+    name: test (${{ matrix.os }})
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v7
       - uses: jdx/mise-action@v5
