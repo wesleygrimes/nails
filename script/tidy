@@ -30,3 +30,22 @@ if command -v psql >/dev/null && psql --host=localhost -d postgres -c '' >/dev/n
       fi
     done
 fi
+
+# From the main checkout, also remove agent worktrees whose pull request has
+# merged. Merging deletes the branch on GitHub, so a pushed branch whose
+# remote copy is gone is done. Worktrees with uncommitted changes are kept.
+if [[ "$(git rev-parse --git-dir)" == "$(git rev-parse --git-common-dir)" ]]; then
+  git fetch --quiet --prune origin
+  git worktree list --porcelain | sed -n 's/^worktree //p' | while read -r tree; do
+    [[ "$tree" == "$PWD/.claude/worktrees/"* ]] || continue
+    branch=$(git -C "$tree" symbolic-ref --quiet --short HEAD) || continue
+    git config "branch.$branch.merge" >/dev/null || continue
+    git rev-parse --verify --quiet "refs/remotes/origin/$branch" >/dev/null && continue
+    [[ -z "$(git -C "$tree" status --porcelain)" ]] || continue
+    # Agent tools lock their worktrees until the session ends.
+    git worktree remove --force --force "$tree"
+    rm -rf "$tree"
+    git branch --quiet -D "$branch"
+    echo "removed merged worktree $tree"
+  done
+fi

@@ -17,7 +17,8 @@ new checkout or worktree reuses compiled crates instead of rebuilding them.
 Finish by running `mise check` (plus any `mise e2e` task the change needs),
 opening the pull request, and then running `mise tidy`. It removes this
 checkout's build folder and anything interrupted checks left in the temporary
-directory or in Postgres.
+directory or in Postgres. Run from the main checkout, it also removes agent
+worktrees whose pull request has merged.
 
 ## Rules for agents
 

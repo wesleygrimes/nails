@@ -28,7 +28,7 @@ description = "Remove Cargo build artifacts"
 run = "cargo clean"
 
 [tasks.tidy]
-description = "Remove this checkout's build folder and leftovers from interrupted checks"
+description = "Remove build output, leftovers from interrupted checks, and merged agent worktrees"
 run = "script/tidy"
 
 [tasks.cli]
