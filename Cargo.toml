@@ -7,3 +7,42 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/wesleygrimes/nails"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+# Most public functions return Result for the same reasons; an Errors section on each repeats them.
+missing_errors_doc = "allow"
+# Panics are on invariant breaks, not caller input; a Panics section on each is noise.
+missing_panics_doc = "allow"
+# Would put #[must_use] on hundreds of getters and constructors without catching real bugs.
+must_use_candidate = "allow"
+# Same for builder methods that return Self; dropping one is already obvious at the call site.
+return_self_not_must_use = "allow"
+# Fixing these means changing public signatures (taking &T instead of T).
+needless_pass_by_value = "allow"
+# Wants Job::queue to return &'static str, which would stop jobs picking a queue from their own fields.
+unnecessary_literal_bound = "allow"
+# Generators and SQL builders read better with push_str(&format!()) than write!() plus an ignored fmt::Result.
+format_push_string = "allow"
+format_collect = "allow"
+# Integer casts between SQLite's i64 and Rust's usize/u64/f64 are deliberate and bounded.
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_sign_loss = "allow"
+cast_precision_loss = "allow"
+# Splitting long generator and dispatch functions would be a refactor, not a lint fix.
+too_many_lines = "allow"
+# assert!(x.is_empty()) reads better than the suggested assert_eq!(x, [] as [T; 0]).
+assert_is_empty = "allow"
+# Drop guards and one-off helper types read best right next to the code that uses them.
+items_after_statements = "allow"
+# Controller actions and job callbacks return Result to fit the handler signature, even when they can't fail.
+unnecessary_wraps = "allow"
+# Flags pairs like is_am/is_pm that are already clear.
+similar_names = "allow"
+# Separate arms often name distinct cases (e.g. "ok" before the catch-all) even when the bodies match.
+match_same_arms = "allow"
+# Rust sources are always lowercase .rs; matching .RS too would change behavior.
+case_sensitive_file_extension_comparisons = "allow"
+# Generator templates use r##"..."## throughout so editing one never needs re-hashing.
+needless_raw_string_hashes = "allow"

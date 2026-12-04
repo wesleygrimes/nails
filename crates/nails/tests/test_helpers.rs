@@ -1,4 +1,4 @@
-//! nails::testing helpers: time travel, job, mail, continuation, and change
+//! `nails::testing` helpers: time travel, job, mail, continuation, and change
 //! assertions, and fixture placeholders. Its own binary because the job
 //! registry and database config are process-global.
 
@@ -44,7 +44,7 @@ fn sample_message(subject: &str) -> Message {
 fn time_travel() {
     travel_to(at(1), || {
         assert_eq!(nails::now(), at(1));
-        travel(Duration::from_secs(86_400), || assert_eq!(nails::now(), at(2)));
+        travel(Duration::from_hours(24), || assert_eq!(nails::now(), at(2)));
         assert_eq!(nails::now(), at(1));
         assert!(fails(|| {
             travel_to(at(9), || panic!("restored anyway"));

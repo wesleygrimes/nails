@@ -229,7 +229,7 @@ fn insert_rows_with_slots(rows: &[(&JobEnvelope, DateTime, Option<i64>, Option<D
         let exc = serde_json::to_string(&job.exception_executions).unwrap_or_else(|_| "{}".into());
         let cont = job.continuation.as_ref().and_then(|c| serde_json::to_string(c).ok());
         let meta = serde_json::to_string(&job.metadata).unwrap_or_else(|_| "{}".into());
-        let c_limit = job.concurrency_limit.map(|v| v as i64);
+        let c_limit = job.concurrency_limit.map(i64::from);
         let c_dur = job.concurrency_duration_secs.map(|v| v as i64);
         let c_conflict = job.concurrency_on_conflict.map(|v| v.as_str().to_string());
         placeholders.push("(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");

@@ -39,7 +39,7 @@ impl PrivateDir {
         loop {
             let dir = parent.join(format!("nails-credentials-{}", creds::generate_key()));
             match DirBuilder::new().mode(0o700).create(&dir) {
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
                 result => return result.map(|()| Self(Some(dir))),
             }
         }

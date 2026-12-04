@@ -16,3 +16,6 @@ nails = { version = "0.1.0", path = "../nails" }
 [[bin]]
 name = "nails"
 path = "src/main.rs"
+
+[lints]
+workspace = true

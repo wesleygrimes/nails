@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn lock_and_reset() -> std::sync::MutexGuard<'static, ()> {
-    let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let guard = TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     common::setup_database("active_job_lifecycle.sqlite3", || {
         with_connection(|c| {
             c.execute_batch(
@@ -59,15 +59,15 @@ fn events() -> &'static Mutex<Vec<String>> {
 }
 
 fn clear_events() {
-    events().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    events().lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
 }
 
 fn push_event(ev: impl Into<String>) {
-    events().lock().unwrap_or_else(|e| e.into_inner()).push(ev.into());
+    events().lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(ev.into());
 }
 
 fn take_events() -> Vec<String> {
-    std::mem::take(&mut *events().lock().unwrap_or_else(|e| e.into_inner()))
+    std::mem::take(&mut *events().lock().unwrap_or_else(std::sync::PoisonError::into_inner))
 }
 
 // ---------------------------------------------------------------------------
@@ -119,7 +119,7 @@ impl Job for CallbackJob {
     }
 
     fn perform(&mut self, ctx: &mut JobCtx) -> Result<()> {
-        let trace = ctx.metadata.get("trace_id").map(String::as_str).unwrap_or("-");
+        let trace = ctx.metadata.get("trace_id").map_or("-", String::as_str);
         push_event(format!("perform:{}:{trace}", self.tag));
         Ok(())
     }
@@ -1045,9 +1045,7 @@ impl<'de> Deserialize<'de> for PanickingDeserJob {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         let v = serde_json::Value::deserialize(deserializer)?;
         let boom = v.get("boom").and_then(serde_json::Value::as_bool).unwrap_or(false);
-        if boom {
-            panic!("custom deserialize exploded");
-        }
+        assert!(!boom, "custom deserialize exploded");
         Ok(Self { boom })
     }
 }

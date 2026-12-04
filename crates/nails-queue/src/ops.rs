@@ -82,7 +82,7 @@ impl Queue {
         let oldest: Option<DateTime> = with_connection(|c| {
             c.query_row(&format!("SELECT MIN(scheduled_at) FROM nails_jobs WHERE queue = ? AND {WHERE_READY}"), &[queue_name.to_value(), now.to_value()])
         })?;
-        Ok(oldest.map(|t| (now - t).num_seconds().max(0) as u64).unwrap_or(0))
+        Ok(oldest.map_or(0, |t| (now - t).num_seconds().max(0) as u64))
     }
 
     /// Cancels all ready (due, unblocked, unclaimed) jobs in `queue_name`, releasing
@@ -612,7 +612,7 @@ pub fn queue_stats() -> Result<Vec<QueueStats>> {
         let failed: i64 = r.get_index(5)?;
         let finished: i64 = r.get_index(6)?;
         let oldest: Option<DateTime> = r.get_index(7)?;
-        let age = oldest.map(|t| (now - t).num_seconds().max(0) as u64).unwrap_or(0);
+        let age = oldest.map_or(0, |t| (now - t).num_seconds().max(0) as u64);
         let entry =
             map.entry(queue.clone()).or_insert_with(|| QueueStats { queue: queue.clone(), paused: paused.iter().any(|p| p == &queue), ..Default::default() });
         entry.ready = ready.max(0) as u64;

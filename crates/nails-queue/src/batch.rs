@@ -417,8 +417,8 @@ impl Batch {
         if p.total == 0 {
             return Ok(0.0);
         }
-        let done = p.total.saturating_sub(p.pending) as f64;
-        Ok(((done * 100.0 / p.total as f64) * 100.0).round() / 100.0)
+        let done = f64::from(p.total.saturating_sub(p.pending));
+        Ok(((done * 100.0 / f64::from(p.total)) * 100.0).round() / 100.0)
     }
 
     /// Repairs batches whose normal completion detection missed an edge case:

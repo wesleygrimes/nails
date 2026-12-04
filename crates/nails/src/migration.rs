@@ -1,4 +1,4 @@
-//! ActiveRecord::Migration: a reversible `change` DSL, the
+//! `ActiveRecord::Migration`: a reversible `change` DSL, the
 //! `schema_migrations` table, `db:migrate`, `db:rollback` and a schema dump.
 
 use std::time::Instant;
@@ -165,7 +165,7 @@ impl Table {
     }
 
     pub fn index(&mut self, columns: &[&str], unique: bool) {
-        self.indexes.push((columns.iter().map(|c| c.to_string()).collect(), unique));
+        self.indexes.push((columns.iter().map(ToString::to_string).collect(), unique));
     }
 }
 
@@ -223,11 +223,11 @@ impl Schema {
     }
 
     pub fn add_index(&mut self, table: &str, columns: &[&str], unique: bool) {
-        self.ops.push(Op::AddIndex { table: table.into(), columns: columns.iter().map(|c| c.to_string()).collect(), unique });
+        self.ops.push(Op::AddIndex { table: table.into(), columns: columns.iter().map(ToString::to_string).collect(), unique });
     }
 
     pub fn remove_index(&mut self, table: &str, columns: &[&str]) {
-        self.ops.push(Op::RemoveIndex { table: table.into(), columns: columns.iter().map(|c| c.to_string()).collect() });
+        self.ops.push(Op::RemoveIndex { table: table.into(), columns: columns.iter().map(ToString::to_string).collect() });
     }
 
     /// Raw SQL. Pass `down` to keep the migration reversible.
@@ -236,7 +236,7 @@ impl Schema {
     }
 }
 
-/// One column for add_column / remove_column.
+/// One column for `add_column` / `remove_column`.
 fn typed_column(name: &str, kind: &str) -> Column {
     let mut t = Table::default();
     add_typed(&mut t, name, kind);
@@ -323,12 +323,11 @@ impl Op {
     fn invert(&self) -> Option<Op> {
         Some(match self {
             Op::CreateTable { name, .. } => Op::DropTable { name: name.clone() },
-            Op::DropTable { .. } => return None,
+            Op::DropTable { .. } | Op::RemoveIndex { .. } => return None,
             Op::AddColumn { table, column } => Op::RemoveColumn { table: table.clone(), column: column.name.clone(), definition: None },
             Op::RemoveColumn { table, definition, .. } => Op::AddColumn { table: table.clone(), column: definition.clone()? },
             Op::RenameColumn { table, from, to } => Op::RenameColumn { table: table.clone(), from: to.clone(), to: from.clone() },
             Op::AddIndex { table, columns, .. } => Op::RemoveIndex { table: table.clone(), columns: columns.clone() },
-            Op::RemoveIndex { .. } => return None,
             Op::Execute { down, .. } => Op::Execute { up: down.clone()?, down: None },
         })
     }
@@ -377,10 +376,7 @@ fn sqlite_remove_column(c: &Connection, table: &str, column: &str) -> Result<Vec
         return Err(Error::Other(format!("Can't remove {table}.{column}: rebuilding {table} would drop its {} constraints.", lost.join(", "))));
     }
     let autoincrement = unquoted.contains("AUTOINCREMENT");
-    let sequence = match autoincrement {
-        true => c.query("SELECT seq FROM sqlite_sequence WHERE name = ?", &[table.to_value()])?.into_iter().next(),
-        false => None,
-    };
+    let sequence = if autoincrement { c.query("SELECT seq FROM sqlite_sequence WHERE name = ?", &[table.to_value()])?.into_iter().next() } else { None };
     let mut names = Vec::new();
     let mut definitions = Vec::new();
     for info in table_info {
@@ -558,7 +554,7 @@ impl Drop for AdvisoryLock {
 
 /// `ActiveRecord::Migrator#generate_migrator_advisory_lock_id`.
 fn advisory_lock_key(database: &str) -> i64 {
-    const MIGRATOR_SALT: i64 = 2053462845;
+    const MIGRATOR_SALT: i64 = 2_053_462_845;
     let mut crc = !0u32;
     for &byte in database.as_bytes() {
         crc ^= u32::from(byte);
@@ -572,7 +568,7 @@ fn advisory_lock_key(database: &str) -> i64 {
 /// `bin/rails db:migrate:status`
 pub fn status(migrations: &[Migration]) -> Result<()> {
     let applied = applied_versions()?;
-    println!("\ndatabase: {}\n", crate::record::database_config().map(|c| c.describe()).unwrap_or_default());
+    println!("\ndatabase: {}\n", crate::record::database_config().map_or_default(Config::describe));
     println!(" Status   Migration ID    Migration Name");
     println!("--------------------------------------------------");
     let mut sorted: Vec<&Migration> = migrations.iter().collect();
@@ -610,6 +606,6 @@ mod tests {
 
     #[test]
     fn advisory_lock_key_matches_rails() {
-        assert_eq!(advisory_lock_key("nails_test"), 1472907414662105310);
+        assert_eq!(advisory_lock_key("nails_test"), 1_472_907_414_662_105_310);
     }
 }

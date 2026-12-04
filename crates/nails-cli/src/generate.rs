@@ -166,7 +166,7 @@ impl Field {
         }
     }
 
-    /// A sample value for `test/fixtures/*.yml`, like Rails' MyString.
+    /// A sample value for `test/fixtures/*.yml`, like Rails' `MyString`.
     fn fixture_line(&self) -> String {
         let value = match self.kind.as_str() {
             "references" | "belongs_to" | "polymorphic" => "one".to_string(),
@@ -446,7 +446,9 @@ fn migration(root: &Path, name: &str, args: &[String]) -> Result<(), String> {
     let snake = cruet::to_snake_case(name);
     let body = if let Some(table) = snake.strip_prefix("create_") {
         let mut b = format!("    m.create_table({table:?}, |t| {{\n");
-        fields.iter().for_each(|f| b.push_str(&f.migration_line()));
+        for f in fields {
+            b.push_str(&f.migration_line());
+        }
         b.push_str("        t.timestamps();\n    });\n");
         b
     } else if let Some((_, table)) = snake.strip_prefix("add_").and_then(|s| s.rsplit_once("_to_")) {
@@ -510,7 +512,7 @@ fn parse_job_queue(args: &[String]) -> Result<String, String> {
             if value.is_empty() || value.starts_with('-') {
                 return Err("Usage: nails generate job NAME [--queue QUEUE]".into());
             }
-            queue = value.clone();
+            queue.clone_from(value);
         } else if let Some(value) = arg.strip_prefix("--queue=") {
             if value.is_empty() {
                 return Err("Usage: nails generate job NAME [--queue QUEUE]".into());
@@ -757,7 +759,7 @@ mod tests {
     use super::*;
 
     fn args(list: &[&str]) -> Vec<String> {
-        list.iter().map(|s| s.to_string()).collect()
+        list.iter().map(ToString::to_string).collect()
     }
 
     #[test]

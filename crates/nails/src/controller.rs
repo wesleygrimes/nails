@@ -1,4 +1,4 @@
-//! ActionController: the `Controller` trait for RESTful actions, the per-request
+//! `ActionController`: the `Controller` trait for `RESTful` actions, the per-request
 //! `Ctx` (params, session, flash, rendering, redirects), and `Response`.
 
 use std::any::{Any, TypeId};
@@ -19,7 +19,7 @@ use crate::params::Params;
 use crate::record::ToParam;
 use crate::session::Session;
 
-/// The seven RESTful actions `resources` routes to. Any action you don't
+/// The seven `RESTful` actions `resources` routes to. Any action you don't
 /// define responds with `AbstractController::ActionNotFound` (404).
 ///
 /// `before_action` and `after_action` run around every action routed through
@@ -435,7 +435,7 @@ impl Ctx {
     /// `fresh_when etag:, last_modified:`: a 304 Not Modified when a GET or
     /// HEAD request's `If-None-Match` or `If-Modified-Since` shows the client's
     /// copy is current. Otherwise `None`, and the response the action returns
-    /// carries the `ETag` and `Last-Modified`. The ETag is a weak digest of
+    /// carries the `ETag` and `Last-Modified`. The `ETag` is a weak digest of
     /// `etag`, like Rails'.
     pub fn fresh_when(&mut self, etag: Option<&str>, last_modified: Option<crate::DateTime>) -> Option<Response> {
         let etag = etag.map(weak_etag);

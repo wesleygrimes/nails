@@ -1,8 +1,8 @@
-//! A small Chrome DevTools Protocol client: launches headless Chrome and
+//! A small Chrome `DevTools` Protocol client: launches headless Chrome and
 //! sends commands over its websocket.
 //!
 //! One background task reads replies and another writes commands, so a call
-//! costs about a millisecond. headless_chrome shares one socket behind a lock
+//! costs about a millisecond. `headless_chrome` shares one socket behind a lock
 //! that its reader holds for a 100ms read timeout, which made every call
 //! slow.
 
@@ -94,12 +94,9 @@ impl Chrome {
                 }
             }
         });
-        let ws_url = match url_rx.recv_timeout(Duration::from_secs(20)) {
-            Ok(url) => url,
-            Err(_) => {
-                let _ = child.kill();
-                return Err("Chrome started but never printed its DevTools URL".into());
-            }
+        let Ok(ws_url) = url_rx.recv_timeout(Duration::from_secs(20)) else {
+            let _ = child.kill();
+            return Err("Chrome started but never printed its DevTools URL".into());
         };
 
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().map_err(|e| e.to_string())?;
@@ -121,7 +118,7 @@ impl Chrome {
                 let Ok(reply) = serde_json::from_str::<Value>(text) else { continue };
                 // Events have no id; nothing here needs them.
                 let Some(id) = reply.get("id").and_then(Value::as_u64) else { continue };
-                let Some(tx) = replies.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) else { continue };
+                let Some(tx) = replies.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id) else { continue };
                 let result = match reply.get("error") {
                     Some(error) => Err(error.get("message").and_then(Value::as_str).unwrap_or("unknown error").to_string()),
                     None => Ok(reply.get("result").cloned().unwrap_or(Value::Null)),
@@ -129,7 +126,7 @@ impl Chrome {
                 let _ = tx.send(result);
             }
             // Chrome went away: fail every waiting call instead of letting it time out.
-            for (_, tx) in replies.lock().unwrap_or_else(|e| e.into_inner()).drain() {
+            for (_, tx) in replies.lock().unwrap_or_else(std::sync::PoisonError::into_inner).drain() {
                 let _ = tx.send(Err("Chrome closed the connection".into()));
             }
         });
@@ -142,7 +139,7 @@ impl Chrome {
     pub(crate) fn call(&self, session: Option<&str>, method: &str, params: Value) -> Result<Value, String> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
+        self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id, tx);
         let mut command = json!({ "id": id, "method": method, "params": params });
         if let Some(session) = session {
             command["sessionId"] = json!(session);
@@ -151,7 +148,7 @@ impl Chrome {
             return Err("Chrome is not running".into());
         }
         rx.recv_timeout(CALL_TIMEOUT).unwrap_or_else(|_| {
-            self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+            self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id);
             Err(format!("Chrome did not answer {method} within {}s", CALL_TIMEOUT.as_secs()))
         })
     }
@@ -168,7 +165,7 @@ impl Chrome {
     /// Closes Chrome and deletes its temporary profile.
     pub(crate) fn quit(&self) {
         let _ = self.outgoing.send(json!({ "id": 0, "method": "Browser.close" }).to_string());
-        let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        let mut child = self.child.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         for _ in 0..50 {
             if matches!(child.try_wait(), Ok(Some(_))) {
                 break;

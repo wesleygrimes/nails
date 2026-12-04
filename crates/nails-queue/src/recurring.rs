@@ -511,7 +511,7 @@ pub(crate) fn scheduler_loop(static_tasks: Vec<RecurringTaskConfig>, dynamic_tas
         }
 
         let wait_cap = if dynamic_tasks_enabled { polling_interval } else { Duration::from_secs(60) };
-        let wait = earliest.map(|t| duration_until(nails::now(), t).min(wait_cap)).unwrap_or(wait_cap);
+        let wait = earliest.map_or(wait_cap, |t| duration_until(nails::now(), t).min(wait_cap));
         if stopping.wait_timeout(wait) {
             break;
         }

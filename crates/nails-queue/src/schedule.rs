@@ -311,7 +311,7 @@ impl TimeZone {
         match self {
             TimeZone::Utc => 0,
             TimeZone::FixedOffset(off) => off.local_minus_utc(),
-            TimeZone::Iana(tz) => chrono::DateTime::from_timestamp(utc_ts, 0).map(|dt| dt.with_timezone(tz).offset().fix().local_minus_utc()).unwrap_or(0),
+            TimeZone::Iana(tz) => chrono::DateTime::from_timestamp(utc_ts, 0).map_or(0, |dt| dt.with_timezone(tz).offset().fix().local_minus_utc()),
         }
     }
 
@@ -331,7 +331,7 @@ impl TimeZone {
             TimeZone::Utc => local,
             TimeZone::FixedOffset(off) => match off.from_local_datetime(&local) {
                 LocalResult::Single(dt) | LocalResult::Ambiguous(dt, _) => dt.naive_utc(),
-                LocalResult::None => local - TimeDelta::seconds(off.local_minus_utc() as i64),
+                LocalResult::None => local - TimeDelta::seconds(i64::from(off.local_minus_utc())),
             },
             TimeZone::Iana(tz) => match tz.from_local_datetime(&local) {
                 LocalResult::Single(dt) | LocalResult::Ambiguous(dt, _) => dt.naive_utc(),
@@ -341,7 +341,7 @@ impl TimeZone {
                         LocalResult::Single(dt) | LocalResult::Ambiguous(dt, _) => dt.offset().fix().local_minus_utc(),
                         LocalResult::None => 0,
                     };
-                    local - TimeDelta::seconds(pre_offset_secs as i64)
+                    local - TimeDelta::seconds(i64::from(pre_offset_secs))
                 }
             },
         }

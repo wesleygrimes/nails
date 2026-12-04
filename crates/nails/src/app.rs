@@ -29,7 +29,7 @@ pub struct AppState {
     pub api_only: bool,
     /// `default_url_options[:host]` for mailers: `APP_HOST`, else `localhost:3000`.
     pub default_host: String,
-    /// `default_url_options[:protocol]` for mailers: `APP_PROTOCOL`, else `https` under force_ssl.
+    /// `default_url_options[:protocol]` for mailers: `APP_PROTOCOL`, else `https` under `force_ssl`.
     pub default_protocol: String,
     /// `config.force_ssl`: on in production unless `NAILS_FORCE_SSL=0`.
     pub force_ssl: bool,
@@ -199,8 +199,8 @@ impl Application {
         }
         crate::record::establish_connection(&db);
         migration::migrate(&self.migrations)
-            .and_then(|_| crate::jobs::prepare_schema())
-            .and_then(|_| crate::rate_limit::ensure_table())
+            .and_then(|()| crate::jobs::prepare_schema())
+            .and_then(|()| crate::rate_limit::ensure_table())
             .expect("load schema into the system test database");
         self.test_state(root)
     }
@@ -239,7 +239,7 @@ impl Application {
 
         let secret = if serving { secret_key_base(&root, &env) } else { vec![] };
         let (cookie_encryption_key, cookie_signing_key) = cookie_keys(&secret);
-        let force_ssl = std::env::var("NAILS_FORCE_SSL").map(|v| v == "1").unwrap_or(env == "production");
+        let force_ssl = std::env::var("NAILS_FORCE_SSL").map_or(env == "production", |v| v == "1");
         let state = Arc::new(AppState {
             name: self.name.clone(),
             cookie_encryption_key,
@@ -266,7 +266,7 @@ impl Application {
     /// Parses the command line, like `bin/rails`.
     pub fn run(mut self) {
         let args: Vec<String> = std::env::args().skip(1).collect();
-        let command = args.first().map(String::as_str).unwrap_or("server");
+        let command = args.first().map_or("server", String::as_str);
         let serving = matches!(command, "server" | "s");
         let port = flag(&args, &["-p", "--port"]).or_else(|| std::env::var("PORT").ok()).unwrap_or_else(|| "3000".into());
         let (state, db) = self.prepare(serving, &port);
@@ -287,14 +287,14 @@ impl Application {
                     ))),
                 }
             }
-            "db:migrate" => migration::migrate(&self.migrations).and_then(|_| migration::dump_schema(&root.join("db/schema.sql"))),
+            "db:migrate" => migration::migrate(&self.migrations).and_then(|()| migration::dump_schema(&root.join("db/schema.sql"))),
             "db:rollback" => {
                 let steps = step_arg(&args);
-                migration::rollback(&self.migrations, steps).and_then(|_| migration::dump_schema(&root.join("db/schema.sql")))
+                migration::rollback(&self.migrations, steps).and_then(|()| migration::dump_schema(&root.join("db/schema.sql")))
             }
             "db:migrate:status" => migration::status(&self.migrations),
             "db:schema:dump" => migration::dump_schema(&root.join("db/schema.sql")),
-            "db:seed" => self.seeds.map(|s| s()).unwrap_or(Ok(())),
+            "db:seed" => self.seeds.map_or(Ok(()), |s| s()),
             "db:create" => with_test_database(&env, db, crate::db::Config::load(&root, "test").ok()).iter().try_for_each(|db| {
                 let verb = if crate::db::create_database(db)? { "Created" } else { "Database already exists:" };
                 println!("{verb} database '{}'", db.name());
@@ -302,8 +302,8 @@ impl Application {
             }),
             "db:prepare" | "db:setup" => crate::db::create_database(&db)
                 .and_then(|_| migration::migrate(&self.migrations))
-                .and_then(|_| migration::dump_schema(&root.join("db/schema.sql")))
-                .and_then(|_| self.seeds.map(|s| s()).unwrap_or(Ok(()))),
+                .and_then(|()| migration::dump_schema(&root.join("db/schema.sql")))
+                .and_then(|()| self.seeds.map_or(Ok(()), |s| s())),
             "db:drop" => with_test_database(&env, db, crate::db::Config::load(&root, "test").ok()).iter().try_for_each(|db| {
                 let verb = if crate::db::drop_database(db)? { "Dropped" } else { "Database does not exist:" };
                 println!("{verb} database '{}'", db.name());
@@ -338,7 +338,7 @@ fn serve(state: Arc<AppState>, bind: &str, port: &str) {
     // Like SOLID_QUEUE_IN_PUMA: run the full job supervisor (worker pools,
     // recurring scheduler, concurrency/batch maintenance, and heartbeats)
     // inside the server in development, or anywhere NAILS_JOBS_IN_SERVER=1.
-    let in_server = std::env::var("NAILS_JOBS_IN_SERVER").map(|v| v == "1").unwrap_or(env == "development");
+    let in_server = std::env::var("NAILS_JOBS_IN_SERVER").map_or(env == "development", |v| v == "1");
     let supervisor = if in_server {
         if let Some(backend) = crate::jobs::backend::active_backend() {
             match backend.spawn_in_server(&state.root, &env) {
@@ -411,8 +411,8 @@ fn recreate_test_database(config: &crate::db::Config, migrations: &[Migration]) 
     crate::db::drop_database(config).and_then(|_| crate::db::create_database(config)).unwrap_or_else(|e| panic!("recreating the test database: {e}"));
     crate::record::establish(config.clone());
     migration::migrate(migrations)
-        .and_then(|_| crate::jobs::prepare_schema())
-        .and_then(|_| crate::rate_limit::ensure_table())
+        .and_then(|()| crate::jobs::prepare_schema())
+        .and_then(|()| crate::rate_limit::ensure_table())
         .unwrap_or_else(|e| panic!("loading the schema: {e}"));
 }
 
@@ -461,12 +461,11 @@ fn secret_key_base(root: &Path, env: &str) -> Vec<u8> {
     if env != "development" && env != "test" {
         let from_credentials =
             crate::credentials::read(root, env).ok().flatten().and_then(|y| crate::credentials::Credentials::parse(&y).ok()).and_then(|c| c.secret_key_base());
-        return match from_credentials {
-            Some(s) => s.into_bytes(),
-            None => {
-                eprintln!("Missing `secret_key_base` for '{env}' environment, set this string with `nails credentials:edit`");
-                std::process::exit(1);
-            }
+        return if let Some(s) = from_credentials {
+            s.into_bytes()
+        } else {
+            eprintln!("Missing `secret_key_base` for '{env}' environment, set this string with `nails credentials:edit`");
+            std::process::exit(1);
         };
     }
     let path = root.join("tmp/local_secret.txt");
@@ -560,7 +559,7 @@ fn body_error_status(e: &axum::Error) -> StatusCode {
     StatusCode::BAD_REQUEST
 }
 
-/// Serves a file from `public/` with ETags, `Last-Modified`, ranges and
+/// Serves a file from `public/` with `ETags`, `Last-Modified`, ranges and
 /// precompressed `.br`/`.gz` variants. Returns `None` when no file matches so
 /// the request falls through to routing.
 async fn serve_static(root: &Path, production: bool, parts: &axum::http::request::Parts) -> Option<axum::response::Response> {
@@ -702,7 +701,7 @@ fn process(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
 
     let default_format = if app.api_only || request.header("accept").is_some_and(|a| a.contains("application/json")) { "json" } else { "html" };
     let Some(matched) = app.routes.recognize_with_format(&verb, &request.path) else {
-        let format = crate::routing::split_format(&request.path).map(|(_, ext)| ext).unwrap_or(default_format);
+        let format = crate::routing::split_format(&request.path).map_or(default_format, |(_, ext)| ext);
         let resp = if request.path == "/" && !app.routes.all().iter().any(|r| r.pattern == "/") {
             Response::html(200, welcome_page())
         } else {
@@ -874,7 +873,7 @@ fn routing_error(app: &AppState, verb: &str, path: &str) -> Response {
         .map(|r| {
             format!(
                 "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-                r.name.clone().map(|n| format!("{n}_path")).unwrap_or_default(),
+                r.name.clone().map_or_default(|n| format!("{n}_path")),
                 r.verb,
                 h(&r.pattern),
                 h(&r.endpoint())
@@ -896,8 +895,8 @@ fn welcome_page() -> String {
     )
 }
 
-/// Flattens a JSON body into Rails-style keys: {"post": {"title": "x"}} -> post[title],
-/// {"tags": ["a"]} -> tags[] like a form, [{"name": "a"}] -> items[0][name].
+/// Flattens a JSON body into Rails-style keys: `{"post": {"title": "x"}}` -> `post[title]`,
+/// `{"tags": ["a"]}` -> `tags[]` like a form, `[{"name": "a"}]` -> `items[0][name]`.
 fn flatten_json(prefix: &str, value: &serde_json::Value, params: &mut Params) {
     use serde_json::Value as J;
     match value {
