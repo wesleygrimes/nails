@@ -119,6 +119,14 @@ title such as `fix: preserve edited migration files` because the PR title
 becomes the squash commit title. For breaking changes, explain how to upgrade
 in the PR body.
 
+Rulesets on `main` enforce this:
+
+- Every change lands through a pull request; direct pushes, force-pushes and
+  branch deletion are blocked.
+- Pull requests merge by squash only.
+- The `CI passed` and `PR title` checks must pass.
+- Every review thread must be resolved before merge.
+
 By contributing, you agree that your contributions are dual-licensed under
 the MIT and Apache 2.0 licenses, as described in the README.
 
