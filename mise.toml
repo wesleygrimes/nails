@@ -17,6 +17,10 @@ depends = ["build"]
 description = "Build all workspace crates"
 run = "cargo build --locked --workspace"
 
+[tasks.clean]
+description = "Remove Cargo build artifacts"
+run = "cargo clean"
+
 [tasks.cli]
 description = "Run the nails CLI from this checkout"
 run = "cargo run --locked -p nails-cli --"

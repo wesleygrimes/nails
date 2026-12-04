@@ -1,6 +1,8 @@
 //! Comprehensive integration tests for Nails Active Job Continuations
 //! (`ActiveJob::Continuable`, `Continuation`, `Step`, and `Validation`).
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -16,13 +18,11 @@ use nails::record::with_connection;
 use nails::testing::travel;
 use nails_queue::work_off;
 use serde::{Deserialize, Serialize};
-use tempfile::TempDir;
 
 // ---------------------------------------------------------------------------
 // Shared test harness (process-global DB & job registry, per-run event log)
 // ---------------------------------------------------------------------------
 
-static INIT: OnceLock<TempDir> = OnceLock::new();
 static DB_LOCK: Mutex<()> = Mutex::new(());
 static RUN_SEQ: AtomicUsize = AtomicUsize::new(1);
 static EVENTS: OnceLock<Mutex<BTreeMap<usize, Vec<String>>>> = OnceLock::new();
@@ -49,10 +49,7 @@ fn discards(run: usize) -> Vec<String> {
 }
 
 fn setup() {
-    INIT.get_or_init(|| {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let db = tmp.path().join("continuations.sqlite3");
-        nails::record::establish_connection(&db);
+    common::setup_database("continuations.sqlite3", || {
         let mut jobs = Jobs::default();
         nails_queue::install(&mut jobs);
         jobs.register::<LinearJob>()
@@ -77,7 +74,6 @@ fn setup() {
             .register::<PlainRetryStateRestoreJob>()
             .register::<PreStepInterruptJob>();
         nails::jobs::install(jobs);
-        tmp
     });
 }
 

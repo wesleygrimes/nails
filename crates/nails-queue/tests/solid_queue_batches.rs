@@ -3,6 +3,8 @@
 //! empty batches, `batch.add` & `AlreadyFinished`, retries inside batches,
 //! `Batch::sweep_stalled`, and `Batch::clear_finished`.
 
+mod common;
+
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -14,20 +16,14 @@ use nails::testing::{freeze_time, travel};
 use nails_queue::prelude::*;
 use nails_queue::{BatchAlreadyFinished, work_off};
 use serde::{Deserialize, Serialize};
-use tempfile::TempDir;
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
-static TEST_DB: OnceLock<TempDir> = OnceLock::new();
 static EVENTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 
 fn lock_and_reset() -> std::sync::MutexGuard<'static, ()> {
     let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    TEST_DB.get_or_init(|| {
-        let tmp = tempfile::tempdir().unwrap();
-        let db = tmp.path().join("solid_queue_batches.sqlite3");
-        nails::record::establish_connection(&db);
+    common::setup_database("solid_queue_batches.sqlite3", || {
         let _ = work_off();
-        tmp
     });
     let _ = with_connection(|c| {
         for table in ["nails_job_batch_executions", "nails_job_batches", "nails_job_semaphores", "nails_jobs"] {

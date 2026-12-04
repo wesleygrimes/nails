@@ -2,8 +2,10 @@
 //! claim fencing, crash reclaims, queue precedence, legacy schema upgrade,
 //! duplicate registration checks, and graceful worker shutdown.
 
+mod common;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use nails::db::ToValue;
@@ -16,16 +18,10 @@ use nails_queue::{WorkerConfig, clear_finished, spawn_worker_with, work_off, wor
 use serde::{Deserialize, Serialize};
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
-static TEST_DB: OnceLock<tempfile::TempDir> = OnceLock::new();
 
 fn lock_and_reset() -> std::sync::MutexGuard<'static, ()> {
     let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    TEST_DB.get_or_init(|| {
-        let tmp = tempfile::tempdir().unwrap();
-        let db = tmp.path().join("jobs.sqlite3");
-        nails::record::establish_connection(&db);
-        tmp
-    });
+    common::setup_database("jobs.sqlite3", || {});
     let _ = with_connection(|c| {
         if c.table_exists("nails_jobs")? {
             c.execute("DELETE FROM nails_jobs", &[])?;

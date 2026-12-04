@@ -22,4 +22,5 @@ serde_yaml = "0.9"
 postgres = ["nails/postgres"]
 
 [dev-dependencies]
+libc = "0.2"
 tempfile = "3.27.0"

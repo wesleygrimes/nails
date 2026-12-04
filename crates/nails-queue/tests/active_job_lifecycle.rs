@@ -2,6 +2,8 @@
 //! error policies, panics, `.set()` builder, `perform_all_later`,
 //! `EnqueueAfterCommit` across adapters, and `RecordRef<M>`.
 
+mod common;
+
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -20,14 +22,10 @@ use nails_queue::{DatabaseAdapter, work_off};
 use serde::{Deserialize, Serialize};
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
-static TEST_DB: OnceLock<tempfile::TempDir> = OnceLock::new();
 
 fn lock_and_reset() -> std::sync::MutexGuard<'static, ()> {
     let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    TEST_DB.get_or_init(|| {
-        let tmp = tempfile::tempdir().unwrap();
-        let db = tmp.path().join("active_job_lifecycle.sqlite3");
-        nails::record::establish_connection(&db);
+    common::setup_database("active_job_lifecycle.sqlite3", || {
         with_connection(|c| {
             c.execute_batch(
                 "CREATE TABLE IF NOT EXISTS items (
@@ -42,7 +40,6 @@ fn lock_and_reset() -> std::sync::MutexGuard<'static, ()> {
         })
         .unwrap();
         let _ = work_off();
-        tmp
     });
     // Ensure nails_jobs exists and is empty before each test.
     let _ = with_connection(|c| {
