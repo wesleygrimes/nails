@@ -10,6 +10,7 @@
 
 [Quick start](#quick-start) ·
 [Tour](#a-short-tour) ·
+[Scope](docs/scope.md) ·
 [Rails → Nails](docs/rails-to-nails.md) ·
 [Databases](docs/databases.md) ·
 [Contributing](CONTRIBUTING.md)
@@ -21,7 +22,9 @@
 If you know Rails, you already know most of Nails. `nails new`,
 `nails g scaffold`, `db:migrate`, fixtures and system tests work the way you
 expect, with the same names and the same app layout. Your models and
-controllers are plain synchronous Rust, with no `.await`.
+controllers are plain synchronous Rust, with no `.await`. See
+[what "drop-in for Rails 8.1" means](docs/scope.md) for what matches Rails
+and what differs on purpose.
 
 ```rust
 #[nails::model]
