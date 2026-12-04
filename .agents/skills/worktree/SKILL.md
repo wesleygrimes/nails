@@ -12,7 +12,9 @@ of hand-run `git push`, `gh pr create` or `gh pr merge`.
 
 ## 1. Start
 
-Make one worktree per issue, branched from `origin/main`:
+Make one worktree per issue, branched from `origin/main`. Run
+`git fetch origin` from the main checkout first, so the branch starts from
+the latest `main`:
 
 - Claude Code: `EnterWorktree`, `claude --worktree NAME`, or
   `isolation: "worktree"` for a subagent.
@@ -20,8 +22,9 @@ Make one worktree per issue, branched from `origin/main`:
   `git worktree add .claude/worktrees/NAME -b NAME origin/main`, then work
   inside it.
 
-The session-start hook runs `mise worktree:setup`. If your tool has no hooks,
-run it yourself. With `NAILS_TEST_DATABASE_URL` set, it gives this worktree its
+Then run `mise worktree:setup` inside the worktree. The session-start hook
+runs it too, but not for a worktree made mid-session, and running it twice is
+harmless. It creates `tmp/`, and with `NAILS_TEST_DATABASE_URL` set, it gives this worktree its
 own `mise test:postgres` database, so parallel worktrees can't drop each
 other's.
 
