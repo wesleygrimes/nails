@@ -14,8 +14,8 @@ anything. This skill only fills in what they don't cover.
 
 - Keep the PR to one change. If the diff does two unrelated things, suggest
   splitting it before going further.
-- Run `mise check`. If the change affects generated apps, also run the
-  matching `mise e2e` task from CONTRIBUTING.md.
+- If the change affects generated apps, run the matching `mise e2e` task
+  from CONTRIBUTING.md. Landing runs `mise check`.
 - Remove scratch files, plan docs, debug output and temporary comments from
   the diff.
 
@@ -31,21 +31,36 @@ anything. This skill only fills in what they don't cover.
 
 ## 3. Body
 
-Fill the template's sections in order and add no headings of your own.
+Fill the template's three sections in order and add no headings of your own.
+Each idea gets its own short sentence.
 
-**Why** is one short paragraph of two or three connected sentences: what's
-broken or missing, and why a Nails user or contributor should care. If it
-matches Rails behavior, link the Rails guide or API doc. Then one short
-paragraph on what the change does about it, as a user experiences it, plus
-the one decision a reviewer would ask about. For breaking changes, say how to
-upgrade.
+- **Why**: one or two sentences on what's broken or missing and why a Nails
+  user or contributor should care. If it matches Rails behavior, link the
+  Rails guide or API doc.
+- **What changes**: one or two sentences on what's different, as a user
+  experiences it, plus the one decision a reviewer would ask about. For
+  breaking changes, say how to upgrade.
+- **How to check**: numbered steps with the real commands and what the
+  reviewer should see. Skip "tests pass", since CI shows that.
 
-**Verification** is numbered steps with the real commands and what the
-reviewer should see. Skip "tests pass", since CI shows that.
+End with `Closes #N` when there's an issue. For example:
 
-End with `Closes #N` when there's an issue.
+```markdown
+## Why
 
-Keep the description to about 120 words:
+Agent worktrees pile up after their pull requests merge, and today you delete them by hand.
+
+## What changes
+
+`mise tidy` removes worktrees whose pull request merged. It keeps any worktree with uncommitted work.
+
+## How to check
+
+1. Make a worktree under `.claude/worktrees`, push it, and merge its pull request.
+2. Run `mise tidy` from the main checkout. The worktree is gone.
+```
+
+Keep the description to about 100 words:
 
 - Explain decisions, not changes. No file-by-file lists and no "updated
   tests and docs". The diff already shows that.
@@ -80,6 +95,7 @@ often means the change isn't ready.
 
 ## 5. Create
 
-Show the author the title and body and wait for their OK. Write the body to a
-temporary file and pass it with `--body-file` so shell quoting can't break
-newlines. Push the branch, run `gh pr create`, and report the PR URL.
+Write the body to `target/pr-body.md` and land it with
+`mise worktree:land "<title>" target/pr-body.md`, which pushes and opens or
+updates the PR. Report the PR URL, then follow the
+[worktree](../worktree/SKILL.md) skill from step 4.
