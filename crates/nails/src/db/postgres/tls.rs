@@ -113,7 +113,7 @@ fn pairs(conninfo: &str) -> Vec<(&str, String)> {
 }
 
 fn connector(mode: Mode, rootcert: Option<&str>) -> Result<MakeRustlsConnect> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let roots = match rootcert.filter(|_| mode != Mode::Disable) {
         Some("system") => Some(RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() }),
         Some(path) => Some(read_roots(path)?),

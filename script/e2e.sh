@@ -38,6 +38,9 @@ trap cleanup EXIT
 # Remove the generated app's binaries and intermediate files together on exit.
 export CARGO_TARGET_DIR="$work/target"
 export CARGO_BUILD_BUILD_DIR="$CARGO_TARGET_DIR"
+# Fail on warnings in Nails' crates and the generated code. Cargo caps lints
+# for registry dependencies, so their warnings stay quiet.
+export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-D warnings"
 cd "$work"
 cp "$repo/rust-toolchain.toml" .
 "$nails" new "$app_name" "$@"
