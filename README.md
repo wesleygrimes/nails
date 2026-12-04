@@ -13,6 +13,7 @@
 [Scope](docs/scope.md) ·
 [Rails → Nails](docs/rails-to-nails.md) ·
 [Databases](docs/databases.md) ·
+[Versioning](docs/versioning.md) ·
 [Contributing](CONTRIBUTING.md)
 
 </div>
