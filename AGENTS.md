@@ -19,7 +19,6 @@ Shared skills live in [.agents/skills](.agents/skills). Use one when:
 
 - Work on one issue per worktree and branch, and finish with a merged pull
   request, as the worktree skill describes.
-- Merge `origin/main` to pick up changes. Never rebase or force-push.
 - Run plain commands, one per call, and keep scratch files under `tmp/`,
   which git ignores. Some agent sandboxes refuse long piped commands or
   writes outside the checkout, and `target/` is a link into the mbx build

@@ -88,7 +88,7 @@ wait_checks() {
   until gh pr checks "$pr" >/dev/null 2>&1 || [[ $? -ne 1 ]] || ((++tries > 6)); do
     sleep 10
   done
-  if gh pr checks "$pr" --watch --fail-fast >/dev/null; then
+  if gh pr checks "$pr" --watch >/dev/null; then
     echo "worktree: all checks passed"
     feedback "$pr"
     return
