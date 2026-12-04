@@ -60,7 +60,8 @@ and lists any that failed.
   once with `gh run rerun RUN_ID --failed`. Otherwise fix it, commit, and land
   again. After 3 rounds of fixes, stop and report what still fails.
 - **Conflict.** `git merge origin/main`, resolve, land again.
-- **Review comment.** Read them with `gh pr view --comments`. For each one,
+- **Review comment.** `wait` reports how many there are. Read them with
+  `gh pr view --comments`. For each one,
   tell the user what it asks and your take, and wait for their answer before
   changing code.
 

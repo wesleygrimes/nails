@@ -47,6 +47,8 @@ drop_test_db() {
 
 setup() {
   is_linked . || die "run setup inside a worktree, not the main checkout"
+  # Shell redirects into tmp/ fail until it exists.
+  mkdir -p tmp
   local url
   if url=$(test_db_url "$PWD"); then
     printf "export NAILS_TEST_DATABASE_URL='%s'\n" "$url" >.worktree.env
@@ -88,11 +90,25 @@ wait_checks() {
   done
   if gh pr checks "$pr" --watch --fail-fast >/dev/null; then
     echo "worktree: all checks passed"
+    feedback "$pr"
     return
   fi
   echo "worktree: failing checks (read logs with gh run view RUN_ID --log-failed):"
   gh pr checks "$pr" --json name,bucket,link -q '.[] | select(.bucket == "fail") | "\(.name)  \(.link)"'
+  feedback "$pr"
   exit 1
+}
+
+# Agents need to know whether anyone commented before merging, without composing gh calls of their own.
+feedback() {
+  local counts comments reviews
+  counts=$(gh pr view "$1" --json comments,reviews -q '"\(.comments | length) \(.reviews | length)"' 2>/dev/null) || return 0
+  read -r comments reviews <<<"$counts"
+  if ((comments + reviews > 0)); then
+    echo "worktree: $comments comments and $reviews reviews on the pull request: read them with gh pr view $1 --comments"
+  else
+    echo "worktree: no review comments"
+  fi
 }
 
 merge() {
