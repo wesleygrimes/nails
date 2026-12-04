@@ -33,14 +33,41 @@ compiled crates from the cache. If disk space is tight, use
 backtraces still show file names and line numbers, but interactive debuggers
 have less information about local variables.
 
-Keep tests lean: one focused test per behavior. Put assertions that need a
-live Postgres database in `crates/nails/tests/postgres.rs`, which CI runs
-against Postgres 16.
-
 Open an issue first if you propose a new or changed public API, a change to
 the shape of a generated app (such as its file layout), or a deliberate
 departure from Rails behavior. A small bug fix that restores clearly expected
 behavior can go straight to a pull request with a regression test.
+
+## Testing
+
+Keep tests lean: one focused test per behavior, at the lowest layer that can
+show it.
+
+- **Unit test** for logic that needs no database, such as parsing or routing.
+  Put it in a `#[cfg(test)] mod tests` at the bottom of the source file. For
+  example, `require_and_permit` in [params.rs](crates/nails/src/params.rs)
+  checks strong parameters against a raw query string. `mise test` runs it.
+- **Integration test** for behavior through the public API with a real
+  SQLite database, such as models, queries or mailers. Add a file under the
+  crate's `tests/` folder. Each file builds as its own test binary, so its
+  process-global database connection can't clash with another file's. For
+  example, [secure_password.rs](crates/nails/tests/secure_password.rs)
+  migrates a users table in a temporary directory and saves a user with a
+  hashed password. `mise test` runs it.
+- **Postgres test** for anything where Postgres behaves differently from
+  SQLite, such as SQL dialect, column types or locking. Add assertions to the
+  single test function in `crates/nails/tests/postgres.rs` or
+  `crates/nails-queue/tests/postgres.rs`, which stays one function because
+  the connection config is process-global. For example,
+  [postgres.rs](crates/nails/tests/postgres.rs) runs migrations, validations
+  and associations against a live server. `mise test:postgres` runs it, and CI
+  uses Postgres 16. See [Postgres](#postgres) for setup.
+- **Generated-app check** for generators, templates, or anything a new app
+  depends on. [script/e2e.sh](script/e2e.sh) runs `nails new`, runs the
+  generators, migrates, and runs the app's own tests. For example, its
+  `nails g scaffold Post` line fails if the scaffold template produces code
+  that doesn't compile or pass its tests. To cover a new generator, add a
+  line there. `mise e2e`, `mise e2e:api` and `mise e2e:postgres` run it.
 
 ## Before a pull request
 
