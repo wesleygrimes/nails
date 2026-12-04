@@ -47,6 +47,8 @@ drop_test_db() {
 
 setup() {
   is_linked . || die "run setup inside a worktree, not the main checkout"
+  # Shell redirects into tmp/ fail until it exists.
+  mkdir -p tmp
   local url
   if url=$(test_db_url "$PWD"); then
     printf "export NAILS_TEST_DATABASE_URL='%s'\n" "$url" >.worktree.env
