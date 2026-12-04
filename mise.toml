@@ -8,6 +8,7 @@ idiomatic_version_file_enable_tools = ["rust"]
 [tools]
 rust = { version = "stable", mr_boxington = true }
 mr-boxington = "latest"
+cargo-deny = "0.22.3"
 
 [bootstrap.macos]
 command_line_tools = true
@@ -72,6 +73,10 @@ run = "cargo fmt --all"
 [tasks.lint]
 description = "Check formatting and run Clippy"
 run = "script/check lint"
+
+[tasks.deny]
+description = "Check dependencies for advisories, licenses, duplicates and sources"
+run = "cargo deny --locked check"
 
 [tasks.check]
 description = "Run lint and workspace tests before a pull request"
