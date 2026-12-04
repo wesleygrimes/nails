@@ -74,12 +74,16 @@ run = "cargo fmt --all"
 description = "Check formatting and run Clippy"
 run = "script/check lint"
 
+[tasks.docs]
+description = "Build the API docs, failing on broken links and other rustdoc warnings"
+run = "script/check docs"
+
 [tasks.deny]
 description = "Check dependencies for advisories, licenses, duplicates and sources"
 run = "cargo deny --locked check"
 
 [tasks.check]
-description = "Run lint and workspace tests before a pull request"
+description = "Run lint, docs and workspace tests before a pull request"
 run = "script/check"
 
 [tasks."test:postgres"]

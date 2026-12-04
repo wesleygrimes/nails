@@ -527,7 +527,17 @@ type Block<'a> = Box<dyn FnOnce(&mut Routes) + 'a>;
 
 /// `resources :posts, ... do ... end`, drawn when dropped:
 ///
-/// ```ignore
+/// ```
+/// # use nails::prelude::*;
+/// # struct PostsController;
+/// # impl Controller for PostsController {}
+/// # impl PostsController {
+/// #     fn publish(_: &mut Ctx) -> Result<Response> { Ok(Response::text(200, "")) }
+/// #     fn search(_: &mut Ctx) -> Result<Response> { Ok(Response::text(200, "")) }
+/// # }
+/// # struct CommentsController;
+/// # impl Controller for CommentsController {}
+/// # let mut r = Routes::new();
 /// r.resources::<PostsController>("posts").except(&["destroy"]).draw(|r| {
 ///     r.member(|r| { r.post("publish", PostsController::publish); });
 ///     r.collection(|r| { r.get("search", PostsController::search); });

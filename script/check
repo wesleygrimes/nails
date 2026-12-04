@@ -7,6 +7,10 @@ lint() {
   cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
 }
 
+docs() {
+  RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --all-features --no-deps
+}
+
 test_crates() {
   if [[ -n ${1:-} ]]; then
     cargo test --locked --all-features -p "$1"
@@ -18,9 +22,11 @@ test_crates() {
 case "${1:-all}" in
   all)
     lint
+    docs
     test_crates
     ;;
   lint) lint ;;
+  docs) docs ;;
   test) test_crates "${2:-}" ;;
-  *) echo "Usage: script/check [lint|test [crate]]" >&2; exit 2 ;;
+  *) echo "Usage: script/check [lint|docs|test [crate]]" >&2; exit 2 ;;
 esac

@@ -53,7 +53,15 @@ pub mod backend {
 
 /// A background job. Its struct fields are its typed arguments (serialized as JSON).
 ///
-/// ```ignore
+/// ```no_run
+/// # use nails::prelude::*;
+/// # use serde::{Deserialize, Serialize};
+/// # #[nails::model]
+/// # #[derive(Debug, Clone, Default)]
+/// # pub struct Post {
+/// #     pub id: i64,
+/// # }
+/// # impl Validations for Post {}
 /// #[derive(Serialize, Deserialize)]
 /// pub struct CleanupJob { pub post: RecordRef<Post> }
 ///
@@ -64,7 +72,10 @@ pub mod backend {
 ///     }
 /// }
 ///
+/// # fn enqueue(post: Post) -> Result<()> {
 /// CleanupJob { post: RecordRef::of(&post)? }.perform_later()?;
+/// # Ok(())
+/// # }
 /// ```
 pub trait Job: Serialize + DeserializeOwned + 'static {
     /// Runs the job. `&mut self` allows mutating state in memory (persisted across

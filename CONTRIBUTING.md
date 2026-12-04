@@ -44,7 +44,8 @@ behavior can go straight to a pull request with a regression test.
 
 ## Before a pull request
 
-Run `mise check` for formatting, Clippy, and workspace tests. If your change
+Run `mise check` for formatting, Clippy, the API docs, and workspace tests,
+including doctests. If your change
 affects generated apps, run the relevant checks. Use `mise e2e` for a
 SQLite app, `mise e2e:api` for an API-only app, or `mise e2e:postgres` for
 [Postgres](#postgres).
