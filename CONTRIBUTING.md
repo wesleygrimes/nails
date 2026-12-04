@@ -98,8 +98,8 @@ Stop the disposable container afterward with `docker stop nails-dev-postgres`.
 ## Style
 
 - Run `mise format` to apply the formatting rules in `rustfmt.toml`.
-- Match Rails names where you can (`find_by`, `assert_redirected_to`,
-  `db:migrate`), and add a row to the [Rails → Nails tables](docs/rails-to-nails.md) for
+- Match Rails where you can, as [the scope doc](docs/scope.md) defines
+  (`find_by`, `assert_redirected_to`, `db:migrate`), and add a row to the [Rails → Nails tables](docs/rails-to-nails.md) for
   anything new.
 - Keep app code synchronous, like Rails. Async stays inside the framework.
 - Comments explain why, not what. Skip any comment that restates the next
