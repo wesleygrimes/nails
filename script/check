@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+lint() {
+  cargo fmt --all --check
+  cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
+}
+
+test_crates() {
+  if [[ -n ${1:-} ]]; then
+    cargo test --locked --all-features -p "$1"
+  else
+    cargo test --locked --all-features --workspace
+  fi
+}
+
+case "${1:-all}" in
+  all)
+    lint
+    test_crates
+    ;;
+  lint) lint ;;
+  test) test_crates "${2:-}" ;;
+  *) echo "Usage: script/check [lint|test [crate]]" >&2; exit 2 ;;
+esac

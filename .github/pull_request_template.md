@@ -1,11 +1,10 @@
 ## Why
 
-<!-- What problem this solves, and the Rails behavior it matches, if any. Link the issue. -->
+<!-- What problem does this solve? Link the issue or Rails reference if relevant. -->
 
-## How it was tested
+## Verification
 
-<!-- Tests added or run. For generator or framework changes, say whether you tried it on a fresh `nails new` app. -->
+<!-- How did you verify this change?
+If the change affects generated apps, describe what you checked in a fresh `nails new` app. -->
 
-- [ ] `cargo fmt --all --check` and `cargo clippy --workspace --all-features --all-targets -- -D warnings` pass
-- [ ] `cargo test --workspace --all-features` passes
-- [ ] README updated if a Rails → Nails mapping changed
+<!-- If a Rails → Nails mapping changed, update docs/rails-to-nails.md. -->

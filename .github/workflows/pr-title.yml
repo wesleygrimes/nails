@@ -1,0 +1,23 @@
+name: Pull request title
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions: {}
+
+jobs:
+  title:
+    name: PR title
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Conventional Commit format
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        shell: bash
+        run: |
+          pattern='^(feat|fix|docs|build|ci|chore|perf|refactor|revert|style|test)(\([^()[:space:]]+\))?!?: [^[:space:]].*$'
+          if [[ ! $PR_TITLE =~ $pattern ]]; then
+            echo '::error::Use a title like "feat(queue): add recurring jobs" or "fix!: rename a command". See the Pull requests section of CONTRIBUTING.md.'
+            exit 1
+          fi

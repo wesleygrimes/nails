@@ -2,6 +2,8 @@ version: 2
 updates:
   - package-ecosystem: cargo
     directory: /
+    commit-message:
+      prefix: build
     schedule:
       interval: weekly
     groups:
@@ -9,5 +11,7 @@ updates:
         patterns: ["*"]
   - package-ecosystem: github-actions
     directory: /
+    commit-message:
+      prefix: ci
     schedule:
       interval: weekly

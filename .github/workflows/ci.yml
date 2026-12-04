@@ -20,20 +20,23 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: jdx/mise-action@v5
         with:
-          components: rustfmt, clippy
+          bootstrap: true
+          bootstrap_skip: task
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-features --all-targets -- -D warnings
+      - run: mise lint
 
   test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: jdx/mise-action@v5
+        with:
+          bootstrap: true
+          bootstrap_skip: task
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace --all-features
+      - run: mise test
 
   postgres:
     runs-on: ubuntu-latest
@@ -54,10 +57,12 @@ jobs:
       NAILS_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/nails_test
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: jdx/mise-action@v5
+        with:
+          bootstrap: true
+          bootstrap_skip: task
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test -p nails --features postgres --test postgres -- --nocapture
-      - run: cargo test -p nails-queue --features postgres --test postgres -- --nocapture
+      - run: mise test:postgres
 
   generated-app:
     name: generated app (${{ matrix.name }})
@@ -67,11 +72,11 @@ jobs:
       matrix:
         include:
           - name: sqlite
-            args: ""
+            task: e2e
           - name: api
-            args: --api
+            task: e2e:api
           - name: postgresql
-            args: -d postgresql
+            task: e2e:postgres
     services:
       postgres:
         # An empty image skips the service for the SQLite entries.
@@ -90,8 +95,11 @@ jobs:
       PGPASSWORD: postgres
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: jdx/mise-action@v5
+        with:
+          bootstrap: true
+          bootstrap_skip: task
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.name }}
-      - run: script/e2e.sh ${{ matrix.args }}
+      - run: mise ${{ matrix.task }}

@@ -1,0 +1,58 @@
+min_version = "2026.11.16"
+
+[settings]
+idiomatic_version_file_enable_tools = ["rust"]
+
+[bootstrap.macos]
+command_line_tools = true
+
+[bootstrap.packages]
+"apt:build-essential" = { os = "linux" }
+
+[tasks.bootstrap]
+description = "Build Nails after mise provisions the machine"
+depends = ["build"]
+
+[tasks.build]
+description = "Build all workspace crates"
+run = "cargo build --locked --workspace"
+
+[tasks.cli]
+description = "Run the nails CLI from this checkout"
+run = "cargo run --locked -p nails-cli --"
+
+[tasks.test]
+description = "Test the workspace or one crate (mise test nails-cli)"
+usage = 'arg "[crate]" help="Workspace package to test"'
+run = 'script/check test "${usage_crate:-}"'
+
+[tasks.format]
+description = "Apply Rust formatting"
+run = "cargo fmt --all"
+
+[tasks.lint]
+description = "Check formatting and run Clippy"
+run = "script/check lint"
+
+[tasks.check]
+description = "Run lint and workspace tests before a pull request"
+run = "script/check"
+
+[tasks."test:postgres"]
+description = "Test the framework and queue against a disposable PostgreSQL database"
+run = '''
+: "${NAILS_TEST_DATABASE_URL:?Set NAILS_TEST_DATABASE_URL to a disposable database. These tests drop and recreate it.}"
+cargo test --locked -p nails -p nails-queue --features postgres --test postgres -- --nocapture
+'''
+
+[tasks.e2e]
+description = "Generate, migrate, and test a full SQLite app"
+run = "script/e2e.sh"
+
+[tasks."e2e:api"]
+description = "Generate, migrate, and test an API-only SQLite app"
+run = "script/e2e.sh --api"
+
+[tasks."e2e:postgres"]
+description = "Generate, migrate, and test a full PostgreSQL app"
+run = "script/e2e.sh -d postgresql"
