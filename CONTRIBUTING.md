@@ -23,17 +23,8 @@ with your system package manager before bootstrap.
 
 ## Make a change
 
-Run **`mise tasks`** to see the available commands and what each does.
-For example, to fix a CLI bug, edit `crates/nails-cli`, add a regression
-test, and run:
-
-```sh
-mise test nails-cli
-mise cli -- --help
-```
-
-The first command tests that crate. The second runs the CLI from your checkout.
-Use `mise test` to test the whole workspace.
+Run `mise test nails-cli` to test the CLI crate, or `mise test` for the whole
+workspace. Use `mise tasks` to list all development commands.
 
 Open an issue first if you propose a new or changed public API, a change to
 the shape of a generated app (such as its file layout), or a deliberate
@@ -45,9 +36,10 @@ are the backlog.
 
 ## Before a pull request
 
-Run **`mise check`** for formatting, Clippy, and workspace tests. For framework,
-CLI, or generator changes, also run `mise e2e` and `mise e2e:api`. These build
-fresh SQLite apps against your checkout, migrate them, and run their tests.
+Run `mise check` for formatting, Clippy, and workspace tests. If your change
+affects generated apps, run the relevant checks. Use `mise e2e` for a
+SQLite app, `mise e2e:api` for an API-only app, or `mise e2e:postgres` for
+[Postgres](#postgres).
 
 The generated-app checks compile browser tests. To execute them, install
 Chrome or Chromium and run `cargo test --test system` from a scaffolded app.
@@ -95,9 +87,6 @@ Stop the disposable container afterward with `docker stop nails-dev-postgres`.
 | [nails-macros](crates/nails-macros/src) | The `#[nails::model]` procedural macro |
 | [nails-queue](crates/nails-queue/src) | Database-backed jobs, workers and scheduling |
 
-Start new features in the crate that owns the behavior. Consider a separate crate
-when projects need to use the feature independently or can skip a substantial dependency.
-
 ## Style
 
 - Run `mise format` to apply the formatting rules in `rustfmt.toml`.
@@ -109,19 +98,13 @@ when projects need to use the feature independently or can skip a substantial de
 
 ## Pull requests
 
-Keep each pull request to one change. Say why it's needed and how you tested
+Keep each pull request to one change. Say why it's needed and how you verified
 it. CI must pass before merge.
 
-Write the PR title as a [Conventional Commit](https://www.conventionalcommits.org/en/v1.0.0/).
-Nails squash-merges each PR, so its title becomes the commit title used for
-release notes. Use any commit style while working on your branch.
-
-- `feat(queue): add recurring jobs` introduces a feature. The scope in parentheses is optional.
-- `fix: preserve edited migration files` describes a bug fix.
-- `feat(cli)!: rename the generate command` marks a breaking change. Explain how to upgrade in the PR body.
-
-Other accepted types are `build`, `chore`, `ci`, `docs`, `perf`, `refactor`,
-`revert`, `style`, and `test`.
+Use a [Conventional Commit](https://www.conventionalcommits.org/en/v1.0.0/)
+title such as `fix: preserve edited migration files` because the PR title
+becomes the squash commit title. For breaking changes, explain how to upgrade
+in the PR body.
 
 By contributing, you agree that your contributions are dual-licensed under
 the MIT and Apache 2.0 licenses, as described in the README.
