@@ -128,6 +128,7 @@ merge() {
   gh pr merge "$pr" --squash --match-head-commit "$head"
   branch=$(git symbolic-ref --short HEAD)
   git push --quiet origin --delete "$branch" 2>/dev/null || true
+  git fetch --quiet origin main && fast_forward_main
   teardown "$PWD"
 }
 
@@ -184,11 +185,13 @@ hook() {
   fi
 }
 
-# sweep has just fetched. The main checkout's main is never committed to, so
+# Callers fetch first. The main checkout's main is never committed to, so
 # keep it current; a checkout on another branch or with changes is left alone.
 fast_forward_main() {
-  [[ "$(git symbolic-ref --quiet --short HEAD)" == main && -z "$(git status --porcelain)" ]] || return 0
-  git merge --ff-only --quiet origin/main 2>/dev/null || true
+  local main
+  main=$(primary)
+  [[ "$(git -C "$main" symbolic-ref --quiet --short HEAD)" == main && -z "$(git -C "$main" status --porcelain)" ]] || return 0
+  git -C "$main" merge --ff-only --quiet origin/main 2>/dev/null || true
 }
 
 case "${1:-}" in
