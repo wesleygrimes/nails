@@ -31,9 +31,6 @@ the shape of a generated app (such as its file layout), or a deliberate
 departure from Rails behavior. A small bug fix that restores clearly expected
 behavior can go straight to a pull request with a regression test.
 
-The [Rails parity issues](https://github.com/wesleygrimes/nails/issues?q=is%3Aissue+is%3Aopen+label%3A%22rails+parity%22)
-are the backlog.
-
 ## Before a pull request
 
 Run `mise check` for formatting, Clippy, and workspace tests. If your change
