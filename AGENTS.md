@@ -17,6 +17,8 @@ Shared skills live in [.agents/skills](.agents/skills). Use one when:
 
 ## Rules
 
+- Before picking new work, check `gh issue list --label ci-failure`. An
+  open one means CI is failing on `main`, so fix that first.
 - Work on one issue per worktree and branch, and finish with a merged pull
   request, as the worktree skill describes.
 - Run plain commands, one per call, and keep scratch files under `tmp/`,

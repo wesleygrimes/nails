@@ -46,7 +46,9 @@ jobs:
               - '!script/worktree'
               - '!script/tidy'
 
-  # Contributors bootstrap on macOS, so lint and test run there as well.
+  # Contributors bootstrap on macOS, so lint and test run there as well, but
+  # only on main: macOS runners can queue for ten minutes, too slow for every
+  # pull request. report-main turns a failure on main into an issue.
   lint:
     name: lint (${{ matrix.os }})
     needs: changes
@@ -55,7 +57,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-latest","macos-latest"]' || '["ubuntu-latest"]') }}
     steps:
       - uses: actions/checkout@v7
       - uses: jdx/mise-action@v5
@@ -116,7 +118,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-latest","macos-latest"]' || '["ubuntu-latest"]') }}
     steps:
       - uses: actions/checkout@v7
       - uses: jdx/mise-action@v5
@@ -217,3 +219,36 @@ jobs:
     steps:
       - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
         run: exit 1
+
+  # Nobody watches main's checks, so a failure there opens one ci-failure
+  # issue, which agents fix before other work (see AGENTS.md). Later failures
+  # comment on it, and the next green run closes it. A cancelled run, from a
+  # newer push, leaves the issue alone.
+  report-main:
+    name: report main failures
+    if: always() && github.event_name == 'push'
+    needs: [lint, docs, deny, msrv, test, postgres, generated-app]
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      FAILED: ${{ contains(needs.*.result, 'failure') }}
+      CANCELLED: ${{ contains(needs.*.result, 'cancelled') }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Open, update or close the ci-failure issue
+        run: |
+          issue=$(gh issue list --label ci-failure --state open --json number --jq '.[0].number // empty')
+          if [[ "$FAILED" == true ]]; then
+            if [[ -n "$issue" ]]; then
+              gh issue comment "$issue" --body "Failed again at $GITHUB_SHA: $RUN_URL"
+            else
+              gh label create ci-failure --force --color B60205 --description "CI is failing on main"
+              gh issue create --label ci-failure --title "CI is failing on main" \
+                --body "CI failed on main at $GITHUB_SHA: $RUN_URL. Read the failed jobs with \`gh run view ${{ github.run_id }} --log-failed\`. The next green run on main closes this issue."
+            fi
+          elif [[ "$CANCELLED" != true && -n "$issue" ]]; then
+            gh issue close "$issue" --comment "Passed at $GITHUB_SHA: $RUN_URL"
+          fi
