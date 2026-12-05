@@ -7,7 +7,7 @@ idiomatic_version_file_enable_tools = ["rust"]
 # worktree's build folder after the worktree is deleted.
 [tools]
 rust = { version = "stable", mr_boxington = true }
-mr-boxington = "latest"
+mr-boxington = "2.0.0"
 cargo-deny = "0.22.3"
 
 [bootstrap.macos]

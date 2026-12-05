@@ -14,6 +14,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Load mise.ci.toml so CI uses plain Cargo with Swatinem/rust-cache rather than mbx.
+  MISE_ENV: ci
 
 jobs:
   changes:
@@ -65,6 +67,8 @@ jobs:
           bootstrap: true
           bootstrap_skip: task
       - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust
       - run: mise lint
 
   docs:
@@ -78,6 +82,8 @@ jobs:
           bootstrap: true
           bootstrap_skip: task
       - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust
       - run: mise docs
 
   deny:
@@ -126,6 +132,8 @@ jobs:
           bootstrap: true
           bootstrap_skip: task
       - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust
       - name: Run tests and check for leftover SQLite databases
         run: |
           TMPDIR=$(mktemp -d)
@@ -165,6 +173,8 @@ jobs:
           bootstrap: true
           bootstrap_skip: task
       - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust
       - run: mise test:postgres
 
   redis:
@@ -190,6 +200,8 @@ jobs:
           bootstrap: true
           bootstrap_skip: task
       - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust
       - run: mise test:redis
 
   generated-app:
@@ -231,6 +243,7 @@ jobs:
           bootstrap_skip: task
       - uses: Swatinem/rust-cache@v2
         with:
+          prefix-key: v1-rust
           key: ${{ matrix.name }}
       - run: mise ${{ matrix.task }}
 

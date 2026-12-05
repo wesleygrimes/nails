@@ -1,0 +1,5 @@
+# CI caches target/ with Swatinem/rust-cache instead of mbx's local worktree
+# cache. Disabling mbx in CI avoids zero-hit cache overhead and prevents
+# build-script cache mismatches with rust-cache.
+[tools]
+rust = { version = "stable", mr_boxington = false }
