@@ -43,6 +43,8 @@ pub enum Error {
     Template(minijinja::Error),
     /// Active Job failures (`ActiveJob::*`).
     Job(crate::jobs::JobError),
+    /// Action Cable failures (`ActionCable::*`).
+    Cable(crate::cable::CableError),
     /// Typed application or upstream errors for `Controller::rescue_from` and `Job::on_error`.
     Custom {
         type_name: &'static str,
@@ -65,6 +67,7 @@ impl Error {
         match self {
             Error::Custom { error, .. } => error.downcast_ref::<E>(),
             Error::Job(e) => (e as &dyn std::any::Any).downcast_ref::<E>(),
+            Error::Cable(e) => (e as &dyn std::any::Any).downcast_ref::<E>(),
             Error::Template(e) => (e as &dyn std::any::Any).downcast_ref::<E>(),
             _ => None,
         }
@@ -105,6 +108,7 @@ impl Error {
             Error::Database(_) => "ActiveRecord::StatementInvalid",
             Error::Template(_) => "ActionView::Template::Error",
             Error::Job(e) => e.class_name(),
+            Error::Cable(e) => e.class_name(),
             Error::Custom { type_name, .. } => type_name,
             Error::Other(_) => "RuntimeError",
         }
@@ -129,6 +133,7 @@ impl fmt::Display for Error {
             Error::RecordNotUnique(e) | Error::InvalidForeignKey(e) | Error::Database(e) => write!(f, "{e}"),
             Error::Template(e) => write!(f, "{e:#}"),
             Error::Job(e) => write!(f, "{e}"),
+            Error::Cable(e) => write!(f, "{e}"),
             Error::Custom { error, .. } => write!(f, "{error}"),
         }
     }
@@ -139,6 +144,7 @@ impl std::error::Error for Error {
         match self {
             Error::Template(e) => Some(e),
             Error::Job(e) => Some(e),
+            Error::Cable(e) => Some(e),
             Error::Custom { error, .. } => Some(error.as_ref()),
             _ => None,
         }
@@ -148,6 +154,12 @@ impl std::error::Error for Error {
 impl From<crate::jobs::JobError> for Error {
     fn from(e: crate::jobs::JobError) -> Self {
         Error::Job(e)
+    }
+}
+
+impl From<crate::cable::CableError> for Error {
+    fn from(e: crate::cable::CableError) -> Self {
+        Error::Cable(e)
     }
 }
 

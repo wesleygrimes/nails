@@ -56,7 +56,13 @@ impl Config {
         let mut doc: serde_yaml::Value = serde_yaml::from_str(source).map_err(|e| e.to_string())?;
         // `<<: *default`
         doc.apply_merge().map_err(|e| e.to_string())?;
-        let section = doc.get(env).ok_or_else(|| format!("no `{env}` section"))?;
+        let env_section = doc.get(env).ok_or_else(|| format!("no `{env}` section"))?;
+        // Support Rails 8 multi-database YAML (`production: { primary: {...}, cable: {...} }`).
+        let section = if env_section.get("adapter").is_none() && env_section.get("url").is_none() {
+            env_section.get("primary").unwrap_or(env_section)
+        } else {
+            env_section
+        };
         let field = |key: &str| -> Option<String> {
             section.get(key).and_then(|v| match v {
                 serde_yaml::Value::String(s) => Some(s.clone()),
@@ -122,7 +128,10 @@ impl Config {
 fn pool_from_yaml(source: &str, env: &str) -> Option<usize> {
     let mut doc: serde_yaml::Value = serde_yaml::from_str(source).ok()?;
     doc.apply_merge().ok()?;
-    doc.get(env)?.get("pool")?.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|&n| n > 0)
+    let env_section = doc.get(env)?;
+    let section =
+        if env_section.get("adapter").is_none() && env_section.get("url").is_none() { env_section.get("primary").unwrap_or(env_section) } else { env_section };
+    section.get("pool")?.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|&n| n > 0)
 }
 
 /// Quotes a libpq `key=value` value.
@@ -187,5 +196,23 @@ production:
     #[test]
     fn redacts_key_value_passwords() {
         assert_eq!(Config::Postgres("dbname='x' password='p'".into()).describe(), "dbname='x'");
+    }
+
+    #[test]
+    fn reads_multi_db_primary_config() {
+        let multi = "
+production:
+  primary:
+    adapter: sqlite3
+    database: storage/production.sqlite3
+    pool: 12
+  cable:
+    adapter: sqlite3
+    database: storage/production_cable.sqlite3
+    pool: 5
+";
+        let root = Path::new("/app");
+        assert_eq!(Config::from_yaml(root, multi, "production").unwrap(), Config::Sqlite("/app/storage/production.sqlite3".into()));
+        assert_eq!(pool_from_yaml(multi, "production"), Some(12));
     }
 }

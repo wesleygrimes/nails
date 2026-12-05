@@ -7,10 +7,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use axum::extract::{ConnectInfo, State};
+use axum::extract::{ConnectInfo, FromRequestParts, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 
+use crate::cable::Cable;
 use crate::controller::{Ctx, Request, Response};
 use crate::error::Error;
 use crate::jobs::Jobs;
@@ -34,25 +35,69 @@ pub struct AppState {
     /// `config.force_ssl`: on in production unless `NAILS_FORCE_SSL=0`.
     pub force_ssl: bool,
     /// Derived from `secret_key_base`, like Rails' key generator.
-    pub(crate) cookie_encryption_key: [u8; 32],
-    pub(crate) cookie_signing_key: [u8; 32],
+    /// Lazily derived on first use when a command booted without `serving = true`.
+    cookie_keys: OnceLock<([u8; 32], [u8; 32])>,
     /// For `generates_token_for`. Derived on first use when the command
     /// didn't need `secret_key_base` at boot.
     token_key: OnceLock<[u8; 32]>,
+    /// For Turbo Streams signed stream names. Derived on first use from `secret_base`.
+    turbo_stream_key: OnceLock<[u8; 32]>,
+    /// Raw `secret_key_base` bytes, resolved lazily when needed by non-serving commands
+    /// (such as `console`, `runner`, or encrypted Solid Cable payloads).
+    secret_base: OnceLock<Vec<u8>>,
 }
 
 impl AppState {
-    fn session_cookie_name(&self) -> String {
+    pub(crate) fn minimal() -> Arc<Self> {
+        let mut ephemeral = [0u8; 32];
+        rand::fill(&mut ephemeral);
+        Arc::new(Self {
+            name: "nails".into(),
+            root: std::env::current_dir().unwrap_or_default(),
+            env: "test".into(),
+            routes: Routes::new(),
+            api_only: false,
+            default_host: "localhost:3000".into(),
+            default_protocol: "http".into(),
+            force_ssl: false,
+            cookie_keys: OnceLock::from(cookie_keys(&ephemeral)),
+            token_key: OnceLock::from(token_key(&ephemeral)),
+            turbo_stream_key: OnceLock::from(turbo_stream_key(&ephemeral)),
+            secret_base: OnceLock::from(ephemeral.to_vec()),
+        })
+    }
+
+    pub(crate) fn session_cookie_name(&self) -> String {
         format!("_{}_session", self.name)
     }
 
+    pub(crate) fn secret_base(&self) -> &[u8] {
+        self.secret_base.get_or_init(|| secret_key_base(&self.root, &self.env))
+    }
+
+    pub(crate) fn cookie_encryption_key(&self) -> [u8; 32] {
+        self.cookie_keys.get_or_init(|| cookie_keys(self.secret_base())).0
+    }
+
+    pub(crate) fn cookie_signing_key(&self) -> [u8; 32] {
+        self.cookie_keys.get_or_init(|| cookie_keys(self.secret_base())).1
+    }
+
     pub(crate) fn token_key(&self) -> [u8; 32] {
-        *self.token_key.get_or_init(|| token_key(&secret_key_base(&self.root, &self.env)))
+        *self.token_key.get_or_init(|| token_key(self.secret_base()))
+    }
+
+    pub(crate) fn turbo_stream_key(&self) -> [u8; 32] {
+        *self.turbo_stream_key.get_or_init(|| turbo_stream_key(self.secret_base()))
     }
 }
 
 fn token_key(secret: &[u8]) -> [u8; 32] {
     crate::credentials::derive_key(secret, "generates_token_for")
+}
+
+fn turbo_stream_key(secret: &[u8]) -> [u8; 32] {
+    crate::credentials::derive_key(secret, "turbo_streams")
 }
 
 fn cookie_keys(secret: &[u8]) -> ([u8; 32], [u8; 32]) {
@@ -94,13 +139,14 @@ pub struct Application {
     migrations: Vec<Migration>,
     seeds: Option<fn() -> crate::Result<()>>,
     jobs: Option<fn(&mut Jobs)>,
+    cable: Option<fn(&mut Cable)>,
     mailer_previews: Option<fn(&mut crate::mailer::MailerPreviews)>,
     api_only: bool,
 }
 
 impl Application {
     pub fn new(name: &str) -> Self {
-        Self { name: name.to_string(), routes: Routes::new(), migrations: vec![], seeds: None, jobs: None, mailer_previews: None, api_only: false }
+        Self { name: name.to_string(), routes: Routes::new(), migrations: vec![], seeds: None, jobs: None, cable: None, mailer_previews: None, api_only: false }
     }
 
     /// `Rails.application.routes.draw do ... end`
@@ -132,13 +178,19 @@ impl Application {
         self
     }
 
+    /// Action Cable connection, channels, and subscription adapter: `app/channels/mod.rs`'s `register`.
+    pub fn cable(mut self, register: fn(&mut Cable)) -> Self {
+        self.cable = Some(register);
+        self
+    }
+
     /// `test/mailers/previews`: browsable at `/nails/mailers` in development.
     pub fn mailer_previews(mut self, register: fn(&mut crate::mailer::MailerPreviews)) -> Self {
         self.mailer_previews = Some(register);
         self
     }
 
-    fn install_registries(&self, for_test: bool) {
+    fn install_registries(&self, root: &Path, env: &str, for_test: bool) {
         let mut jobs = Jobs::default();
         if let Some(register) = self.jobs {
             register(&mut jobs);
@@ -147,6 +199,18 @@ impl Application {
             jobs.adapter(Arc::new(crate::jobs::TestAdapter::new()));
         }
         crate::jobs::install(jobs);
+
+        let mut cable = Cable::default();
+        if let Some(register) = self.cable {
+            register(&mut cable);
+        } else {
+            // Only auto-mount `/cable` when the application opted into Action Cable
+            // via `.cable(...)`, so existing apps aren't surprised by a shadowed route.
+            cable.mount_path(None::<String>);
+        }
+        let cable_server = cable.build_for_env(root, env, for_test).unwrap_or_else(|e| panic!("configuring Action Cable: {e}"));
+        crate::cable::install_server(cable_server);
+
         let mut previews = crate::mailer::MailerPreviews::default();
         if let Some(register) = self.mailer_previews {
             register(&mut previews);
@@ -159,7 +223,7 @@ impl Application {
     pub(crate) fn boot_for_test(self) -> Arc<AppState> {
         let root = std::env::current_dir().expect("current directory");
         crate::log_to_file(root.join("log/test.log"));
-        self.install_registries(true);
+        self.install_registries(&root, "test", true);
         let config = crate::db::Config::load_file(&root, "test").unwrap_or_else(|e| panic!("{e}"));
         if let crate::db::Config::Postgres(_) = config {
             // One shared database: schema and fixtures load once and are
@@ -174,6 +238,7 @@ impl Application {
         crate::record::on_connect(move || {
             migration::migrate(&migrations)?;
             crate::jobs::prepare_schema()?;
+            crate::cable::prepare_schema()?;
             crate::rate_limit::ensure_table()?;
             crate::testing::load_fixtures(&fixtures)
         });
@@ -187,7 +252,7 @@ impl Application {
     pub(crate) fn boot_for_system_test(self) -> Arc<AppState> {
         let root = std::env::current_dir().expect("current directory");
         crate::log_to_file(root.join("log/test.log"));
-        self.install_registries(true);
+        self.install_registries(&root, "test", true);
         let config = crate::db::Config::load_file(&root, "test").unwrap_or_else(|e| panic!("{e}"));
         if let crate::db::Config::Postgres(_) = config {
             recreate_test_database(&config, &self.migrations);
@@ -200,6 +265,7 @@ impl Application {
         crate::record::establish_connection(&db);
         migration::migrate(&self.migrations)
             .and_then(|()| crate::jobs::prepare_schema())
+            .and_then(|()| crate::cable::prepare_schema())
             .and_then(|()| crate::rate_limit::ensure_table())
             .expect("load schema into the system test database");
         self.test_state(root)
@@ -208,9 +274,10 @@ impl Application {
     fn test_state(self, root: PathBuf) -> Arc<AppState> {
         let state = Arc::new(AppState {
             name: self.name.clone(),
-            cookie_encryption_key: cookie_keys(b"test-secret").0,
-            cookie_signing_key: cookie_keys(b"test-secret").1,
+            cookie_keys: OnceLock::from(cookie_keys(b"test-secret")),
             token_key: OnceLock::from(token_key(b"test-secret")),
+            turbo_stream_key: OnceLock::from(turbo_stream_key(b"test-secret")),
+            secret_base: OnceLock::from(b"test-secret".to_vec()),
             root,
             env: "test".into(),
             routes: self.routes,
@@ -223,7 +290,7 @@ impl Application {
         CURRENT.get().cloned().unwrap_or(state)
     }
 
-    /// Connects the database, installs jobs and sets `Rails.application`.
+    /// Connects the database, installs jobs/cable and sets `Rails.application`.
     fn prepare(&mut self, serving: bool, port: &str) -> (Arc<AppState>, crate::db::Config) {
         let root = std::env::current_dir().expect("current directory");
         let env = std::env::var("NAILS_ENV").unwrap_or_else(|_| "development".into());
@@ -232,35 +299,43 @@ impl Application {
             std::process::exit(1);
         });
         crate::record::establish(db.clone());
-        self.install_registries(false);
-        if serving {
-            let _ = crate::jobs::prepare_schema();
-        }
 
         let secret = if serving { secret_key_base(&root, &env) } else { vec![] };
-        let (cookie_encryption_key, cookie_signing_key) = cookie_keys(&secret);
         let force_ssl = std::env::var("NAILS_FORCE_SSL").map_or(env == "production", |v| v == "1");
         let state = Arc::new(AppState {
             name: self.name.clone(),
-            cookie_encryption_key,
-            cookie_signing_key,
+            cookie_keys: if serving { OnceLock::from(cookie_keys(&secret)) } else { OnceLock::new() },
             token_key: if serving { OnceLock::from(token_key(&secret)) } else { OnceLock::new() },
-            root,
-            env,
+            turbo_stream_key: if serving { OnceLock::from(turbo_stream_key(&secret)) } else { OnceLock::new() },
+            secret_base: if serving { OnceLock::from(secret) } else { OnceLock::new() },
+            root: root.clone(),
+            env: env.clone(),
             routes: std::mem::take(&mut self.routes),
             api_only: self.api_only,
             default_host: std::env::var("APP_HOST").unwrap_or_else(|_| format!("localhost:{port}")),
             default_protocol: default_protocol(std::env::var("APP_PROTOCOL").ok(), force_ssl),
             force_ssl,
         });
+        // Publish AppState before installing registries so backends (like encrypted
+        // Solid Cable) can access `app::current()` and its secret_key_base.
         let _ = CURRENT.set(state.clone());
-        (CURRENT.get().cloned().unwrap_or(state), db)
+        let state = CURRENT.get().cloned().unwrap_or(state);
+
+        self.install_registries(&root, &env, false);
+        if serving {
+            let _ = crate::jobs::prepare_schema();
+            let _ = crate::cable::prepare_schema();
+        }
+
+        (state, db)
     }
 
     /// Boots the app without running a command, for scripts and the console
-    /// (`bin/rails runner`): models, mailers and jobs work afterwards.
+    /// (`bin/rails runner`): models, mailers, jobs and Action Cable work afterwards.
     pub fn boot(mut self) -> Arc<AppState> {
-        self.prepare(false, "3000").0
+        let state = self.prepare(false, "3000").0;
+        let _ = crate::cable::prepare_schema();
+        state
     }
 
     /// Parses the command line, like `bin/rails`.
@@ -280,10 +355,19 @@ impl Application {
                 Ok(())
             }
             cmd if cmd == "jobs" || cmd.starts_with("jobs:") => {
+                let _ = crate::cable::prepare_schema();
                 match crate::jobs::backend::active_backend().and_then(|b| b.run_command(cmd, &args, &root, &env)) {
                     Some(res) => res,
                     None => Err(Error::Other(format!(
                         "command '{cmd}' requires a queue backend (add `nails-framework-queue` and call `nails_queue::install(jobs)` in `app/jobs/mod.rs`)"
+                    ))),
+                }
+            }
+            cmd if cmd == "cable" || cmd.starts_with("cable:") => {
+                match crate::cable::backend::active_backend().and_then(|b| b.run_command(cmd, &args, &root, &env)) {
+                    Some(res) => res,
+                    None => Err(Error::Other(format!(
+                        "command '{cmd}' requires a cable backend (add `nails-framework-cable` and call `nails_cable::install(cable)` in `app/channels/mod.rs`)"
                     ))),
                 }
             }
@@ -315,11 +399,14 @@ impl Application {
             }
             other => {
                 eprintln!(
-                    "Unrecognized command \"{other}\"\n\nCommands: server, jobs, jobs:check, jobs:status, jobs:work_off, jobs:clear, jobs:retry, jobs:pause, jobs:resume, db:migrate, db:rollback, db:migrate:status, db:schema:dump, db:seed, db:create, db:prepare, db:drop, routes"
+                    "Unrecognized command \"{other}\"\n\nCommands: server, jobs, jobs:check, jobs:status, jobs:work_off, jobs:clear, jobs:retry, jobs:pause, jobs:resume, cable:status, cable:trim, db:migrate, db:rollback, db:migrate:status, db:schema:dump, db:seed, db:create, db:prepare, db:drop, routes"
                 );
                 std::process::exit(1);
             }
         };
+        if !serving {
+            crate::cable::shutdown_global();
+        }
         if let Err(e) = result {
             eprintln!("nails aborted!\n{}: {e}", e.class_name());
             std::process::exit(1);
@@ -382,11 +469,15 @@ fn serve(state: Arc<AppState>, bind: &str, port: &str) {
         };
         axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(shutdown).await.expect("server");
     });
+    crate::jobs::backend::spawn_second_signal_exit();
+    // Close WebSockets first so in-flight callbacks finish enqueuing jobs, then drain
+    // active in-process jobs, then run a final Cable flush so any Solid Cable broadcasts
+    // enqueued by draining jobs are persisted before exit.
+    crate::cable::shutdown_global();
     drop(runtime);
-    // Drain HTTP first so in-flight requests finish enqueuing, then drain active jobs.
     if let Some(supervisor) = supervisor {
-        crate::jobs::backend::spawn_second_signal_exit();
         supervisor.shutdown();
+        crate::cable::shutdown_global();
     }
     println!("- Goodbye!");
 }
@@ -412,6 +503,7 @@ fn recreate_test_database(config: &crate::db::Config, migrations: &[Migration]) 
     crate::record::establish(config.clone());
     migration::migrate(migrations)
         .and_then(|()| crate::jobs::prepare_schema())
+        .and_then(|()| crate::cable::prepare_schema())
         .and_then(|()| crate::rate_limit::ensure_table())
         .unwrap_or_else(|e| panic!("loading the schema: {e}"));
 }
@@ -481,7 +573,7 @@ fn secret_key_base(root: &Path, env: &str) -> Vec<u8> {
 }
 
 async fn handle(State(app): State<Arc<AppState>>, ConnectInfo(addr): ConnectInfo<SocketAddr>, req: axum::extract::Request) -> axum::response::Response {
-    let (parts, body) = req.into_parts();
+    let (mut parts, body) = req.into_parts();
     let request = Request {
         method: parts.method.to_string(),
         path: parts.uri.path().to_string(),
@@ -493,6 +585,17 @@ async fn handle(State(app): State<Arc<AppState>>, ConnectInfo(addr): ConnectInfo
         ),
         trusted_proxy: crate::controller::trusted_proxy(addr.ip()),
     };
+
+    let cable_server = crate::cable::server();
+    let is_cable_health = cable_server.config().health_check_path.as_deref() == Some(request.path.as_str());
+    let is_cable_mount = cable_server.config().mount_path.as_deref() == Some(request.path.as_str());
+    if is_cable_health || is_cable_mount {
+        if app.force_ssl && !request.is_ssl() && !is_cable_health {
+            return to_axum(&app, redirect_to_https(&app, &request));
+        }
+        let ws = axum::extract::ws::WebSocketUpgrade::from_request_parts(&mut parts, &app).await;
+        return crate::cable::socket::handle_cable_request(app, cable_server, request, ws);
+    }
 
     // Plain HTTP requests fall through to `dispatch`, which redirects them.
     if request.is_get()
@@ -528,7 +631,7 @@ async fn handle(State(app): State<Arc<AppState>>, ConnectInfo(addr): ConnectInfo
     to_axum(&app, response)
 }
 
-fn to_axum(app: &AppState, response: Response) -> axum::response::Response {
+pub(crate) fn to_axum(app: &AppState, response: Response) -> axum::response::Response {
     let mut headers = axum::http::HeaderMap::new();
     for (k, v) in &response.headers {
         let (Ok(name), Ok(value)) = (axum::http::HeaderName::try_from(k), axum::http::HeaderValue::try_from(v)) else {
@@ -730,8 +833,8 @@ fn process(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
     }
 
     let mut session =
-        if app.api_only { Session::default() } else { Session::load(request.header("cookie"), &app.session_cookie_name(), &app.cookie_encryption_key) };
-    let cookies = crate::cookies::Cookies::new(request.header("cookie"), app.cookie_signing_key, app.cookie_encryption_key);
+        if app.api_only { Session::default() } else { Session::load(request.header("cookie"), &app.session_cookie_name(), &app.cookie_encryption_key()) };
+    let cookies = crate::cookies::Cookies::new(request.header("cookie"), app.cookie_signing_key(), app.cookie_encryption_key());
     let flash_now: BTreeMap<String, String> = session.remove("_flash").and_then(|f| serde_json::from_str(&f).ok()).unwrap_or_default();
 
     let accepts = if format == "json" {
@@ -799,7 +902,7 @@ fn process(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
         ctx.session.insert("_flash", json);
     }
     if !app.api_only && ctx.session.changed() {
-        response.headers.push(("set-cookie".into(), ctx.session.to_cookie(&app.session_cookie_name(), &app.cookie_encryption_key)));
+        response.headers.push(("set-cookie".into(), ctx.session.to_cookie(&app.session_cookie_name(), &app.cookie_encryption_key())));
     }
     for cookie in std::mem::take(&mut ctx.cookies.outgoing) {
         response.headers.push(("set-cookie".into(), cookie));
@@ -897,7 +1000,7 @@ fn welcome_page() -> String {
 
 /// Flattens a JSON body into Rails-style keys: `{"post": {"title": "x"}}` -> `post[title]`,
 /// `{"tags": ["a"]}` -> `tags[]` like a form, `[{"name": "a"}]` -> `items[0][name]`.
-fn flatten_json(prefix: &str, value: &serde_json::Value, params: &mut Params) {
+pub(crate) fn flatten_json(prefix: &str, value: &serde_json::Value, params: &mut Params) {
     use serde_json::Value as J;
     match value {
         J::Object(map) => {
@@ -947,7 +1050,6 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn app(env: &str, routes: Routes) -> AppState {
-        let (cookie_encryption_key, cookie_signing_key) = cookie_keys(b"secret");
         AppState {
             name: "blog".into(),
             root: PathBuf::new(),
@@ -957,9 +1059,10 @@ pub(crate) mod tests {
             default_host: "localhost:3000".into(),
             default_protocol: "http".into(),
             force_ssl: false,
-            cookie_encryption_key,
-            cookie_signing_key,
+            cookie_keys: OnceLock::from(cookie_keys(b"secret")),
             token_key: OnceLock::from(token_key(b"secret")),
+            turbo_stream_key: OnceLock::from(turbo_stream_key(b"secret")),
+            secret_base: OnceLock::from(b"secret".to_vec()),
         }
     }
 
@@ -1331,5 +1434,84 @@ pub(crate) mod tests {
         let first = runtime.block_on(runtime.spawn_blocking(|| std::thread::current().id())).unwrap();
         let second = runtime.block_on(runtime.spawn_blocking(|| std::thread::current().id())).unwrap();
         assert_eq!(first, second);
+    }
+
+    /// Serializes lib unit tests that mutate or read the process-global cable server.
+    pub(crate) static CABLE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn cable_mount_is_opt_in_and_respects_force_ssl() {
+        let _guard = CABLE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let addr: SocketAddr = "127.0.0.1:4000".parse().unwrap();
+
+        // 1. An app that never opted into `.cable(...)` leaves mount_path unset so
+        //    normal routes at `/cable` still work.
+        let mut custom_routes = Routes::new();
+        custom_routes.get("/cable", |_c: &mut Ctx| Ok(Response::text(200, "custom-route")));
+        let app_no_cable = Application::new("no_cable");
+        app_no_cable.install_registries(Path::new("."), "test", true);
+        assert_eq!(crate::cable::server().config().mount_path, None);
+
+        let state_no_cable = Arc::new(app("test", custom_routes));
+        let req = axum::http::Request::builder().method("GET").uri("/cable").body(axum::body::Body::empty()).unwrap();
+        let resp = rt.block_on(handle(State(state_no_cable), ConnectInfo(addr), req));
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 2. When cable IS mounted and `force_ssl` is enabled, plain HTTP `/cable`
+        //    redirects to HTTPS while the health check path remains 200 OK.
+        let mut cable = crate::cable::Cable::new();
+        cable.mount_path(Some("/cable")).health_check_path("/cable/health");
+        crate::cable::install_server(cable.build());
+
+        let ssl_state = Arc::new(AppState { force_ssl: true, default_host: "example.com".into(), ..app("production", routes()) });
+        let req_ws = axum::http::Request::builder()
+            .method("GET")
+            .uri("/cable")
+            .header("host", "example.com")
+            .header("upgrade", "websocket")
+            .header("connection", "Upgrade")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp_ws = rt.block_on(handle(State(ssl_state.clone()), ConnectInfo(addr), req_ws));
+        assert_eq!(resp_ws.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(resp_ws.headers()["location"], "https://example.com/cable");
+
+        let req_health =
+            axum::http::Request::builder().method("GET").uri("/cable/health").header("host", "example.com").body(axum::body::Body::empty()).unwrap();
+        let resp_health = rt.block_on(handle(State(ssl_state), ConnectInfo(addr), req_health));
+        assert_eq!(resp_health.status(), StatusCode::OK);
+
+        // Restore the default `/cable` server so later lib tests observe default config.
+        crate::cable::install_server(crate::cable::Cable::new().build());
+    }
+
+    #[test]
+    fn lazy_cookie_keys_use_real_secret_and_minimal_uses_random_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("tmp")).unwrap();
+        std::fs::write(dir.path().join("tmp/local_secret.txt"), "real-local-secret\n").unwrap();
+
+        let unserved = AppState {
+            root: dir.path().to_path_buf(),
+            env: "development".into(),
+            cookie_keys: OnceLock::new(),
+            token_key: OnceLock::new(),
+            turbo_stream_key: OnceLock::new(),
+            secret_base: OnceLock::new(),
+            ..app("development", routes())
+        };
+        let (expected_enc, expected_sign) = cookie_keys(b"real-local-secret");
+        let (empty_enc, empty_sign) = cookie_keys(b"");
+        assert_eq!(unserved.cookie_encryption_key(), expected_enc);
+        assert_eq!(unserved.cookie_signing_key(), expected_sign);
+        assert_ne!(unserved.cookie_encryption_key(), empty_enc);
+        assert_ne!(unserved.cookie_signing_key(), empty_sign);
+
+        let m1 = AppState::minimal();
+        let m2 = AppState::minimal();
+        let (_, hardcoded_sign) = cookie_keys(b"test-secret");
+        assert_ne!(m1.cookie_signing_key(), hardcoded_sign);
+        assert_ne!(m1.cookie_signing_key(), m2.cookie_signing_key());
     }
 }

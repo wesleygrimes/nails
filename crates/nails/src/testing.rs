@@ -23,6 +23,10 @@ use crate::jobs::JobEnvelope;
 use crate::jobs::backend::{QueueWatermark, TestJobFilter, TestableQueueAdapter, with_test_stopping};
 use crate::record::{Model, ToParam, with_connection};
 
+pub use crate::cable::testing::{
+    ChannelTest, ChannelTestAssertions, ConnectionTest, assert_broadcast_on, assert_broadcast_sent, assert_broadcasts, assert_broadcasts_count,
+    assert_no_broadcasts, assert_no_broadcasts_on, broadcasts, capture_broadcasts, clear_broadcasts, clear_broadcasts_for, raw_broadcasts,
+};
 pub use serde_json::json;
 
 static APP: OnceLock<Arc<AppState>> = OnceLock::new();
@@ -55,7 +59,13 @@ impl TestTransaction {
 impl Drop for TestTransaction {
     fn drop(&mut self) {
         if self.open {
-            IN_TEST_TRANSACTION.set(IN_TEST_TRANSACTION.get().saturating_sub(1));
+            // Clear thread-scoped broadcasts BEFORE decrementing IN_TEST_TRANSACTION so
+            // `TestAdapter::bucket_key()` targets this thread's bucket rather than the shared bucket.
+            let prev = IN_TEST_TRANSACTION.get();
+            if prev <= 1 {
+                crate::cable::testing::clear_broadcasts();
+            }
+            IN_TEST_TRANSACTION.set(prev.saturating_sub(1));
             let _ = with_connection(super::db::Connection::rollback);
             if let Some(testable) = crate::jobs::active_adapter().as_testable() {
                 let _ = testable.clear_for_test();
@@ -715,7 +725,7 @@ impl IntegrationTest {
     }
 
     fn cookie_jar(&self) -> crate::cookies::Cookies {
-        crate::cookies::Cookies::new(Some(&self.cookie_header()), self.app.cookie_signing_key, self.app.cookie_encryption_key)
+        crate::cookies::Cookies::new(Some(&self.cookie_header()), self.app.cookie_signing_key(), self.app.cookie_encryption_key())
     }
 
     /// `cookies.signed[:name]`, as the app would read it.

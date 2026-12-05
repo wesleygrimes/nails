@@ -11,6 +11,7 @@
 
 pub mod app;
 pub mod assoc;
+pub mod cable;
 #[doc(hidden)]
 pub mod console;
 pub mod controller;
@@ -35,7 +36,11 @@ pub mod view;
 
 pub use app::Application;
 pub use assoc::{Association, AssociationKind, Loaded, Polymorphic};
-pub use controller::{Controller, Ctx, Disposition, Request, Response};
+pub use cable::{
+    ActionData, Broadcastable, Cable, CableError, Channel, ChannelCtx, CommandNext, Connection, ConnectionCtx, PeriodicTimer, TurboBroadcast, TurboStreams,
+    TurboStreamsChannel,
+};
+pub use controller::{Controller, Ctx, Disposition, HasCurrent, Request, Response};
 pub use credentials::credentials;
 pub use error::{Error, Result};
 pub use jobs::{Backoff, ConcurrencyLimit, EnqueueCtx, EnqueuedJob, Job, JobCtx, JobError, Jobs, OnConflict, OnError, RecordRef, RetryPolicy};
@@ -44,11 +49,16 @@ pub use migration::Migration;
 pub use minijinja::context;
 #[doc(hidden)]
 pub use nails_macros::Model;
-pub use nails_macros::model;
+pub use nails_macros::{channel, model};
 pub use params::Params;
 pub use record::{Callbacks, Comparison, Errors, Grouped, Model, Numericality, Relation, ToParam, Validations, transaction};
 pub use routing::{Resources, Routes};
+pub use serde_json::json;
 pub use token::GeneratesTokenFor;
+pub use view::{dom_id, dom_id_with};
+
+/// Dynamic JSON value (re-export of `serde_json::Value`).
+pub type Json = serde_json::Value;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -70,6 +80,9 @@ static LOG_FILE: std::sync::OnceLock<std::sync::Mutex<std::fs::File>> = std::syn
 
 /// Sends the log to a file instead of stdout, like `log/test.log`.
 pub fn log_to_file(path: impl AsRef<std::path::Path>) {
+    if LOG_FILE.get().is_some() {
+        return;
+    }
     let path = path.as_ref();
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -101,12 +114,13 @@ pub mod health {
     }
 }
 
-/// Everything a controller or model file needs: `use nails::prelude::*;`
+/// Everything a controller, model, or channel file needs: `use nails::prelude::*;`
 pub mod prelude {
     pub use crate::{
-        Association, Backoff, Callbacks, Comparison, ConcurrencyLimit, Controller, Ctx, Date, DateTime, Decimal, Disposition, EnqueueCtx, EnqueuedJob, Error,
-        Errors, GeneratesTokenFor, Job, JobCtx, JobError, Loaded, Mail, Model, Numericality, OnConflict, OnError, Params, RecordRef, Relation, Response,
-        Result, RetryPolicy, Routes, ToParam, Validations, context, transaction,
+        ActionData, Association, Backoff, Broadcastable, Cable, CableError, Callbacks, Channel, ChannelCtx, CommandNext, Comparison, ConcurrencyLimit,
+        Connection, ConnectionCtx, Controller, Ctx, Date, DateTime, Decimal, Disposition, EnqueueCtx, EnqueuedJob, Error, Errors, GeneratesTokenFor,
+        HasCurrent, Job, JobCtx, JobError, Json, Loaded, Mail, Model, Numericality, OnConflict, OnError, Params, PeriodicTimer, RecordRef, Relation, Response,
+        Result, RetryPolicy, Routes, ToParam, TurboBroadcast, TurboStreams, Validations, context, dom_id, dom_id_with, json, transaction,
     };
 }
 

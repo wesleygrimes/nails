@@ -27,8 +27,10 @@ __BODY__
         Ok(value) => {
             __PRINT__;
             __SAVE__
+            nails::cable::shutdown();
         }
         Err(e) => {
+            nails::cable::shutdown();
             eprintln!("{}: {e}", e.class_name());
             std::process::exit(1);
         }
@@ -110,7 +112,7 @@ pub fn generate_script(root: &Path, name: &str) -> Result<(), String> {
     let name = cruet::to_snake_case(name);
     let rel = format!("script/{name}.rs");
     let body = format!(
-        "// Run with: nails runner {rel}\n#![allow(unused_imports)]\nuse nails::prelude::*;\nuse {app}::app::models::*;\n\nfn main() -> nails::Result<()> {{\n    {app}::application().boot();\n\n    // Your one-off code here, e.g. Post::all()?\n    Ok(())\n}}\n"
+        "// Run with: nails runner {rel}\n#![allow(unused_imports)]\nuse nails::prelude::*;\nuse {app}::app::models::*;\n\nfn main() -> nails::Result<()> {{\n    {app}::application().boot();\n    let result: nails::Result<()> = (|| {{\n        // Your one-off code here, e.g. Post::all()?;\n        Ok(())\n    }})();\n    nails::cable::shutdown();\n    result\n}}\n"
     );
     create_file(root, &rel, &body)?;
     register_script(root, &name, &rel)

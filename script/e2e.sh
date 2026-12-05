@@ -75,6 +75,7 @@ fi
 "$nails" g scaffold Comment 'post:references{polymorphic}' body:text
 "$nails" g job ProcessPost
 "$nails" g job SendDigest --queue=mailers
+"$nails" g channel Chat speak
 "$nails" g mailer Notifier welcome
 if [[ "$api" == false ]]; then
   "$nails" g authentication
