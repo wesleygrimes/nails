@@ -282,9 +282,21 @@ pub trait Callbacks {
         Ok(())
     }
     /// After a save or destroy, once the outermost transaction commits (see
-    /// [`after_commit`]). The place to enqueue jobs and mail, so they never
-    /// see a row that was rolled back.
+    /// [`after_commit`]). The place to enqueue jobs, mail, and broadcasts, so
+    /// they never see a row that was rolled back.
     fn after_commit(&self) -> Result<()> {
+        Ok(())
+    }
+    /// After a create commits (see [`Callbacks::after_commit`]).
+    fn after_create_commit(&self) -> Result<()> {
+        Ok(())
+    }
+    /// After an update commits (see [`Callbacks::after_commit`]).
+    fn after_update_commit(&self) -> Result<()> {
+        Ok(())
+    }
+    /// After a destroy commits (see [`Callbacks::after_commit`]).
+    fn after_destroy_commit(&self) -> Result<()> {
         Ok(())
     }
 }
@@ -625,7 +637,13 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks +
             self.after_save()?;
             if Self::HAS_CALLBACKS {
                 let record = self.clone();
-                after_commit(move || record.after_commit())?;
+                after_commit(move || {
+                    let specific = if creating { record.after_create_commit() } else { record.after_update_commit() };
+                    if let Err(err) = specific {
+                        crate::log(format!("after_commit failed: {err}"));
+                    }
+                    record.after_commit()
+                })?;
             }
             Ok(())
         });
@@ -777,7 +795,12 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks +
             self.after_destroy()?;
             if Self::HAS_CALLBACKS {
                 let record = self.clone();
-                after_commit(move || record.after_commit())?;
+                after_commit(move || {
+                    if let Err(err) = record.after_destroy_commit() {
+                        crate::log(format!("after_commit failed: {err}"));
+                    }
+                    record.after_commit()
+                })?;
             }
             Ok(())
         })

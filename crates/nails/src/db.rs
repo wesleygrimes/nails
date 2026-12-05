@@ -544,6 +544,17 @@ impl Connection {
         }
     }
 
+    /// Waits up to `timeout` for PostgreSQL `LISTEN`/`NOTIFY` notifications on
+    /// this connection, draining any additional already-buffered notifications.
+    /// Returns an error on SQLite connections.
+    #[cfg(feature = "postgres")]
+    pub fn poll_notifications(&self, timeout: std::time::Duration) -> Result<Vec<(String, String)>> {
+        match &self.backend {
+            Backend::Postgres(c) => c.poll_notifications(timeout),
+            Backend::Sqlite(_) => Err(Error::Database("LISTEN/NOTIFY requires a PostgreSQL connection".into())),
+        }
+    }
+
     /// How many transactions are open on this connection.
     pub fn transaction_depth(&self) -> usize {
         self.depth.get()

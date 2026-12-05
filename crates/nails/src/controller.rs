@@ -100,6 +100,11 @@ impl Response {
         Self::new(status, "text/html; charset=utf-8", body)
     }
 
+    /// `format.turbo_stream`: responds with `200 OK` and `Content-Type: text/vnd.turbo-stream.html; charset=utf-8`.
+    pub fn turbo_stream(body: impl Into<Vec<u8>>) -> Self {
+        Self::new(200, "text/vnd.turbo-stream.html; charset=utf-8", body)
+    }
+
     pub fn text(status: u16, body: impl Into<Vec<u8>>) -> Self {
         Self::new(status, "text/plain; charset=utf-8", body)
     }
@@ -228,8 +233,9 @@ impl Request {
         self.host_with_port().map(without_port)
     }
 
-    fn host_with_port(&self) -> Option<&str> {
-        let forwarded = self.trusted_proxy.then(|| self.header("x-forwarded-host")).flatten();
+    pub(crate) fn host_with_port(&self) -> Option<&str> {
+        let forwarded =
+            self.trusted_proxy.then(|| self.header("x-forwarded-host")).flatten().and_then(|v| v.rsplit(',').map(str::trim).find(|h| !h.is_empty()));
         forwarded.or_else(|| self.header("host"))
     }
 
@@ -293,6 +299,22 @@ pub struct Ctx {
     pub(crate) validators: Vec<(String, String)>,
 }
 
+/// Shared read access to per-request / per-connection typed `Current` values
+/// across HTTP controllers ([`Ctx`]), Action Cable connections
+/// ([`crate::cable::ConnectionCtx`]), and channels ([`crate::cable::ChannelCtx`]).
+///
+/// Allows `Current::user(ctx)` and `Current::session(ctx)` to accept `&Ctx`,
+/// `&ConnectionCtx`, and `&ChannelCtx` interchangeably.
+pub trait HasCurrent {
+    fn current<T: Any + 'static>(&self) -> Option<&T>;
+}
+
+impl HasCurrent for Ctx {
+    fn current<T: Any + 'static>(&self) -> Option<&T> {
+        Ctx::current(self)
+    }
+}
+
 impl Ctx {
     pub fn params(&self) -> &Params {
         &self.params
@@ -300,6 +322,16 @@ impl Ctx {
 
     pub fn wants_json(&self) -> bool {
         self.format == "json"
+    }
+
+    /// True when the client sent `Accept: text/vnd.turbo-stream.html` (Hotwire Turbo form/fetch submissions).
+    pub fn wants_turbo_stream(&self) -> bool {
+        !self.wants_json() && self.request.header("accept").is_some_and(|a| a.contains("turbo-stream"))
+    }
+
+    /// Builds a `200 OK` `text/vnd.turbo-stream.html` response.
+    pub fn turbo_stream(&self, body: impl Into<Vec<u8>>) -> Response {
+        Response::turbo_stream(body)
     }
 
     /// `respond_to do |format| format.html { ... }; format.json { ... } end`

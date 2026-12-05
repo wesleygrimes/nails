@@ -167,6 +167,31 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: mise test:postgres
 
+  redis:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      NAILS_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+        with:
+          bootstrap: true
+          bootstrap_skip: task
+      - uses: Swatinem/rust-cache@v2
+      - run: mise test:redis
+
   generated-app:
     name: generated app (${{ matrix.name }})
     needs: changes
@@ -214,7 +239,7 @@ jobs:
   ci-passed:
     name: CI passed
     if: always()
-    needs: [changes, lint, docs, deny, msrv, test, postgres, generated-app]
+    needs: [changes, lint, docs, deny, msrv, test, postgres, redis, generated-app]
     runs-on: ubuntu-latest
     steps:
       - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
@@ -227,7 +252,7 @@ jobs:
   report-main:
     name: report main failures
     if: always() && github.event_name == 'push'
-    needs: [lint, docs, deny, msrv, test, postgres, generated-app]
+    needs: [lint, docs, deny, msrv, test, postgres, redis, generated-app]
     runs-on: ubuntu-latest
     permissions:
       issues: write

@@ -87,11 +87,18 @@ description = "Run lint, docs and workspace tests before a pull request"
 run = "script/check"
 
 [tasks."test:postgres"]
-description = "Test the framework and queue against a disposable PostgreSQL database"
+description = "Test the framework, queue, and cable crates against a disposable PostgreSQL database"
 run = '''
 if [ -f .worktree.env ]; then . ./.worktree.env; fi
 : "${NAILS_TEST_DATABASE_URL:?Set NAILS_TEST_DATABASE_URL to a disposable database. These tests drop and recreate it.}"
-cargo test --locked -p nails-framework -p nails-framework-queue --features postgres --test postgres -- --nocapture
+cargo test --locked -p nails-framework -p nails-framework-queue -p nails-framework-cable --features postgres --test postgres -- --nocapture
+'''
+
+[tasks."test:redis"]
+description = "Test the Redis Action Cable adapter against a live Redis server"
+run = '''
+: "${NAILS_TEST_REDIS_URL:?Set NAILS_TEST_REDIS_URL to a Redis URL (e.g. redis://127.0.0.1:6379/0).}"
+cargo test --locked -p nails-framework-cable --features redis --test redis -- --nocapture
 '''
 
 [tasks.e2e]

@@ -9,6 +9,7 @@ use syn::{Data, DeriveInput, Fields, Ident, LitStr, Path, parse_macro_input};
 /// The field `#[nails::model]` adds to hold input that failed to type-cast.
 const RAW_FIELD: &str = "__nails_raw";
 const MODEL_FIELD: &str = "__nails_model";
+const MODEL_NAME_FIELD: &str = "__nails_model_name";
 /// The field `#[nails::model]` adds to hold column values as last loaded or saved.
 const DIRTY_FIELD: &str = "__nails_dirty";
 
@@ -17,6 +18,7 @@ const DIRTY_FIELD: &str = "__nails_dirty";
 const RESERVED: &[&str] = &[
     "id",
     "set_id",
+    "to_broadcasting_param",
     "from_row",
     "values",
     "assign_attribute",
@@ -97,6 +99,9 @@ const RESERVED: &[&str] = &[
     "before_destroy",
     "after_destroy",
     "after_commit",
+    "after_create_commit",
+    "after_update_commit",
+    "after_destroy_commit",
     "to_param",
     "serialize",
     "default",
@@ -913,18 +918,25 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             fn to_param(&self) -> String { self.id.to_string() }
         }
 
+        impl ::nails::cable::Broadcastable for #ident {
+            fn to_broadcasting_param(&self) -> String {
+                format!("{}:{}", <Self as ::nails::Model>::MODEL_NAME, self.id)
+            }
+        }
+
         impl ::nails::__private::serde::Serialize for #ident {
             fn serialize<S: ::nails::__private::serde::Serializer>(&self, serializer: S) -> ::std::result::Result<S::Ok, S::Error> {
                 use ::nails::__private::serde::ser::SerializeStruct;
                 let raw = self.__nails_raw.for_forms();
                 let view = ::nails::record::serializing_for_view();
-                let mut state = serializer.serialize_struct(#model_name, #field_count + raw.is_some() as usize + view as usize)?;
+                let mut state = serializer.serialize_struct(#model_name, #field_count + raw.is_some() as usize + (view as usize) * 2)?;
                 #( state.serialize_field(#serialized_names, &self.#serialized)?; )*
                 if let Some(raw) = raw {
                     state.serialize_field(#RAW_FIELD, raw)?;
                 }
                 if view {
                     state.serialize_field(#MODEL_FIELD, #param_key)?;
+                    state.serialize_field(#MODEL_NAME_FIELD, #model_name)?;
                 }
                 state.end()
             }
@@ -932,9 +944,372 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     })
 }
 
+/// Turns an inherent `impl MyChannel { ... }` block into a `nails::Channel`
+/// implementation with Rails-style action dispatch.
+///
+/// - Lifecycle methods (`name`, `before_subscribe`, `subscribed`, `after_subscribe`,
+///   `before_unsubscribe`, `unsubscribed`, `after_unsubscribe`, `perform`, `receive`,
+///   `rescue_from`, `periodic_timers`) are placed into `impl ::nails::Channel for MyChannel`.
+/// - `pub fn` methods taking `(&mut self, ctx: &mut ChannelCtx)` or
+///   `(&mut self, data: T, ctx: &mut ChannelCtx)` are automatically wired into
+///   `Channel::perform`. `T` may be `ActionData`, `Params`, `Json`/`serde_json::Value`,
+///   or any `serde::Deserialize` struct (parsed via `data.parse()?`).
+/// - Private `fn` / `pub(crate) fn` helpers stay private inherent methods and are
+///   never callable by WebSocket clients.
+/// - `#[periodically(every = "30s")]` (or `every = 30`, `every = 0.5`, or
+///   `every = Duration::from_secs(30)`) on a method taking `(&mut self, ctx: &mut ChannelCtx)`
+///   wires it into `Channel::periodic_timers()`.
+/// - Optional `#[nails::channel(name = "Custom::WireNameChannel")]` overrides `Channel::name()`.
+#[proc_macro_attribute]
+pub fn channel(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let item_impl = parse_macro_input!(item as syn::ItemImpl);
+    match expand_channel(attr, item_impl) {
+        Ok(tokens) => tokens.into(),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
+const CHANNEL_TRAIT_METHODS: &[&str] = &[
+    "name",
+    "before_subscribe",
+    "subscribed",
+    "after_subscribe",
+    "before_unsubscribe",
+    "unsubscribed",
+    "after_unsubscribe",
+    "perform",
+    "receive",
+    "rescue_from",
+    "periodic_timers",
+];
+
+enum CtxParamKind {
+    MutChannelCtx,
+    ImmChannelCtx,
+    Other,
+}
+
+fn unwrap_type_groups(mut ty: &syn::Type) -> &syn::Type {
+    loop {
+        match ty {
+            syn::Type::Group(g) => ty = &g.elem,
+            syn::Type::Paren(p) => ty = &p.elem,
+            _ => return ty,
+        }
+    }
+}
+
+fn last_type_ident(ty: &syn::Type) -> Option<String> {
+    match unwrap_type_groups(ty) {
+        syn::Type::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()),
+        _ => None,
+    }
+}
+
+fn classify_ctx_param(ty: &syn::Type) -> CtxParamKind {
+    match unwrap_type_groups(ty) {
+        syn::Type::Reference(r) if last_type_ident(&r.elem).as_deref() == Some("ChannelCtx") => {
+            if r.mutability.is_some() {
+                CtxParamKind::MutChannelCtx
+            } else {
+                CtxParamKind::ImmChannelCtx
+            }
+        }
+        _ => CtxParamKind::Other,
+    }
+}
+
+fn parse_duration_literal_str(raw: &str) -> std::result::Result<proc_macro2::TokenStream, String> {
+    let trimmed = raw.trim();
+    let split_idx = trimmed.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '_')).unwrap_or(trimmed.len());
+    let num_str: String = trimmed[..split_idx].chars().filter(|&c| c != '_').collect();
+    let unit = trimmed[split_idx..].trim().to_ascii_lowercase();
+    if num_str.is_empty() {
+        return Err(format!("expected a positive duration like \"30s\", \"500ms\", \"5m\", or \"1h\", got {raw:?}"));
+    }
+    let multiplier = match unit.as_str() {
+        "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => 0.001,
+        "" | "s" | "sec" | "secs" | "second" | "seconds" => 1.0,
+        "m" | "min" | "mins" | "minute" | "minutes" => 60.0,
+        "h" | "hr" | "hrs" | "hour" | "hours" => 3600.0,
+        _ => return Err(format!("unknown duration unit {unit:?} in {raw:?}; use ms, s, m, or h")),
+    };
+    let amount: f64 = num_str.parse().map_err(|_| format!("invalid duration number in {raw:?}"))?;
+    let secs = amount * multiplier;
+    if !secs.is_finite() || secs <= 0.0 {
+        return Err(format!("periodic timer interval must be positive, got {raw:?}"));
+    }
+    if secs.fract() == 0.0 && secs <= u64::MAX as f64 {
+        let whole = secs as u64;
+        Ok(quote! { ::std::time::Duration::from_secs(#whole) })
+    } else {
+        Ok(quote! { ::std::time::Duration::from_secs_f64(#secs) })
+    }
+}
+
+fn parse_periodically_attr(attr: &syn::Attribute) -> syn::Result<proc_macro2::TokenStream> {
+    let mut every_expr: Option<syn::Expr> = None;
+    attr.parse_nested_meta(|meta| {
+        if meta.path.is_ident("every") {
+            every_expr = Some(meta.value()?.parse::<syn::Expr>()?);
+            Ok(())
+        } else {
+            Err(meta.error("expected `every = ...`"))
+        }
+    })?;
+    let expr = every_expr.ok_or_else(|| syn::Error::new_spanned(attr, "expected `#[periodically(every = ...)]`"))?;
+    match &expr {
+        syn::Expr::Lit(expr_lit) => match &expr_lit.lit {
+            syn::Lit::Str(s) => parse_duration_literal_str(&s.value()).map_err(|msg| syn::Error::new_spanned(s, msg)),
+            syn::Lit::Int(i) => {
+                let secs: u64 = i.base10_parse()?;
+                if secs == 0 {
+                    return Err(syn::Error::new_spanned(i, "periodic timer interval must be positive"));
+                }
+                Ok(quote! { ::std::time::Duration::from_secs(#secs) })
+            }
+            syn::Lit::Float(f) => {
+                let secs: f64 = f.base10_parse()?;
+                if !secs.is_finite() || secs <= 0.0 {
+                    return Err(syn::Error::new_spanned(f, "periodic timer interval must be positive"));
+                }
+                Ok(quote! { ::std::time::Duration::from_secs_f64(#secs) })
+            }
+            other => Err(syn::Error::new_spanned(other, "expected a duration string (\"30s\"), positive number of seconds, or `Duration` expression")),
+        },
+        _ => Ok(quote! { #expr }),
+    }
+}
+
+fn expand_channel(attr: TokenStream, item_impl: syn::ItemImpl) -> syn::Result<proc_macro2::TokenStream> {
+    let mut custom_name: Option<LitStr> = None;
+    if !attr.is_empty() {
+        let parser = syn::meta::parser(|meta| {
+            if meta.path.is_ident("name") {
+                custom_name = Some(meta.value()?.parse::<LitStr>()?);
+                Ok(())
+            } else {
+                Err(meta.error("expected `name = \"...\"`"))
+            }
+        });
+        parser.parse(attr)?;
+    }
+
+    if let Some((trait_path, _)) = &item_impl.trait_ {
+        return Err(syn::Error::new_spanned(trait_path, "#[nails::channel] must be applied to an inherent `impl MyChannel { ... }` block, not a trait impl"));
+    }
+
+    let mut trait_methods: Vec<syn::ImplItemFn> = Vec::new();
+    let mut inherent_items: Vec<syn::ImplItem> = Vec::new();
+    let mut action_arms: Vec<proc_macro2::TokenStream> = Vec::new();
+    let mut periodic_entries: Vec<(Vec<syn::Attribute>, proc_macro2::TokenStream, Ident)> = Vec::new();
+    let mut has_explicit_perform = false;
+    let mut has_explicit_name = false;
+    let mut has_explicit_periodic_timers = false;
+
+    for item in item_impl.items {
+        let syn::ImplItem::Fn(mut method) = item else {
+            inherent_items.push(item);
+            continue;
+        };
+
+        // Extract any `#[periodically(every = ...)]` attributes on this method.
+        let mut method_timers: Vec<proc_macro2::TokenStream> = Vec::new();
+        let mut remaining_attrs: Vec<syn::Attribute> = Vec::with_capacity(method.attrs.len());
+        let mut cfg_attrs: Vec<syn::Attribute> = Vec::new();
+        for a in method.attrs {
+            if a.path().is_ident("periodically") {
+                method_timers.push(parse_periodically_attr(&a)?);
+            } else {
+                if a.path().is_ident("cfg") {
+                    cfg_attrs.push(a.clone());
+                }
+                remaining_attrs.push(a);
+            }
+        }
+        method.attrs = remaining_attrs;
+
+        let fn_name = method.sig.ident.to_string();
+        if CHANNEL_TRAIT_METHODS.contains(&fn_name.as_str()) {
+            if !method_timers.is_empty() {
+                return Err(syn::Error::new_spanned(&method.sig, "`#[periodically(...)]` cannot be placed on a `Channel` lifecycle method"));
+            }
+            if fn_name == "perform" {
+                has_explicit_perform = true;
+            } else if fn_name == "name" {
+                has_explicit_name = true;
+            } else if fn_name == "periodic_timers" {
+                has_explicit_periodic_timers = true;
+            }
+            method.vis = syn::Visibility::Inherited;
+            trait_methods.push(method);
+            continue;
+        }
+
+        if !method_timers.is_empty() {
+            let valid_recv = matches!(method.sig.inputs.first(), Some(syn::FnArg::Receiver(r)) if matches!(r.kind, syn::ReceiverKind::Reference(..)));
+            let typed_args: Vec<&syn::PatType> = method
+                .sig
+                .inputs
+                .iter()
+                .skip(1)
+                .filter_map(|arg| match arg {
+                    syn::FnArg::Typed(pat_type) => Some(pat_type),
+                    syn::FnArg::Receiver(_) => None,
+                })
+                .collect();
+            let valid_ctx = typed_args.len() == 1 && matches!(classify_ctx_param(&typed_args[0].ty), CtxParamKind::MutChannelCtx);
+            if !valid_recv || !valid_ctx {
+                return Err(syn::Error::new_spanned(
+                    &method.sig,
+                    "`#[periodically(...)]` methods must take `(&mut self, ctx: &mut ChannelCtx)` or `(&self, ctx: &mut ChannelCtx)`",
+                ));
+            }
+            for dur in method_timers {
+                periodic_entries.push((cfg_attrs.clone(), dur, method.sig.ident.clone()));
+            }
+        }
+
+        if matches!(method.vis, syn::Visibility::Public(_))
+            && let Some(syn::FnArg::Receiver(recv)) = method.sig.inputs.first()
+        {
+            let typed_args: Vec<&syn::PatType> = method
+                .sig
+                .inputs
+                .iter()
+                .skip(1)
+                .filter_map(|arg| match arg {
+                    syn::FnArg::Typed(pat_type) => Some(pat_type),
+                    syn::FnArg::Receiver(_) => None,
+                })
+                .collect();
+
+            if let Some(last) = typed_args.last() {
+                match classify_ctx_param(&last.ty) {
+                    CtxParamKind::ImmChannelCtx => {
+                        return Err(syn::Error::new_spanned(last, "#[nails::channel] action methods must take `ctx: &mut ChannelCtx`"));
+                    }
+                    CtxParamKind::MutChannelCtx => {
+                        if !matches!(recv.kind, syn::ReceiverKind::Reference(..)) {
+                            return Err(syn::Error::new_spanned(recv, "#[nails::channel] action methods must take `&mut self` or `&self`"));
+                        }
+                        let ident = &method.sig.ident;
+                        match typed_args.len() {
+                            1 => {
+                                action_arms.push(quote! { #(#cfg_attrs)* #fn_name => self.#ident(ctx), });
+                            }
+                            2 => {
+                                let data_ty = &typed_args[0].ty;
+                                let arg_expr = match last_type_ident(data_ty).as_deref() {
+                                    Some("ActionData") => quote! { data },
+                                    Some("Json" | "Value") => quote! { data.into_json() },
+                                    Some("Params") => quote! { data.to_params() },
+                                    _ => quote! { data.parse()? },
+                                };
+                                action_arms.push(quote! { #(#cfg_attrs)* #fn_name => self.#ident(#arg_expr, ctx), });
+                            }
+                            _ => {
+                                return Err(syn::Error::new_spanned(
+                                    &method.sig,
+                                    "#[nails::channel] action methods take `(&mut self, ctx: &mut ChannelCtx)` or `(&mut self, data: T, ctx: &mut ChannelCtx)`",
+                                ));
+                            }
+                        }
+                    }
+                    CtxParamKind::Other => {
+                        if typed_args.iter().any(|a| last_type_ident(&a.ty).as_deref() == Some("ActionData")) {
+                            return Err(syn::Error::new_spanned(
+                                &method.sig,
+                                "#[nails::channel] action methods taking `ActionData` must also take `ctx: &mut ChannelCtx` as their final parameter",
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        inherent_items.push(syn::ImplItem::Fn(method));
+    }
+
+    if has_explicit_perform && !action_arms.is_empty() {
+        return Err(syn::Error::new_spanned(&item_impl.self_ty, "cannot combine explicit `fn perform` with `pub fn` action methods in #[nails::channel]"));
+    }
+    if has_explicit_name && custom_name.is_some() {
+        return Err(syn::Error::new_spanned(&item_impl.self_ty, "cannot specify both `#[nails::channel(name = \"...\")]` and `fn name()`"));
+    }
+    if has_explicit_periodic_timers && !periodic_entries.is_empty() {
+        return Err(syn::Error::new_spanned(&item_impl.self_ty, "cannot combine `#[periodically(...)]` attributes with explicit `fn periodic_timers()`"));
+    }
+
+    let attrs = &item_impl.attrs;
+    let self_ty = &item_impl.self_ty;
+    let (impl_generics, _, where_clause) = item_impl.generics.split_for_impl();
+
+    let name_fn = custom_name.map(|lit| {
+        quote! {
+            fn name() -> &'static str {
+                #lit
+            }
+        }
+    });
+
+    let perform_fn = (!action_arms.is_empty()).then(|| {
+        quote! {
+            fn perform(&mut self, action: &str, data: ::nails::ActionData, ctx: &mut ::nails::ChannelCtx) -> ::nails::Result<()> {
+                let _ = (&data, &ctx);
+                match action {
+                    #(#action_arms)*
+                    other => ::std::result::Result::Err(::nails::Error::Cable(::nails::CableError::UnknownAction(other.to_string()))),
+                }
+            }
+        }
+    });
+
+    let periodic_timers_fn = (!periodic_entries.is_empty()).then(|| {
+        let pushes = periodic_entries.iter().map(|(cfg_attrs, dur, ident)| {
+            quote! {
+                #(#cfg_attrs)*
+                timers.push(::nails::PeriodicTimer::every(#dur, |ch: &mut Self, ctx: &mut ::nails::ChannelCtx| ch.#ident(ctx)));
+            }
+        });
+        quote! {
+            fn periodic_timers() -> ::std::vec::Vec<::nails::PeriodicTimer<Self>> {
+                #[allow(unused_mut)]
+                let mut timers = ::std::vec::Vec::new();
+                #(#pushes)*
+                timers
+            }
+        }
+    });
+
+    let inherent_impl = (!inherent_items.is_empty()).then(|| {
+        quote! {
+            #[allow(clippy::unused_self)]
+            #(#attrs)*
+            impl #impl_generics #self_ty #where_clause {
+                #(#inherent_items)*
+            }
+        }
+    });
+
+    let trait_attrs = inherent_items.is_empty().then(|| quote! { #(#attrs)* });
+
+    Ok(quote! {
+        #inherent_impl
+
+        #trait_attrs
+        impl #impl_generics ::nails::Channel for #self_ty #where_clause {
+            #name_fn
+            #(#trait_methods)*
+            #perform_fn
+            #periodic_timers_fn
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::enum_collision;
+    use super::{enum_collision, parse_duration_literal_str};
 
     #[test]
     fn enum_values_cant_shadow_model_methods() {
@@ -946,5 +1321,18 @@ mod tests {
         assert_eq!(enum_collision("id").as_deref(), Some("id"));
         assert_eq!(enum_collision("new_record").as_deref(), Some("is_new_record"));
         assert_eq!(enum_collision("draft"), None);
+    }
+
+    #[test]
+    fn periodically_duration_strings_parse_and_reject_invalid() {
+        assert_eq!(parse_duration_literal_str("30s").unwrap().to_string(), ":: std :: time :: Duration :: from_secs (30u64)");
+        assert_eq!(parse_duration_literal_str("2 minutes").unwrap().to_string(), ":: std :: time :: Duration :: from_secs (120u64)");
+        assert_eq!(parse_duration_literal_str("1h").unwrap().to_string(), ":: std :: time :: Duration :: from_secs (3600u64)");
+        assert!(parse_duration_literal_str("500ms").unwrap().to_string().contains("from_secs_f64"));
+        assert!(parse_duration_literal_str("1.5s").unwrap().to_string().contains("from_secs_f64"));
+        assert!(parse_duration_literal_str("0s").is_err());
+        assert!(parse_duration_literal_str("-5s").is_err());
+        assert!(parse_duration_literal_str("5weeks").is_err());
+        assert!(parse_duration_literal_str("abc").is_err());
     }
 }

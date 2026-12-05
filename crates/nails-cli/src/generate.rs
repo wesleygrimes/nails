@@ -13,6 +13,7 @@ Generators:
   migration  NAME [field:type ...]   Migration (CreateXs, AddXToYs, RemoveXFromYs)
   controller NAME [action ...]       Controller, views and GET routes
   job        NAME [--queue QUEUE]    Background job (perform_later)
+  channel    NAME [action ...]       Action Cable channel and test
   mailer     NAME [action ...]       Mailer with HTML and text views
   script     NAME                    One-off script in script/ (nails runner script/NAME.rs)
   system_test NAME                   Browser test in test/system (nails test:system)
@@ -34,6 +35,7 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
         "migration" => migration(root, name, rest),
         "controller" => controller(root, name, rest),
         "job" => job(root, name, rest),
+        "channel" => channel(root, name, rest),
         "mailer" => mailer(root, name, rest),
         "script" => crate::runner::generate_script(root, name),
         "system_test" => system_test(root, name),
@@ -577,6 +579,135 @@ fn job(root: &Path, name: &str, args: &[String]) -> Result<(), String> {
     append_line(root, "test/jobs/mod.rs", &format!("mod {file}_test;"))
 }
 
+fn channel(root: &Path, name: &str, actions: &[String]) -> Result<(), String> {
+    let base = cruet::to_snake_case(name).trim_end_matches("_channel").to_string();
+    let class = cruet::to_pascal_case(&base);
+    let file = format!("{base}_channel");
+    ensure_app_module(root, "channels", crate::templates::app::CHANNELS_MOD)?;
+    create_file(root, "config/cable.yml", crate::templates::app::CABLE_YML)?;
+
+    // Wire `.cable(app::channels::register)` and `nails-cable` into older apps if missing.
+    let main_path = application_file(root);
+    let main = std::fs::read_to_string(&main_path).map_err(|e| e.to_string())?;
+    if !main.contains(".cable(") {
+        let updated = main.replacen(".routes(routes::draw)", ".routes(routes::draw)\n        .cable(app::channels::register)", 1);
+        if updated == main {
+            println!("      \x1b[1;33mnote\x1b[0m    Add `.cable(app::channels::register)` to {}", main_path.display());
+        } else {
+            std::fs::write(&main_path, updated).map_err(|e| e.to_string())?;
+        }
+    }
+    let cargo_path = root.join("Cargo.toml");
+    let cargo = std::fs::read_to_string(&cargo_path).map_err(|e| e.to_string())?;
+    if !cargo.contains("\nnails-cable") {
+        let cable_path = crate::cable_crate_path().display().to_string();
+        let updated = cargo.replacen("[dependencies]\n", &format!("[dependencies]\nnails-cable = {{ path = \"{cable_path}\" }}\n"), 1);
+        if updated == cargo {
+            println!("      \x1b[1;33mnote\x1b[0m    Add `nails-cable = {{ path = \"{cable_path}\" }}` under [dependencies] in Cargo.toml");
+        } else {
+            std::fs::write(&cargo_path, updated).map_err(|e| e.to_string())?;
+        }
+    }
+
+    let action_block = if actions.is_empty() {
+        String::new()
+    } else {
+        let mut fns = String::new();
+        for action in actions {
+            fns.push_str(&format!("\n    pub fn {action}(&mut self, _data: ActionData, _ctx: &mut ChannelCtx) -> Result<()> {{\n        Ok(())\n    }}\n"));
+        }
+        fns
+    };
+
+    println!("      \x1b[1;32minvoke\x1b[0m  channel");
+    create_file(root, &format!("app/channels/{file}.rs"), &t::CHANNEL.replace("__CLASS__", &class).replace("__ACTIONS__", &action_block))?;
+
+    let mod_path = root.join("app/channels/mod.rs");
+    let channels_mod = std::fs::read_to_string(&mod_path).map_err(|e| e.to_string())?;
+    let register = format!("    c.channel::<{class}Channel>();\n");
+    if !channels_mod.contains(register.trim()) {
+        let anchor = "pub fn register(c: &mut Cable) {\n";
+        let updated = channels_mod.replacen(anchor, &format!("{anchor}{register}"), 1);
+        if updated == channels_mod {
+            println!("      \x1b[1;33mnote\x1b[0m    Register `c.channel::<{class}Channel>();` in app/channels/mod.rs");
+        } else {
+            std::fs::write(&mod_path, updated).map_err(|e| e.to_string())?;
+        }
+    }
+    append_line(root, "app/channels/mod.rs", &format!("pub mod {file};"))?;
+    append_line(root, "app/channels/mod.rs", &format!("pub use {file}::{class}Channel;"))?;
+
+    ensure_test_setup(root)?;
+    let app = crate::package_name(root)?;
+    append_line(root, "test/main.rs", "mod channels;")?;
+    append_line(root, "test/test_helper.rs", &format!("pub use {app}::app::channels::*;"))?;
+    create_file(root, "test/channels/mod.rs", crate::templates::app::TEST_CHANNELS_MOD)?;
+    println!("      \x1b[1;32minvoke\x1b[0m  test_unit");
+    create_file(root, &format!("test/channels/{file}_test.rs"), &t::CHANNEL_TEST.replace("__CLASS__", &class))?;
+    append_line(root, "test/channels/mod.rs", &format!("mod {file}_test;"))?;
+
+    // For non-API apps, scaffold the matching Action Cable JS subscription module.
+    if root.join("public/assets/application.js").exists() {
+        create_file(root, "public/assets/channels/consumer.js", crate::templates::app::CHANNELS_CONSUMER_JS)?;
+        create_file(root, "public/assets/channels/index.js", crate::templates::app::CHANNELS_INDEX_JS)?;
+        let mut js_actions = String::new();
+        for action in actions {
+            js_actions.push_str(&format!("\n  {action}(data) {{\n    return this.perform(\"{action}\", data)\n  }},"));
+        }
+        create_file(root, &format!("public/assets/channels/{file}.js"), &t::CHANNEL_JS.replace("__CLASS__", &class).replace("__JS_ACTIONS__", &js_actions))?;
+        append_line(root, "public/assets/channels/index.js", &format!("import \"./{file}.js\""))?;
+        wire_browser_cable_assets(root)?;
+    }
+    Ok(())
+}
+
+/// Idempotently wires `@rails/actioncable`, `action_cable_meta_tag()`, and
+/// `import "./channels/index.js"` into pre-Action-Cable stock layouts/entrypoints.
+/// Leaves custom layouts untouched (printing manual wiring instructions instead)
+/// so an app without an importmap never gets a broken bare-specifier import.
+fn wire_browser_cable_assets(root: &Path) -> Result<(), String> {
+    const LEGACY_IMPORTMAP: &str = r#"{ "imports": { "@hotwired/turbo": "https://cdn.jsdelivr.net/npm/@hotwired/turbo@8.0.12/+esm" } }"#;
+    const UPDATED_IMPORTMAP: &str = "{\n        \"imports\": {\n          \"@hotwired/turbo\": \"https://cdn.jsdelivr.net/npm/@hotwired/turbo@8.0.12/+esm\",\n          \"@rails/actioncable\": \"https://cdn.jsdelivr.net/npm/@rails/actioncable@8.0.100/+esm\"\n        }\n      }";
+
+    let layout_path = root.join("app/views/layouts/application.html.jinja");
+    let mut importmap_ready = false;
+    if layout_path.exists() {
+        let mut layout = std::fs::read_to_string(&layout_path).map_err(|e| e.to_string())?;
+        let mut changed = false;
+        if layout.contains("\"@rails/actioncable\"") {
+            importmap_ready = true;
+        } else if layout.contains(LEGACY_IMPORTMAP) {
+            layout = layout.replacen(LEGACY_IMPORTMAP, UPDATED_IMPORTMAP, 1);
+            changed = true;
+            importmap_ready = true;
+        }
+        if importmap_ready && !layout.contains("action_cable_meta_tag") && layout.contains("{{ csrf_meta_tags() }}") {
+            layout = layout.replacen("{{ csrf_meta_tags() }}", "{{ csrf_meta_tags() }}\n    {{ action_cable_meta_tag() }}", 1);
+            changed = true;
+        }
+        if changed {
+            std::fs::write(&layout_path, layout).map_err(|e| e.to_string())?;
+            println!("      \x1b[1;33mupdate\x1b[0m  app/views/layouts/application.html.jinja");
+        }
+    }
+
+    let app_js_path = root.join("public/assets/application.js");
+    let app_js = std::fs::read_to_string(&app_js_path).map_err(|e| e.to_string())?;
+    let has_import = app_js.lines().any(|l| l.trim() == "import \"./channels/index.js\"");
+    if importmap_ready {
+        if !has_import {
+            let sep = if app_js.ends_with('\n') || app_js.is_empty() { "" } else { "\n" };
+            std::fs::write(&app_js_path, format!("{app_js}{sep}import \"./channels/index.js\"\n")).map_err(|e| e.to_string())?;
+            println!("      \x1b[1;33mupdate\x1b[0m  public/assets/application.js");
+        }
+    } else if !has_import {
+        println!(
+            "\nNote: Add \"@rails/actioncable\" to your layout's importmap, include {{ action_cable_meta_tag() }}, and add `import \"./channels/index.js\"` to public/assets/application.js."
+        );
+    }
+    Ok(())
+}
+
 fn ensure_mailers(root: &Path) -> Result<(), String> {
     ensure_app_module(root, "mailers", crate::templates::app::MAILERS_MOD)?;
     create_file(root, "app/views/layouts/mailer.html.jinja", crate::templates::app::MAILER_LAYOUT_HTML)?;
@@ -749,8 +880,28 @@ fn authentication(root: &Path) -> Result<(), String> {
     create_file(root, "test/controllers/passwords_controller_test.rs", a::PASSWORDS_CONTROLLER_TEST)?;
     append_line(root, "test/controllers/mod.rs", "mod passwords_controller_test;")?;
 
+    // Wire `ApplicationConnection` to authenticate from the signed `session_id`
+    // cookie and populate `Current { session, user }`, matching Rails 8's auth generator.
+    let channels_mod = root.join("app/channels/mod.rs");
+    if channels_mod.exists() {
+        let src = std::fs::read_to_string(&channels_mod).map_err(|e| e.to_string())?;
+        if src.contains(a::DEFAULT_CONNECTION_IMPL) {
+            let updated = src.replacen(a::DEFAULT_CONNECTION_IMPL, a::AUTH_CONNECTION_IMPL, 1);
+            std::fs::write(&channels_mod, updated).map_err(|e| e.to_string())?;
+            println!("      \x1b[1;33mupdate\x1b[0m  app/channels/mod.rs");
+        }
+        let app = crate::package_name(root)?;
+        create_file(root, "test/channels/mod.rs", crate::templates::app::TEST_CHANNELS_MOD)?;
+        append_line(root, "test/main.rs", "mod channels;")?;
+        append_line(root, "test/test_helper.rs", &format!("pub use {app}::app::channels::*;"))?;
+        create_file(root, "test/channels/connection_test.rs", a::CONNECTION_TEST)?;
+        append_line(root, "test/channels/mod.rs", "mod connection_test;")?;
+    }
+
     println!("\nRequire sign-in in a controller with `fn before_action(c: &mut Ctx) -> Result<Option<Response>> {{ require_authentication(c) }}`");
-    println!("(from `crate::app::controllers::authentication`), and read the signed-in user with `Current::user(c)`.");
+    println!(
+        "(from `crate::app::controllers::authentication`), and read the signed-in user with `Current::user(ctx)` in controllers, connections, or channels."
+    );
     Ok(())
 }
 
@@ -809,6 +960,87 @@ mod tests {
         assert!(std::fs::read_to_string(dir.join("test/jobs/mod.rs")).unwrap().contains("mod cleanup_job_test;"));
         assert!(std::fs::read_to_string(dir.join("test/main.rs")).unwrap().contains("mod jobs;"));
         assert!(std::fs::read_to_string(dir.join("test/test_helper.rs")).unwrap().contains("pub use demo::app::jobs::*;"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generates_channel_normalizing_suffix() {
+        let dir = std::env::temp_dir().join(format!("nails_cli_channel_gen_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("app")).unwrap();
+        std::fs::create_dir_all(dir.join("test")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[dependencies]\nnails = { path = \"/tmp/nails\" }\n\n[[test]]\nname = \"test\"\npath = \"test/main.rs\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "pub fn application() -> nails::Application { nails::Application::new(\"demo\").routes(routes::draw) }\n")
+            .unwrap();
+        std::fs::write(dir.join("app/mod.rs"), "pub mod models;\n").unwrap();
+        std::fs::write(dir.join("test/main.rs"), "mod controllers;\nmod models;\nmod test_helper;\n").unwrap();
+        std::fs::write(dir.join("test/test_helper.rs"), "pub use demo::app::models::*;\n").unwrap();
+
+        run(&dir, &args(&["channel", "chat_channel", "speak"])).unwrap();
+
+        assert!(dir.join("app/channels/chat_channel.rs").exists(), "expected chat_channel.rs without double _channel suffix");
+        let src = std::fs::read_to_string(dir.join("app/channels/chat_channel.rs")).unwrap();
+        assert!(src.contains("pub struct ChatChannel"));
+        assert!(!src.contains("ChatChannelChannel"));
+        assert!(src.contains("#[nails::channel]"));
+        assert!(src.contains("pub fn speak(&mut self, _data: ActionData, _ctx: &mut ChannelCtx) -> Result<()>"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generates_channel_upgrades_legacy_assets_idempotently_and_preserves_custom_layouts() {
+        let dir = std::env::temp_dir().join(format!("nails_cli_legacy_channel_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("app/views/layouts")).unwrap();
+        std::fs::create_dir_all(dir.join("public/assets")).unwrap();
+        std::fs::create_dir_all(dir.join("test")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[dependencies]\nnails = { path = \"/tmp/nails\" }\n\n[[test]]\nname = \"test\"\npath = \"test/main.rs\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "pub fn application() -> nails::Application { nails::Application::new(\"demo\").routes(routes::draw) }\n")
+            .unwrap();
+        std::fs::write(dir.join("app/mod.rs"), "pub mod models;\n").unwrap();
+        std::fs::write(dir.join("test/main.rs"), "mod models;\nmod test_helper;\n").unwrap();
+        std::fs::write(dir.join("test/test_helper.rs"), "pub use demo::app::models::*;\n").unwrap();
+
+        // Stock pre-Action-Cable legacy layout & application.js
+        std::fs::write(
+            dir.join("app/views/layouts/application.html.jinja"),
+            "<html><head>\n    {{ csrf_meta_tags() }}\n    <script type=\"importmap\">\n      { \"imports\": { \"@hotwired/turbo\": \"https://cdn.jsdelivr.net/npm/@hotwired/turbo@8.0.12/+esm\" } }\n    </script>\n</head></html>\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("public/assets/application.js"), "import \"@hotwired/turbo\"\n").unwrap();
+
+        run(&dir, &args(&["channel", "Chat", "speak"])).unwrap();
+        let layout_after_1 = std::fs::read_to_string(dir.join("app/views/layouts/application.html.jinja")).unwrap();
+        let js_after_1 = std::fs::read_to_string(dir.join("public/assets/application.js")).unwrap();
+        assert!(layout_after_1.contains("\"@rails/actioncable\""));
+        assert!(layout_after_1.contains("{{ action_cable_meta_tag() }}"));
+        assert!(js_after_1.contains("import \"./channels/index.js\""));
+
+        // Running a second channel is idempotent on both files.
+        run(&dir, &args(&["channel", "Notifications"])).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("app/views/layouts/application.html.jinja")).unwrap(), layout_after_1);
+        assert_eq!(std::fs::read_to_string(dir.join("public/assets/application.js")).unwrap(), js_after_1);
+
+        // Custom layout without stock importmap is left untouched, AND application.js is not broken with an unresolved import.
+        let custom_layout = "<html><head><script src=\"/bundle.js\"></script></head></html>\n";
+        let custom_js = "console.log('custom')\n";
+        std::fs::write(dir.join("app/views/layouts/application.html.jinja"), custom_layout).unwrap();
+        std::fs::write(dir.join("public/assets/application.js"), custom_js).unwrap();
+        run(&dir, &args(&["channel", "Presence"])).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("app/views/layouts/application.html.jinja")).unwrap(), custom_layout);
+        assert_eq!(std::fs::read_to_string(dir.join("public/assets/application.js")).unwrap(), custom_js);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
