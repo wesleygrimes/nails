@@ -3,7 +3,8 @@
 //! and the [`CableBackend`] SPI for external adapter crates (such as `nails-cable`).
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -194,9 +195,15 @@ impl SubscriberMap {
 
     /// Synchronously delivers `message` to every current subscriber of `channel`.
     pub fn broadcast(&self, channel: &str, message: &str) {
-        for callback in self.snapshot(channel) {
+        let callbacks = self.snapshot(channel);
+        if callbacks.is_empty() {
+            return;
+        }
+        let guard = DeliveryGuard::enter();
+        for callback in callbacks {
             callback(message);
         }
+        guard.finish(channel, message.len());
     }
 
     /// Currently subscribed channel names (for tests and diagnostics).
@@ -261,6 +268,158 @@ impl SubscriptionAdapter for ChannelPrefixAdapter {
 
     fn channel_prefix(&self) -> Option<&str> {
         Some(&self.prefix)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Opt-in DebugAdapter (body-free broadcast, subscription, and delivery logs)
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct DeliveryFrame {
+    debug_active: bool,
+    stream: Option<String>,
+    sockets: Vec<u64>,
+}
+
+thread_local! {
+    static DELIVERY_STACK: RefCell<Vec<DeliveryFrame>> = const { RefCell::new(Vec::new()) };
+}
+
+struct DeliveryGuard {
+    active: bool,
+}
+
+impl DeliveryGuard {
+    fn enter() -> Self {
+        DELIVERY_STACK.with(|stack| stack.borrow_mut().push(DeliveryFrame::default()));
+        Self { active: true }
+    }
+
+    fn finish(mut self, fallback_stream: &str, bytes: usize) {
+        self.active = false;
+        let frame = DELIVERY_STACK.with(|stack| stack.borrow_mut().pop());
+        if let Some(frame) = frame
+            && frame.debug_active
+        {
+            let stream = frame.stream.as_deref().unwrap_or(fallback_stream);
+            crate::log(format!("[ActionCable][debug] delivered stream={stream} bytes={bytes} local_sockets={}", frame.sockets.len()));
+        }
+    }
+}
+
+impl Drop for DeliveryGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = DELIVERY_STACK.with(|stack| stack.borrow_mut().pop());
+        }
+    }
+}
+
+fn mark_debug_delivery_stream(stream: &str) {
+    DELIVERY_STACK.with(|stack| {
+        if let Some(top) = stack.borrow_mut().last_mut() {
+            top.debug_active = true;
+            if top.stream.is_none() {
+                top.stream = Some(stream.to_string());
+            }
+        }
+    });
+}
+
+/// Records that local socket `conn_id` had a WebSocket frame queued during the
+/// active `SubscriberMap::broadcast` fanout (no-op outside a fanout).
+pub(crate) fn record_debug_socket_delivery(conn_id: u64) {
+    DELIVERY_STACK.with(|stack| {
+        if let Some(top) = stack.borrow_mut().last_mut() {
+            top.debug_active = true;
+            if !top.sockets.contains(&conn_id) {
+                top.sockets.push(conn_id);
+            }
+        }
+    });
+}
+
+/// Pass-through [`SubscriptionAdapter`] enabled by `Cable::debug(true)` or
+/// `NAILS_CABLE_DEBUG=1`. Logs adapter broadcast outcomes and marks local
+/// delivery fanouts without ever logging message bodies.
+pub(crate) struct DebugAdapter {
+    inner: Arc<dyn SubscriptionAdapter>,
+    local_subscribers: Mutex<HashMap<String, HashSet<SubscriptionId>>>,
+}
+
+impl DebugAdapter {
+    pub(crate) fn wrap(debug: bool, inner: Arc<dyn SubscriptionAdapter>) -> Arc<dyn SubscriptionAdapter> {
+        if debug { Arc::new(Self { inner, local_subscribers: Mutex::new(HashMap::new()) }) } else { inner }
+    }
+
+    fn local_subscriber_count(&self, channel: &str) -> usize {
+        self.local_subscribers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(channel).map_or(0, HashSet::len)
+    }
+}
+
+impl SubscriptionAdapter for DebugAdapter {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
+    fn broadcast(&self, channel: &str, payload: &str) -> Result<()> {
+        let adapter = self.inner.name();
+        let bytes = payload.len();
+        let local_subs = self.local_subscriber_count(channel);
+        match self.inner.broadcast(channel, payload) {
+            Ok(()) => {
+                crate::log(format!("[ActionCable][debug] broadcast stream={channel} adapter={adapter} bytes={bytes} local_subscribers={local_subs} status=ok"));
+                Ok(())
+            }
+            Err(err) => {
+                crate::log(format!(
+                    "[ActionCable][debug] broadcast stream={channel} adapter={adapter} bytes={bytes} local_subscribers={local_subs} status=error error={} ({err})",
+                    err.class_name()
+                ));
+                Err(err)
+            }
+        }
+    }
+
+    fn subscribe(&self, channel: &str, callback: MessageCallback, on_success: Option<SuccessCallback>) -> SubscriptionId {
+        let logical_stream = channel.to_string();
+        let wrapped: MessageCallback = Arc::new(move |raw: &str| {
+            mark_debug_delivery_stream(&logical_stream);
+            callback(raw);
+        });
+        let id = self.inner.subscribe(channel, wrapped, on_success);
+        self.local_subscribers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(channel.to_string()).or_default().insert(id);
+        id
+    }
+
+    fn unsubscribe(&self, channel: &str, id: SubscriptionId) {
+        {
+            let mut map = self.local_subscribers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(ids) = map.get_mut(channel) {
+                ids.remove(&id);
+                if ids.is_empty() {
+                    map.remove(channel);
+                }
+            }
+        }
+        self.inner.unsubscribe(channel, id);
+    }
+
+    fn shutdown(&self) {
+        self.inner.shutdown();
+    }
+
+    fn as_test_adapter(&self) -> Option<&TestAdapter> {
+        self.inner.as_test_adapter()
+    }
+
+    fn channel_prefix(&self) -> Option<&str> {
+        self.inner.channel_prefix()
     }
 
     fn as_any(&self) -> &dyn Any {

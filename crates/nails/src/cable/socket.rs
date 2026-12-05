@@ -68,13 +68,18 @@ impl Outbound {
         self.closing.load(Ordering::Acquire)
     }
 
-    fn send_text(&self, text: String) {
+    fn send_text(&self, text: String) -> bool {
         if self.is_closing() {
-            return;
+            return false;
         }
-        if let Err(mpsc::error::TrySendError::Full(_)) = self.tx.try_send(text) {
-            crate::log("ActionCable closing slow consumer (outbound queue full)");
-            self.close_with(None, true, false);
+        match self.tx.try_send(text) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                crate::log("ActionCable closing slow consumer (outbound queue full)");
+                self.close_with(None, true, false);
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
         }
     }
 
@@ -212,6 +217,8 @@ fn invalid_request_response(request: &Request) -> axum::response::Response {
 }
 
 struct LiveTransport {
+    conn_id: ConnectionId,
+    debug: bool,
     out: Outbound,
     work_tx: mpsc::Sender<ConnWork>,
     generation: u64,
@@ -219,7 +226,7 @@ struct LiveTransport {
 
 impl ConnectionSink for Outbound {
     fn transmit(&self, frame: serde_json::Value) {
-        self.send_text(frame.to_string());
+        let _ = self.send_text(frame.to_string());
     }
 
     fn close(&self, reason: Option<String>, reconnect: bool) {
@@ -229,7 +236,10 @@ impl ConnectionSink for Outbound {
 
 impl ChannelTransport for LiveTransport {
     fn send_frame(&self, frame: serde_json::Value) {
-        self.out.send_text(frame.to_string());
+        let sent = self.out.send_text(frame.to_string());
+        if self.debug && sent {
+            crate::cable::adapter::record_debug_socket_delivery(self.conn_id.raw());
+        }
     }
 
     fn dispatch_custom_stream(&self, identifier: String, payload: String, callback: CustomStreamFn) {
@@ -245,6 +255,7 @@ impl ChannelTransport for LiveTransport {
 /// channel commands (kept separate from `connection` and `ctx` so command
 /// callbacks can borrow all three disjointly).
 struct SubscriptionHost {
+    conn_id: ConnectionId,
     server: Arc<CableServer>,
     subscriptions: HashMap<String, (u64, Box<dyn ErasedChannel>)>,
     next_generation: u64,
@@ -277,7 +288,8 @@ impl SubscriptionHost {
 
                 self.next_generation = self.next_generation.wrapping_add(1);
                 let generation = self.next_generation;
-                let transport = Arc::new(LiveTransport { out: self.out.clone(), work_tx: self.work_tx.clone(), generation });
+                let debug = self.server.config().debug;
+                let transport = Arc::new(LiveTransport { conn_id: self.conn_id, debug, out: self.out.clone(), work_tx: self.work_tx.clone(), generation });
                 let channel_ctx = ChannelCtx::new(
                     id_key.to_string(),
                     factory.wire_name.to_string(),
@@ -288,6 +300,7 @@ impl SubscriptionHost {
                     self.server.pubsub(),
                     transport,
                     ctx.log_tags().to_vec(),
+                    debug,
                 );
                 let mut channel = (factory.make)(channel_ctx);
                 let accepted = channel.subscribe_to_channel()?;
@@ -705,6 +718,7 @@ async fn run_websocket(app: Arc<AppState>, server: Arc<CableServer>, request: Re
         connection: server.new_connection(),
         ctx,
         host: SubscriptionHost {
+            conn_id,
             server: server.clone(),
             subscriptions: HashMap::new(),
             next_generation: 0,
@@ -802,6 +816,7 @@ mod tests {
         let (out, _rx) = Outbound::new();
         let (work_tx, _work_rx) = mpsc::channel(4);
         let mut host = SubscriptionHost {
+            conn_id: ConnectionId::next(),
             server: Cable::new().build(),
             subscriptions: HashMap::new(),
             next_generation: 0,
@@ -914,11 +929,13 @@ mod tests {
         );
         conn_ctx.set_sink(Arc::new(out.clone()));
 
+        let conn_id = ConnectionId::next();
         let mut runtime = ConnectionRuntime {
-            conn_id: ConnectionId::next(),
+            conn_id,
             connection: srv.new_connection(),
             ctx: conn_ctx,
             host: SubscriptionHost {
+                conn_id,
                 server: srv,
                 subscriptions: HashMap::new(),
                 next_generation: 0,

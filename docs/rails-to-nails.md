@@ -169,7 +169,7 @@ When a gap closes, update its row in the same pull request.
 | `stream_from "chat_1"`, `stream_for @room`, `stream_or_reject_for` | `ctx.stream_from("chat_1")?`, `ctx.stream_for(&room)?`, `ctx.stream_or_reject_for(room.as_ref())?` (`stream_from_raw` / `stream_from_json` / `stream_from_with::<Self>` / `stream_from_json_with::<Self>`) |
 | `stop_stream_from`, `stop_stream_for`, `stop_all_streams` | same names on `ChannelCtx` |
 | `periodically :tick, every: 5.seconds` | `#[periodically(every = "5s")] fn tick(&mut self, ctx: &mut ChannelCtx) -> Result<()>` inside `#[nails::channel]` (or manual `Channel::periodic_timers()`) |
-| `ActionCable.server.broadcast("chat_1", msg)` | `nails::cable::broadcast("chat_1", &msg)?` (`ChatChannel::broadcast_to(&room, &msg)?`) |
+| `ActionCable.server.broadcast("chat_1", msg)` | `nails::cable::broadcast("chat_1", &msg)?` (`ChatChannel::broadcast_to(&room, &msg)?`); opt-in body-free debug logs via `cable.debug(true)` or `NAILS_CABLE_DEBUG=1` |
 | `ActionCable.server.remote_connections.where(current_user: u).disconnect` | `nails::cable::server().remote_connections().where_id("current_user", &u).disconnect(true)?` |
 | `<%= action_cable_meta_tag %>` | `{{ action_cable_meta_tag() }}` |
 | `<%= turbo_stream_from @room %>`, `Turbo::StreamsChannel`, `Turbo::Broadcastable` | `{{ turbo_stream_from(room) }}` (HMAC-signed stream names), auto-registered `TurboStreamsChannel`, `TurboBroadcast` on every model (`self.broadcast_append_to(&room)?`, `broadcast_replace_to`, `broadcast_remove_to`), `TurboStreams::broadcast_*_partial_to`, `c.wants_turbo_stream()` / `Response::turbo_stream(...)` |

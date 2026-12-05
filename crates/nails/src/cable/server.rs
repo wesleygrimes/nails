@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 
 use serde::Serialize;
 
-use crate::cable::adapter::{AsyncAdapter, CableBackend, ChannelPrefixAdapter, SubscriptionAdapter, TestAdapter};
+use crate::cable::adapter::{AsyncAdapter, CableBackend, ChannelPrefixAdapter, DebugAdapter, SubscriptionAdapter, TestAdapter};
 use crate::cable::channel::{Channel, ChannelFactory};
 use crate::cable::connection::{Broadcastable, Connection, ConnectionFactory, ConnectionIdentifiers, ConnectionStats, DefaultConnection};
 use crate::cable::protocol::{BEAT_INTERVAL_SECS, CableError, DEFAULT_MOUNT_PATH, disconnect_reasons, truncate_log};
@@ -126,6 +126,9 @@ pub struct CableConfig {
     pub health_check_handler: Option<HealthCheckFn>,
     /// Static or dynamic per-request log tags applied to every connection logger (`config.action_cable.log_tags`).
     pub log_tags: Vec<LogTag>,
+    /// Opt-in debug logging for subscriptions, adapter broadcast outcomes, and
+    /// local socket delivery counts without logging message bodies (`NAILS_CABLE_DEBUG=1`).
+    pub debug: bool,
 }
 
 impl Default for CableConfig {
@@ -144,6 +147,7 @@ impl Default for CableConfig {
             health_check_path: None,
             health_check_handler: None,
             log_tags: Vec::new(),
+            debug: false,
         }
     }
 }
@@ -221,6 +225,10 @@ impl ConnectionId {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self(NEXT.fetch_add(1, Ordering::Relaxed))
     }
+
+    pub(crate) fn raw(self) -> u64 {
+        self.0
+    }
 }
 
 pub(crate) type CloseFn = Arc<dyn Fn(Option<&str>, bool) + Send + Sync>;
@@ -264,6 +272,7 @@ pub struct Cable {
     channels: HashMap<String, ChannelFactory>,
     adapter: Option<Arc<dyn SubscriptionAdapter>>,
     explicit_adapter: bool,
+    explicit_debug: bool,
     backend: Option<Arc<dyn CableBackend>>,
 }
 
@@ -275,6 +284,7 @@ impl Default for Cable {
             channels: HashMap::new(),
             adapter: None,
             explicit_adapter: false,
+            explicit_debug: false,
             backend: None,
         }
     }
@@ -390,6 +400,15 @@ impl Cable {
         self
     }
 
+    /// Enables or disables opt-in debug logging for subscriptions, adapter
+    /// broadcast outcomes, and local socket delivery counts without logging
+    /// message bodies (also controllable via `NAILS_CABLE_DEBUG=1`).
+    pub fn debug(&mut self, enabled: bool) -> &mut Self {
+        self.config.debug = enabled;
+        self.explicit_debug = true;
+        self
+    }
+
     pub fn config(&self) -> &CableConfig {
         &self.config
     }
@@ -408,7 +427,8 @@ impl Cable {
             self.channel::<crate::cable::turbo::TurboStreamsChannel>();
         }
         let base_adapter = self.adapter.unwrap_or_else(|| Arc::new(AsyncAdapter::new()));
-        let pubsub = ChannelPrefixAdapter::wrap(self.config.channel_prefix.clone(), base_adapter);
+        let prefixed = ChannelPrefixAdapter::wrap(self.config.channel_prefix.clone(), base_adapter);
+        let pubsub = DebugAdapter::wrap(self.config.debug, prefixed);
         Arc::new(CableServer {
             config: self.config,
             connection: self.connection,
@@ -425,6 +445,11 @@ impl Cable {
     /// adapter was set, applies Rails' development localhost origin default, then
     /// builds the [`CableServer`].
     pub fn build_for_env(mut self, root: &Path, env: &str, for_test: bool) -> Result<Arc<CableServer>> {
+        if !self.explicit_debug
+            && let Ok(val) = std::env::var("NAILS_CABLE_DEBUG")
+        {
+            self.config.debug = val == "1" || val.eq_ignore_ascii_case("true");
+        }
         // Matches `action_cable/engine.rb`: in development, default to allowing
         // `http://localhost:<port>` and `https://localhost:<port>` when no explicit
         // origins were configured.
@@ -489,7 +514,8 @@ impl CableServer {
 
     /// Swaps the pub/sub adapter at runtime (useful in tests).
     pub fn swap_pubsub(&self, adapter: Arc<dyn SubscriptionAdapter>) -> Arc<dyn SubscriptionAdapter> {
-        let wrapped = ChannelPrefixAdapter::wrap(self.config.channel_prefix.clone(), adapter);
+        let prefixed = ChannelPrefixAdapter::wrap(self.config.channel_prefix.clone(), adapter);
+        let wrapped = DebugAdapter::wrap(self.config.debug, prefixed);
         let mut guard = self.pubsub.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         std::mem::replace(&mut *guard, wrapped)
     }
@@ -541,7 +567,9 @@ impl CableServer {
     /// Broadcasts a pre-encoded raw string `payload` directly to `broadcasting`
     /// (`ActionCable.server.broadcast(broadcasting, raw, coder: nil)`).
     pub fn broadcast_raw(&self, broadcasting: &str, payload: &str) -> Result<()> {
-        crate::log(format!("[ActionCable] Broadcasting to {broadcasting}: {}", truncate_log(payload, 300)));
+        if !self.config.debug {
+            crate::log(format!("[ActionCable] Broadcasting to {broadcasting}: {}", truncate_log(payload, 300)));
+        }
         self.pubsub().broadcast(broadcasting, payload)
     }
 

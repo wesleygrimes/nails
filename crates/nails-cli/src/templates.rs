@@ -837,6 +837,7 @@ fn enqueues_and_performs() {
 #[derive(Default)]
 pub struct __CLASS__Channel;
 
+// Public methods with an action signature in this block are callable over the WebSocket.
 #[nails::channel]
 impl __CLASS__Channel {
     fn subscribed(&mut self, _ctx: &mut ChannelCtx) -> Result<()> {

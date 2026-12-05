@@ -298,6 +298,7 @@ pub struct ChannelCtx {
     state: SubscriptionState,
     streams: Arc<Mutex<StreamRegistry>>,
     log_tags: Vec<String>,
+    debug: bool,
 }
 
 impl ChannelCtx {
@@ -312,6 +313,7 @@ impl ChannelCtx {
         adapter: Arc<dyn SubscriptionAdapter>,
         transport: Arc<dyn ChannelTransport>,
         log_tags: Vec<String>,
+        debug: bool,
     ) -> Self {
         let state = SubscriptionState::new(identifier.clone(), channel_class.clone(), transport.clone(), log_tags.clone());
         Self {
@@ -326,6 +328,7 @@ impl ChannelCtx {
             state,
             streams: Arc::new(Mutex::new(StreamRegistry::default())),
             log_tags,
+            debug,
         }
     }
 
@@ -457,11 +460,20 @@ impl ChannelCtx {
     /// Transmits a JSON-serializable payload with an optional `via:` log note.
     pub fn transmit_via<T: Serialize>(&self, data: &T, via: Option<&str>) -> Result<()> {
         let value = serde_json::to_value(data).map_err(|e| Error::Cable(CableError::Serialization(e.to_string())))?;
-        let mut status = format!("{} transmitting {}", self.channel_class, truncate_log(&value.to_string(), 300));
-        if let Some(via) = via {
-            status.push_str(&format!(" (via {via})"));
+        if self.debug {
+            let bytes = value.to_string().len();
+            let mut status = format!("[ActionCable][debug] transmit channel={} bytes={bytes}", self.channel_class);
+            if let Some(via) = via {
+                status.push_str(&format!(" via={via}"));
+            }
+            self.log(&status);
+        } else {
+            let mut status = format!("{} transmitting {}", self.channel_class, truncate_log(&value.to_string(), 300));
+            if let Some(via) = via {
+                status.push_str(&format!(" (via {via})"));
+            }
+            self.log(&status);
         }
-        self.log(&status);
         self.transport.send_frame(message_frame(&self.identifier, value));
         Ok(())
     }
@@ -495,6 +507,7 @@ impl ChannelCtx {
         let channel_class = self.channel_class.clone();
         let transport = self.transport.clone();
         let log_tags = self.log_tags.clone();
+        let debug = self.debug;
         let via = format!("streamed from {broadcasting}");
 
         let callback: MessageCallback = Arc::new(move |raw: &str| {
@@ -502,12 +515,14 @@ impl ChannelCtx {
                 Ok(v) => v,
                 Err(_) => serde_json::Value::String(raw.to_string()),
             };
-            let status = format!("{channel_class} transmitting {} (via {via})", truncate_log(&decoded.to_string(), 300));
-            if log_tags.is_empty() {
-                crate::log(&status);
-            } else {
-                let prefix: String = log_tags.iter().map(|t| format!("[{t}] ")).collect();
-                crate::log(format!("{prefix}{status}"));
+            if !debug {
+                let status = format!("{channel_class} transmitting {} (via {via})", truncate_log(&decoded.to_string(), 300));
+                if log_tags.is_empty() {
+                    crate::log(&status);
+                } else {
+                    let prefix: String = log_tags.iter().map(|t| format!("[{t}] ")).collect();
+                    crate::log(format!("{prefix}{status}"));
+                }
             }
             transport.send_frame(message_frame(&identifier, decoded));
         });
@@ -653,7 +668,11 @@ impl ChannelCtx {
         if let Some((id, confirm)) = removed {
             self.adapter.unsubscribe(broadcasting, id);
             confirm.settle();
-            self.log(&format!("{} stopped streaming from {broadcasting}", self.channel_class));
+            if self.debug {
+                self.log(&format!("[ActionCable][debug] stream_stop channel={} stream={broadcasting}", self.channel_class));
+            } else {
+                self.log(&format!("{} stopped streaming from {broadcasting}", self.channel_class));
+            }
         }
     }
 
@@ -672,7 +691,11 @@ impl ChannelCtx {
         for (broadcasting, (id, confirm)) in drained {
             self.adapter.unsubscribe(&broadcasting, id);
             confirm.settle();
-            self.log(&format!("{} stopped streaming from {broadcasting}", self.channel_class));
+            if self.debug {
+                self.log(&format!("[ActionCable][debug] stream_stop channel={} stream={broadcasting}", self.channel_class));
+            } else {
+                self.log(&format!("{} stopped streaming from {broadcasting}", self.channel_class));
+            }
         }
     }
 
@@ -705,9 +728,15 @@ impl ChannelCtx {
         let state = self.state.clone();
         let class_name = self.channel_class.clone();
         let stream_name = broadcasting.clone();
+        let adapter_name = self.adapter.name();
+        let debug = self.debug;
         let on_success = Box::new(move || {
             if confirm_cb.settle() {
-                state.log(&format!("{class_name} is streaming from {stream_name}"));
+                if debug {
+                    state.log(&format!("[ActionCable][debug] stream_start channel={class_name} stream={stream_name} adapter={adapter_name}"));
+                } else {
+                    state.log(&format!("{class_name} is streaming from {stream_name}"));
+                }
             }
         });
 
@@ -878,17 +907,27 @@ impl<C: Channel> ErasedChannel for TypedChannel<C> {
         self.inner.after_subscribe(&mut self.ctx);
 
         if self.ctx.is_rejected() {
+            if self.ctx.debug {
+                self.ctx.log(&format!("[ActionCable][debug] subscribe channel={} status=rejected streams=0", self.ctx.channel_class));
+            }
             self.unsubscribe_from_channel();
             self.ctx.state().transmit_rejection();
             return Ok(false);
         }
 
+        if self.ctx.debug {
+            let stream_count = self.ctx.stream_names().len();
+            self.ctx.log(&format!("[ActionCable][debug] subscribe channel={} status=confirmed streams={stream_count}", self.ctx.channel_class));
+        }
         self.ctx.state().ensure_confirmation_sent();
         Ok(true)
     }
 
     fn unsubscribe_from_channel(&mut self) {
         self.ctx.state().mark_unsubscribed();
+        if self.ctx.debug && !self.ctx.is_rejected() {
+            self.ctx.log(&format!("[ActionCable][debug] unsubscribe channel={}", self.ctx.channel_class));
+        }
         self.inner.before_unsubscribe(&mut self.ctx);
         self.inner.unsubscribed(&mut self.ctx);
         self.inner.after_unsubscribe(&mut self.ctx);
@@ -902,8 +941,12 @@ impl<C: Channel> ErasedChannel for TypedChannel<C> {
         let action = data.get("action").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
 
         let action_name = action.as_deref().unwrap_or("receive");
-        let sig = format_action_signature(C::name(), action_name, &data, filter_parameters);
-        self.ctx.log(&sig);
+        if self.ctx.debug {
+            self.ctx.log(&format!("[ActionCable][debug] perform channel={} action={action_name}", C::name()));
+        } else {
+            let sig = format_action_signature(C::name(), action_name, &data, filter_parameters);
+            self.ctx.log(&sig);
+        }
 
         let res = match action.as_deref() {
             Some(act) => self.inner.perform(act, ActionData(data), &mut self.ctx),
@@ -913,7 +956,11 @@ impl<C: Channel> ErasedChannel for TypedChannel<C> {
         match res {
             Ok(()) => Ok(()),
             Err(Error::Cable(CableError::UnknownAction(_))) => {
-                self.ctx.log(&format!("Unable to process {sig}"));
+                if self.ctx.debug {
+                    self.ctx.log(&format!("[ActionCable][debug] perform channel={} action={action_name} status=unknown_action", C::name()));
+                } else {
+                    self.ctx.log(&format!("Unable to process {}#{action_name}", C::name()));
+                }
                 Ok(())
             }
             Err(err) => self.inner.rescue_from(err, &mut self.ctx),

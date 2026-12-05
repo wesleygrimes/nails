@@ -498,6 +498,7 @@ impl<C: Channel> ChannelTest<C> {
             bridge,
             transport.clone(),
             Vec::new(),
+            false,
         );
         let mut ch = TypedChannel::new(C::default(), ctx);
         let accepted = ch.subscribe_to_channel().expect("subscribe_to_channel failed");
