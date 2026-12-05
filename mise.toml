@@ -59,10 +59,10 @@ run = 'script/worktree teardown ${usage_name:-}'
 
 [tasks.cli]
 description = "Run the nails CLI from this checkout"
-run = "cargo run --locked -p nails-cli --"
+run = "cargo run --locked -p nails-framework-cli --"
 
 [tasks.test]
-description = "Test the workspace or one crate (mise test nails-cli)"
+description = "Test the workspace or one crate (mise test nails-framework-cli)"
 usage = 'arg "[crate]" help="Workspace package to test"'
 run = 'script/check test "${usage_crate:-}"'
 
@@ -91,7 +91,7 @@ description = "Test the framework and queue against a disposable PostgreSQL data
 run = '''
 if [ -f .worktree.env ]; then . ./.worktree.env; fi
 : "${NAILS_TEST_DATABASE_URL:?Set NAILS_TEST_DATABASE_URL to a disposable database. These tests drop and recreate it.}"
-cargo test --locked -p nails -p nails-queue --features postgres --test postgres -- --nocapture
+cargo test --locked -p nails-framework -p nails-framework-queue --features postgres --test postgres -- --nocapture
 '''
 
 [tasks.e2e]

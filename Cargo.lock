@@ -1251,7 +1251,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "nails"
+name = "nails-framework"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
@@ -1270,7 +1270,7 @@ dependencies = [
  "lettre",
  "mime_guess",
  "minijinja",
- "nails-macros",
+ "nails-framework-macros",
  "pbkdf2",
  "percent-encoding",
  "postgres",
@@ -1294,16 +1294,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "nails-cli"
+name = "nails-framework-cli"
 version = "0.1.0"
 dependencies = [
  "chrono",
  "cruet",
- "nails",
+ "nails-framework",
 ]
 
 [[package]]
-name = "nails-macros"
+name = "nails-framework-macros"
 version = "0.1.0"
 dependencies = [
  "cruet",
@@ -1313,7 +1313,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "nails-queue"
+name = "nails-framework-queue"
 version = "0.1.0"
 dependencies = [
  "chrono",
@@ -1321,7 +1321,7 @@ dependencies = [
  "croner",
  "hostname",
  "libc",
- "nails",
+ "nails-framework",
  "serde",
  "serde_json",
  "serde_yaml",

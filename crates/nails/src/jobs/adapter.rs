@@ -209,7 +209,7 @@ impl QueueAdapter for InlineAdapter {
     }
 
     fn enqueue_at(&self, _job: &JobEnvelope, _at: DateTime) -> Result<EnqueueResult> {
-        Err(Error::Job(JobError::Unsupported("InlineAdapter does not support delayed jobs; install nails-queue or another queueing backend".into())))
+        Err(Error::Job(JobError::Unsupported("InlineAdapter does not support delayed jobs; install nails-framework-queue or another queueing backend".into())))
     }
 
     fn enqueue_after_transaction_commit_default(&self) -> bool {

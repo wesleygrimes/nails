@@ -1,18 +1,21 @@
 [package]
-name = "nails-cli"
+name = "nails-framework-cli"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+authors.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/nails-framework-cli"
+readme = "README.md"
 description = "The nails command: new apps, generators, server, console and tests"
-keywords = ["rails", "generator", "scaffold", "cli"]
+keywords = ["rails", "generator", "scaffold", "cli", "nails"]
 categories = ["command-line-utilities", "web-programming"]
 
 [dependencies]
 chrono = "0.4.45"
 cruet = "1.0.0"
-nails = { version = "0.1.0", path = "../nails" }
+nails = { package = "nails-framework", version = "0.1.0", path = "../nails" }
 
 [[bin]]
 name = "nails"

@@ -2,7 +2,7 @@
 //! `postgres` feature and `NAILS_TEST_DATABASE_URL` set, for example:
 //!
 //!     NAILS_TEST_DATABASE_URL=postgres://postgres@127.0.0.1:5432/nails_test \
-//!         cargo test -p nails --features postgres --test postgres
+//!         cargo test -p nails-framework --features postgres --test postgres
 //!
 //! The database is dropped and recreated. One test fn because the
 //! connection config is process-global.

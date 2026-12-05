@@ -18,7 +18,7 @@ if [[ "$CARGO_TARGET_DIR" != /* ]]; then
   export CARGO_TARGET_DIR="$repo/$CARGO_TARGET_DIR"
 fi
 
-cargo build --locked --quiet -p nails-cli
+cargo build --locked --quiet -p nails-framework-cli
 nails="$CARGO_TARGET_DIR/debug/nails"
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/nails_e2e_XXXXXXXXXX")"
@@ -61,7 +61,7 @@ case "$adapter" in
   sqlite) adapter=sqlite3 ;;
 esac
 
-cargo run --quiet --locked --manifest-path "$repo/Cargo.toml" -p nails \
+cargo run --quiet --locked --manifest-path "$repo/Cargo.toml" -p nails-framework \
   --example prepare_e2e -- "$PWD" "$adapter"
 
 if [[ "$adapter" == postgresql ]]; then
