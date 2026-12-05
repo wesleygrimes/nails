@@ -18,7 +18,7 @@ if [[ "$CARGO_TARGET_DIR" != /* ]]; then
   export CARGO_TARGET_DIR="$repo/$CARGO_TARGET_DIR"
 fi
 
-cargo build --locked --quiet -p nails-cli
+cargo build --locked --quiet -p nails-rs-cli
 nails="$CARGO_TARGET_DIR/debug/nails"
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/nails_e2e_XXXXXXXXXX")"

@@ -1,12 +1,12 @@
 [package]
-name = "nails-macros"
+name = "nails-rs-macros"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-documentation = "https://docs.rs/nails-macros"
+documentation = "https://docs.rs/nails-rs-macros"
 readme = "README.md"
 description = "Procedural macros for the Nails web framework"
 keywords = ["rails", "orm", "macros", "nails"]
@@ -19,6 +19,7 @@ quote = "1.0.47"
 syn = { version = "3", features = ["full"] }
 
 [lib]
+name = "nails_macros"
 proc-macro = true
 
 [lints]

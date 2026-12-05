@@ -13,5 +13,5 @@ nails = { package = "nails-rs", version = "0.1" }
 ```
 
 Most apps start from the `nails` command in
-[nails-cli](https://crates.io/crates/nails-cli). See the [Nails README](https://github.com/wesleygrimes/nails) to get
+[nails-rs-cli](https://crates.io/crates/nails-rs-cli). See the [Nails README](https://github.com/wesleygrimes/nails) to get
 started.

@@ -1,11 +1,11 @@
-# nails-cli
+# nails-rs-cli
 
 The `nails` command for the Nails web framework, the Rust counterpart of
 `bin/rails`. It creates apps, runs generators, migrations, the server, the
 console and the test suite.
 
 ```sh
-cargo install nails-cli
+cargo install nails-rs-cli
 nails new blog
 ```
 

@@ -1251,41 +1251,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nails-cli"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "cruet",
- "nails-rs",
-]
-
-[[package]]
-name = "nails-macros"
-version = "0.1.0"
-dependencies = [
- "cruet",
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
-name = "nails-queue"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "chrono-tz",
- "croner",
- "hostname",
- "libc",
- "nails-rs",
- "serde",
- "serde_json",
- "serde_yaml",
- "tempfile",
-]
-
-[[package]]
 name = "nails-rs"
 version = "0.1.0"
 dependencies = [
@@ -1305,7 +1270,7 @@ dependencies = [
  "lettre",
  "mime_guess",
  "minijinja",
- "nails-macros",
+ "nails-rs-macros",
  "pbkdf2",
  "percent-encoding",
  "postgres",
@@ -1326,6 +1291,41 @@ dependencies = [
  "tower-http",
  "uuid",
  "webpki-roots",
+]
+
+[[package]]
+name = "nails-rs-cli"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "cruet",
+ "nails-rs",
+]
+
+[[package]]
+name = "nails-rs-macros"
+version = "0.1.0"
+dependencies = [
+ "cruet",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "nails-rs-queue"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "chrono-tz",
+ "croner",
+ "hostname",
+ "libc",
+ "nails-rs",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
 ]
 
 [[package]]

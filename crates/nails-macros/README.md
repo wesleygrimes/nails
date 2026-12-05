@@ -1,4 +1,4 @@
-# nails-macros
+# nails-rs-macros
 
 Procedural macros for the Nails web framework, such as `#[nails::model]`.
 Apps don't depend on this crate directly: [nails-rs](https://crates.io/crates/nails-rs)

@@ -1,16 +1,19 @@
 [package]
-name = "nails-queue"
+name = "nails-rs-queue"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-documentation = "https://docs.rs/nails-queue"
+documentation = "https://docs.rs/nails-rs-queue"
 readme = "README.md"
 description = "A Solid Queue-style job queue for Nails, on SQLite or PostgreSQL"
 keywords = ["rails", "jobs", "queue", "background", "nails"]
 categories = ["web-programming", "database", "asynchronous"]
+
+[lib]
+name = "nails_queue"
 
 [dependencies]
 chrono = { version = "0.4.45", features = ["serde"] }

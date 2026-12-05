@@ -1,12 +1,12 @@
 [package]
-name = "nails-cli"
+name = "nails-rs-cli"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-documentation = "https://docs.rs/nails-cli"
+documentation = "https://docs.rs/nails-rs-cli"
 readme = "README.md"
 description = "The nails command: new apps, generators, server, console and tests"
 keywords = ["rails", "generator", "scaffold", "cli", "nails"]
