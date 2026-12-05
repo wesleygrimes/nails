@@ -283,7 +283,7 @@ impl Application {
                 match crate::jobs::backend::active_backend().and_then(|b| b.run_command(cmd, &args, &root, &env)) {
                     Some(res) => res,
                     None => Err(Error::Other(format!(
-                        "command '{cmd}' requires a queue backend (add `nails-rs-queue` and call `nails_queue::install(jobs)` in `app/jobs/mod.rs`)"
+                        "command '{cmd}' requires a queue backend (add `nails-framework-queue` and call `nails_queue::install(jobs)` in `app/jobs/mod.rs`)"
                     ))),
                 }
             }

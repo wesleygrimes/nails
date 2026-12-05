@@ -8,8 +8,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-nails = { package = "nails-rs", path = "__NAILS_PATH__" }
-nails-queue = { package = "nails-rs-queue", path = "__NAILS_QUEUE_PATH__" }
+nails = { package = "nails-framework", path = "__NAILS_PATH__" }
+nails-queue = { package = "nails-framework-queue", path = "__NAILS_QUEUE_PATH__" }
 serde = { version = "1", features = ["derive"] }
 
 # `nails test` runs the suite in test/, like Rails' test directory.

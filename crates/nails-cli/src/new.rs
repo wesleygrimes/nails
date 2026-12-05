@@ -107,8 +107,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         let contents = if *rel == "Cargo.toml" && database == Database::Postgres {
             contents.replace(
-                "nails = { package = \"nails-rs\", path = \"__NAILS_PATH__\" }",
-                "nails = { package = \"nails-rs\", path = \"__NAILS_PATH__\", features = [\"postgres\"] }",
+                "nails = { package = \"nails-framework\", path = \"__NAILS_PATH__\" }",
+                "nails = { package = \"nails-framework\", path = \"__NAILS_PATH__\", features = [\"postgres\"] }",
             )
         } else if api && *rel == "src/lib.rs" {
             contents.replace("        .seeds(seeds::run)\n", "        .seeds(seeds::run)\n        .api_only()\n")

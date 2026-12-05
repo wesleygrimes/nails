@@ -1,14 +1,14 @@
 [package]
 # `nails` on crates.io belongs to an unrelated crate. The library keeps the
 # name `nails`, so code still says `use nails::...`.
-name = "nails-rs"
+name = "nails-framework"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-documentation = "https://docs.rs/nails-rs"
+documentation = "https://docs.rs/nails-framework"
 readme = "README.md"
 description = "Rails 8.1 conventions in Rust: models, controllers, views, migrations, jobs, mailers and tests"
 keywords = ["web", "framework", "rails", "mvc", "orm"]
@@ -34,7 +34,7 @@ http-body-util = "0.1.5"
 lettre = { version = "0.11.24", default-features = false, features = ["builder", "pool", "smtp-transport", "rustls", "webpki-roots", "aws-lc-rs"] }
 mime_guess = "2.0.5"
 minijinja = { version = "2", features = ["loader", "json"] }
-nails-macros = { package = "nails-rs-macros", version = "0.1.0", path = "../nails-macros" }
+nails-macros = { package = "nails-framework-macros", version = "0.1.0", path = "../nails-macros" }
 pbkdf2 = "0.13"
 percent-encoding = "2.3.2"
 postgres = { version = "0.19", features = ["with-chrono-0_4"], optional = true }

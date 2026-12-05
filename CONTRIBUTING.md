@@ -23,7 +23,7 @@ with your system package manager before bootstrap.
 
 ## Make a change
 
-Run `mise test nails-rs-cli` to test the CLI crate, or `mise test` for the whole
+Run `mise test nails-framework-cli` to test the CLI crate, or `mise test` for the whole
 workspace. Use `mise tasks` to list all development commands. Builds go through
 [mbx](https://mr-boxington.jdx.dev), a compile cache shared by every checkout
 on your machine. To reclaim space, run `mise tidy`. It removes this checkout's
