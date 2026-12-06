@@ -9,6 +9,7 @@ edition = "2024"
 
 [dependencies]
 nails = { package = "nails-framework", path = "__NAILS_PATH__" }
+nails-cable = { package = "nails-framework-cable", path = "__NAILS_CABLE_PATH__" }
 nails-queue = { package = "nails-framework-queue", path = "__NAILS_QUEUE_PATH__" }
 serde = { version = "1", features = ["derive"] }
 
@@ -106,12 +107,14 @@ pub fn application() -> nails::Application {
     nails::Application::new("__APP__")
         .routes(routes::draw)
         .jobs(app::jobs::register)
+        .cable(app::channels::register)
         .migrations(migrate::all())
         .seeds(seeds::run)
 }
 "##;
 
     pub const TEST_MAIN: &str = r##"// The test suite, run with `nails test`. Every file under test/ is a module.
+mod channels;
 mod controllers;
 mod jobs;
 mod models;
@@ -121,6 +124,7 @@ mod test_helper;
     pub const TEST_HELPER: &str = r##"// Shared setup for every test, like test/test_helper.rb.
 #![allow(dead_code, unused_imports)]
 
+pub use __APP__::app::channels::*;
 pub use __APP__::app::jobs::*;
 pub use __APP__::app::models::*;
 pub use nails::prelude::*;
@@ -162,9 +166,71 @@ pub fn browser() -> SystemTest {
 
     pub const TEST_CONTROLLERS_MOD: &str = "// Controller tests are added here by `nails generate`.\n";
 
+    pub const TEST_CHANNELS_MOD: &str = "// Channel tests are added here by `nails generate channel`.\n";
+
     pub const TEST_JOBS_MOD: &str = "// Job tests are added here by `nails generate job`.\n";
 
-    pub const APP_MOD: &str = "pub mod controllers;\npub mod jobs;\npub mod mailers;\npub mod models;\n";
+    pub const APP_MOD: &str = "pub mod channels;\npub mod controllers;\npub mod jobs;\npub mod mailers;\npub mod models;\n";
+
+    pub const CHANNELS_MOD: &str = r##"// Action Cable connection and channels. Channels are added here by
+// `nails generate channel`.
+use nails::prelude::*;
+
+#[derive(Default)]
+pub struct ApplicationConnection;
+
+impl Connection for ApplicationConnection {
+    fn connect(&mut self, _ctx: &mut ConnectionCtx) -> Result<()> {
+        Ok(())
+    }
+}
+
+pub fn register(c: &mut Cable) {
+    nails_cable::install(c);
+    c.connection::<ApplicationConnection>();
+}
+"##;
+
+    pub const CABLE_YML: &str = r##"development:
+  adapter: async
+
+test:
+  adapter: test
+
+production:
+  adapter: solid_cable
+  polling_interval: 0.1.seconds
+  message_retention: 1.day
+  writer_batch_size: 4
+  writer_batch_delay: 0.001.seconds
+  # Other production adapters (enable matching Cargo features on `nails-cable`):
+  #   adapter: postgresql   # requires `features = ["postgres"]` (8 KB NOTIFY limit)
+  #   adapter: redis        # requires `features = ["redis"]` (reads REDIS_URL when `url:` is omitted)
+"##;
+
+    pub const CABLE_YML_POSTGRES: &str = r##"development:
+  adapter: async
+
+test:
+  adapter: test
+
+production:
+  adapter: postgresql
+  # Uses config/database.yml / DATABASE_URL by default (8 KB NOTIFY payload limit).
+  # Set `url:` or `connects_to:` to use a dedicated PostgreSQL connection.
+"##;
+
+    pub const CABLE_YML_REDIS: &str = r##"development:
+  adapter: async
+
+test:
+  adapter: test
+
+production:
+  adapter: redis
+  # Reads REDIS_URL from the environment when `url:` is omitted (defaults to redis://127.0.0.1:6379/0).
+  channel_prefix: __APP___production
+"##;
 
     pub const JOBS_MOD: &str = r##"// Jobs are added here by `nails generate job`. Workers only run jobs
 // registered below.
@@ -216,11 +282,17 @@ pub fn register(p: &mut MailerPreviews) {
     <meta name="application-name" content="__TITLE__">
     <meta name="mobile-web-app-capable" content="yes">
     {{ csrf_meta_tags() }}
+    {{ action_cable_meta_tag() }}
     {{ content_for("head") or "" }}
 
     <link rel="stylesheet" href="/assets/application.css" data-turbo-track="reload">
     <script type="importmap" data-turbo-track="reload">
-      { "imports": { "@hotwired/turbo": "https://cdn.jsdelivr.net/npm/@hotwired/turbo@8.0.12/+esm" } }
+      {
+        "imports": {
+          "@hotwired/turbo": "https://cdn.jsdelivr.net/npm/@hotwired/turbo@8.0.12/+esm",
+          "@rails/actioncable": "https://cdn.jsdelivr.net/npm/@rails/actioncable@8.0.100/+esm"
+        }
+      }
     </script>
     <script type="module" src="/assets/application.js"></script>
   </head>
@@ -284,6 +356,48 @@ pub fn run() -> nails::Result<()> {
 
     pub const APPLICATION_JS: &str = r##"// Configure your import map in app/views/layouts/application.html.jinja
 import "@hotwired/turbo"
+import "./channels/index.js"
+"##;
+
+    pub const CHANNELS_INDEX_JS: &str = r##"// Nails Action Cable client channels (imported by public/assets/application.js).
+import "./consumer.js"
+"##;
+
+    pub const CHANNELS_CONSUMER_JS: &str = r##"// Shared WebSocket consumer and `<turbo-cable-stream-source>` custom element.
+import { createConsumer } from "@rails/actioncable"
+import * as Turbo from "@hotwired/turbo"
+
+const consumer = createConsumer()
+
+if (!customElements.get("turbo-cable-stream-source")) {
+  class TurboCableStreamSource extends HTMLElement {
+    connectedCallback() {
+      Turbo.connectStreamSource(this)
+      const channel = this.getAttribute("channel") || "Turbo::StreamsChannel"
+      const signed = this.getAttribute("signed-stream-name")
+      if (!signed) return
+      this.subscription = consumer.subscriptions.create(
+        { channel, signed_stream_name: signed },
+        {
+          connected: () => this.setAttribute("connected", ""),
+          disconnected: () => this.removeAttribute("connected"),
+          received: (data) => this.dispatchEvent(new MessageEvent("message", { data })),
+        }
+      )
+    }
+
+    disconnectedCallback() {
+      Turbo.disconnectStreamSource(this)
+      if (this.subscription) {
+        this.subscription.unsubscribe()
+        this.subscription = null
+      }
+    }
+  }
+  customElements.define("turbo-cable-stream-source", TurboCableStreamSource)
+}
+
+export default consumer
 "##;
 
     pub const ERROR_PAGE: &str = r##"<!doctype html>
@@ -718,6 +832,45 @@ fn enqueues_and_performs() {
 }
 "##;
 
+    pub const CHANNEL: &str = r##"use nails::prelude::*;
+
+#[derive(Default)]
+pub struct __CLASS__Channel;
+
+// Public methods with an action signature in this block are callable over the WebSocket.
+#[nails::channel]
+impl __CLASS__Channel {
+    fn subscribed(&mut self, _ctx: &mut ChannelCtx) -> Result<()> {
+        // ctx.stream_from("some_channel")?;
+        Ok(())
+    }
+
+    fn unsubscribed(&mut self, _ctx: &mut ChannelCtx) {
+        // Any cleanup needed when channel is unsubscribed
+    }
+__ACTIONS__}
+"##;
+
+    pub const CHANNEL_TEST: &str = r##"use crate::test_helper::*;
+
+#[test]
+fn subscribes() {
+    let _db = setup();
+    let mut channel = ChannelTest::<__CLASS__Channel>::new();
+    channel.subscribe_empty();
+    channel.assert_confirmed();
+}
+"##;
+
+    pub const CHANNEL_JS: &str = r##"import consumer from "./consumer.js"
+
+consumer.subscriptions.create("__CLASS__Channel", {
+  connected() {},
+  disconnected() {},
+  received(data) {},__JS_ACTIONS__
+})
+"##;
+
     pub const CONTROLLER_TEST: &str = r##"use crate::test_helper::*;
 
 fn setup() -> (IntegrationTest, __CLASS__) {
@@ -921,8 +1074,8 @@ impl Validations for Session {}
 #[allow(unused_imports)]
 use super::*;
 
-/// Who is signed in for this request, like Rails' `Current`. Set by the
-/// functions in app/controllers/authentication.rs.
+/// Who is signed in for this request or Action Cable connection, like Rails'
+/// `Current`. Set by app/controllers/authentication.rs and app/channels/mod.rs.
 #[derive(Debug, Clone)]
 pub struct Current {
     pub session: Session,
@@ -930,15 +1083,68 @@ pub struct Current {
 }
 
 impl Current {
-    /// `Current.session`
-    pub fn session(c: &Ctx) -> Option<&Session> {
+    /// `Current.session` (works in controllers, connections, and channels)
+    pub fn session<C: HasCurrent + ?Sized>(c: &C) -> Option<&Session> {
         c.current::<Current>().map(|current| &current.session)
     }
 
-    /// `Current.user`
-    pub fn user(c: &Ctx) -> Option<&User> {
+    /// `Current.user` (works in controllers, connections, and channels)
+    pub fn user<C: HasCurrent + ?Sized>(c: &C) -> Option<&User> {
         c.current::<Current>().map(|current| &current.user)
     }
+}
+"##;
+
+    pub const DEFAULT_CONNECTION_IMPL: &str = r##"impl Connection for ApplicationConnection {
+    fn connect(&mut self, _ctx: &mut ConnectionCtx) -> Result<()> {
+        Ok(())
+    }
+}"##;
+
+    pub const AUTH_CONNECTION_IMPL: &str = r##"impl Connection for ApplicationConnection {
+    fn identifiers() -> &'static [&'static str] {
+        &["current_user"]
+    }
+
+    fn connect(&mut self, ctx: &mut ConnectionCtx) -> Result<()> {
+        let Some(id) = ctx.cookies.signed("session_id").and_then(|id| id.parse::<i64>().ok()) else {
+            return Err(ctx.reject_unauthorized_connection());
+        };
+        let Some(session) = crate::app::models::Session::find_by("id", id)? else {
+            return Err(ctx.reject_unauthorized_connection());
+        };
+        let user = match session.user() {
+            Ok(user) => user,
+            Err(Error::RecordNotFound(_)) => return Err(ctx.reject_unauthorized_connection()),
+            Err(err) => return Err(err),
+        };
+        ctx.identify("current_user", &user);
+        ctx.set_current(crate::app::models::Current { session, user });
+        Ok(())
+    }
+}"##;
+
+    pub const CONNECTION_TEST: &str = r##"use crate::test_helper::*;
+
+#[test]
+fn connects_with_session_cookie() {
+    let _db = setup();
+    let user = fixture::<User>("one");
+    let session = user.sessions().create(&Params::new()).unwrap();
+
+    let mut conn = ConnectionTest::<ApplicationConnection>::new();
+    conn.signed_cookie("session_id", session.id.to_string());
+    conn.connect().unwrap();
+
+    assert_eq!(conn.connection_identifier(), format!("User:{}", user.id));
+    assert_eq!(Current::user(conn.ctx()).map(|u| u.id), Some(user.id));
+}
+
+#[test]
+fn rejects_without_session_cookie() {
+    let _db = setup();
+    let mut conn = ConnectionTest::<ApplicationConnection>::new();
+    conn.assert_reject_connection();
 }
 "##;
 

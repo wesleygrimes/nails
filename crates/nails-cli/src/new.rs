@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use crate::templates::app as t;
-use crate::{create_file, framework_path, queue_crate_path};
+use crate::{cable_crate_path, create_file, framework_path, queue_crate_path};
 
 /// The databases `nails new -d` accepts.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -13,28 +13,47 @@ enum Database {
     Postgres,
 }
 
-/// Splits `nails new` arguments into the app path and the database, accepting
-/// `-d NAME`, `--database NAME` and `--database=NAME` like Rails.
-fn parse(args: &[String]) -> Result<(String, Database), String> {
+/// The Action Cable adapters `nails new --cable` accepts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CableAdapter {
+    SolidCable,
+    Postgres,
+    Redis,
+}
+
+/// Splits `nails new` arguments into the app path, database, and cable adapter,
+/// accepting `-d NAME`, `--database NAME`, `--database=NAME`, `--cable NAME`, and `--cable=NAME`.
+fn parse(args: &[String]) -> Result<(String, Database, CableAdapter), String> {
     let mut path = None;
     let mut database = "sqlite3".to_string();
+    let mut cable = "solid_cable".to_string();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if arg == "-d" || arg == "--database" {
-            database.clone_from(iter.next().ok_or("Usage: nails new APP_PATH [-d sqlite3|postgresql]")?);
+            database.clone_from(iter.next().ok_or("Usage: nails new APP_PATH [--api] [-d sqlite3|postgresql] [--cable solid_cable|postgresql|redis]")?);
         } else if let Some(value) = arg.strip_prefix("--database=") {
             database = value.to_string();
+        } else if arg == "--cable" {
+            cable.clone_from(iter.next().ok_or("Usage: nails new APP_PATH [--api] [-d sqlite3|postgresql] [--cable solid_cable|postgresql|redis]")?);
+        } else if let Some(value) = arg.strip_prefix("--cable=") {
+            cable = value.to_string();
         } else if !arg.starts_with('-') && path.is_none() {
             path = Some(arg.clone());
         }
     }
-    let path = path.ok_or("Usage: nails new APP_PATH [--api] [-d sqlite3|postgresql]")?;
+    let path = path.ok_or("Usage: nails new APP_PATH [--api] [-d sqlite3|postgresql] [--cable solid_cable|postgresql|redis]")?;
     let database = match database.as_str() {
         "sqlite3" | "sqlite" => Database::Sqlite,
         "postgresql" | "postgres" => Database::Postgres,
         other => return Err(format!("Invalid value for --database option. Supported for preconfiguration are: sqlite3, postgresql (got {other:?}).")),
     };
-    Ok((path, database))
+    let cable = match cable.as_str() {
+        "solid_cable" | "solid" => CableAdapter::SolidCable,
+        "postgresql" | "postgres" => CableAdapter::Postgres,
+        "redis" => CableAdapter::Redis,
+        other => return Err(format!("Invalid value for --cable option. Supported are: solid_cable, postgresql, redis (got {other:?}).")),
+    };
+    Ok((path, database, cable))
 }
 
 /// `config/database.yml`, as `rails new` writes it for each adapter.
@@ -45,8 +64,16 @@ fn database_yml(name: &str, database: Database) -> String {
     }
 }
 
+fn cable_yml(name: &str, cable: CableAdapter) -> String {
+    match cable {
+        CableAdapter::SolidCable => crate::templates::app::CABLE_YML.to_string(),
+        CableAdapter::Postgres => crate::templates::app::CABLE_YML_POSTGRES.to_string(),
+        CableAdapter::Redis => crate::templates::app::CABLE_YML_REDIS.replace("__APP__", name),
+    }
+}
+
 pub fn run(args: &[String]) -> Result<(), String> {
-    let (path, database) = parse(args)?;
+    let (path, database, cable) = parse(args)?;
     let path = path.as_str();
     let root = PathBuf::from(path);
     if root.join("Cargo.toml").exists() {
@@ -59,6 +86,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let title = cruet::to_class_case(&name);
     let nails = framework_path();
     let nails_queue = queue_crate_path();
+    let nails_cable = cable_crate_path();
     let api = args.iter().any(|a| a == "--api");
 
     let fill = |s: &str| {
@@ -66,6 +94,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             .replace("__TITLE__", &title)
             .replace("__NAILS_PATH__", &nails.display().to_string())
             .replace("__NAILS_QUEUE_PATH__", &nails_queue.display().to_string())
+            .replace("__NAILS_CABLE_PATH__", &nails_cable.display().to_string())
             .replace("__VERSION__", crate::VERSION)
     };
 
@@ -79,9 +108,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
         ("test/test_helper.rs", t::TEST_HELPER),
         ("test/models/mod.rs", t::TEST_MODELS_MOD),
         ("test/controllers/mod.rs", t::TEST_CONTROLLERS_MOD),
+        ("test/channels/mod.rs", t::TEST_CHANNELS_MOD),
         ("test/jobs/mod.rs", t::TEST_JOBS_MOD),
         ("test/fixtures/.keep", ""),
         ("app/mod.rs", t::APP_MOD),
+        ("app/channels/mod.rs", t::CHANNELS_MOD),
         ("app/controllers/mod.rs", t::CONTROLLERS_MOD),
         ("app/models/mod.rs", t::MODELS_MOD),
         ("app/jobs/mod.rs", t::JOBS_MOD),
@@ -94,29 +125,54 @@ pub fn run(args: &[String]) -> Result<(), String> {
         ("db/seeds.rs", t::SEEDS),
         ("public/assets/application.css", t::APPLICATION_CSS),
         ("public/assets/application.js", t::APPLICATION_JS),
+        ("public/assets/channels/index.js", t::CHANNELS_INDEX_JS),
+        ("public/assets/channels/consumer.js", t::CHANNELS_CONSUMER_JS),
         ("public/robots.txt", t::ROBOTS),
         ("storage/.keep", ""),
         ("tmp/.keep", ""),
         ("log/.keep", ""),
     ];
     // API apps skip the layout and front-end assets, like `rails new --api`.
-    let html_only = ["app/views/layouts/application.html.jinja", "public/assets/application.css", "public/assets/application.js"];
+    let html_only = [
+        "app/views/layouts/application.html.jinja",
+        "public/assets/application.css",
+        "public/assets/application.js",
+        "public/assets/channels/index.js",
+        "public/assets/channels/consumer.js",
+    ];
+    let needs_pg = database == Database::Postgres || cable == CableAdapter::Postgres;
+    let mut cable_features: Vec<&str> = Vec::new();
+    if needs_pg {
+        cable_features.push("\"postgres\"");
+    }
+    if cable == CableAdapter::Redis {
+        cable_features.push("\"redis\"");
+    }
     for (rel, contents) in files {
         if api && html_only.contains(rel) {
             continue;
         }
-        let contents = if *rel == "Cargo.toml" && database == Database::Postgres {
-            contents.replace(
-                "nails = { package = \"nails-framework\", path = \"__NAILS_PATH__\" }",
-                "nails = { package = \"nails-framework\", path = \"__NAILS_PATH__\", features = [\"postgres\"] }",
-            )
+        let mut contents = contents.to_string();
+        if *rel == "Cargo.toml" {
+            if needs_pg {
+                contents = contents.replace(
+                    "nails = { package = \"nails-framework\", path = \"__NAILS_PATH__\" }",
+                    "nails = { package = \"nails-framework\", path = \"__NAILS_PATH__\", features = [\"postgres\"] }",
+                );
+            }
+            if !cable_features.is_empty() {
+                let feats = cable_features.join(", ");
+                contents = contents.replace(
+                    "nails-cable = { package = \"nails-framework-cable\", path = \"__NAILS_CABLE_PATH__\" }",
+                    &format!("nails-cable = {{ package = \"nails-framework-cable\", path = \"__NAILS_CABLE_PATH__\", features = [{feats}] }}"),
+                );
+            }
         } else if api && *rel == "src/lib.rs" {
-            contents.replace("        .seeds(seeds::run)\n", "        .seeds(seeds::run)\n        .api_only()\n")
-        } else {
-            contents.to_string()
-        };
+            contents = contents.replace("        .seeds(seeds::run)\n", "        .seeds(seeds::run)\n        .api_only()\n");
+        }
         create_file(&root, rel, &fill(&contents))?;
     }
+    create_file(&root, "config/cable.yml", &cable_yml(&name, cable))?;
     create_file(&root, "config/database.yml", &database_yml(&name, database))?;
     for (code, message) in [
         ("400", "The server cannot process the request due to a client error."),
@@ -152,12 +208,19 @@ mod tests {
     }
 
     #[test]
-    fn parses_the_database_option() {
-        assert_eq!(parse(&args(&["blog"])).unwrap(), ("blog".into(), Database::Sqlite));
-        assert_eq!(parse(&args(&["-d", "postgresql", "blog"])).unwrap(), ("blog".into(), Database::Postgres));
-        assert_eq!(parse(&args(&["blog", "--database=postgresql", "--api"])).unwrap(), ("blog".into(), Database::Postgres));
-        assert_eq!(parse(&args(&["blog", "--database", "sqlite3"])).unwrap(), ("blog".into(), Database::Sqlite));
+    fn parses_the_database_and_cable_options() {
+        assert_eq!(parse(&args(&["blog"])).unwrap(), ("blog".into(), Database::Sqlite, CableAdapter::SolidCable));
+        assert_eq!(parse(&args(&["-d", "postgresql", "blog"])).unwrap(), ("blog".into(), Database::Postgres, CableAdapter::SolidCable));
+        assert_eq!(
+            parse(&args(&["blog", "--database=postgresql", "--cable=redis", "--api"])).unwrap(),
+            ("blog".into(), Database::Postgres, CableAdapter::Redis)
+        );
+        assert_eq!(
+            parse(&args(&["blog", "--database", "sqlite3", "--cable", "postgresql"])).unwrap(),
+            ("blog".into(), Database::Sqlite, CableAdapter::Postgres)
+        );
         assert!(parse(&args(&["blog", "-d", "mysql"])).is_err());
+        assert!(parse(&args(&["blog", "--cable", "kafka"])).is_err());
         assert!(parse(&args(&["-d", "postgresql"])).is_err());
     }
 
@@ -172,6 +235,23 @@ mod tests {
         for env in ["development", "test"] {
             let config = nails::db::Config::from_yaml(root, &postgres, env).unwrap();
             assert_eq!(config, nails::db::Config::Postgres(format!("dbname='blog_{env}' host='localhost'")));
+        }
+    }
+
+    #[test]
+    fn cable_yml_templates_load_and_construct_redis_adapter() {
+        let root = std::path::Path::new("/app");
+        for adapter in [CableAdapter::SolidCable, CableAdapter::Postgres, CableAdapter::Redis] {
+            let yml = cable_yml("blog", adapter);
+            assert!(!yml.contains("<%"), "cable.yml template must not contain unevaluated ERB: {yml}");
+            for env in ["development", "test", "production"] {
+                let parsed = nails_cable::CableEnvConfig::from_yaml(root, &yml, env).unwrap().expect("env config");
+                if adapter == CableAdapter::Redis && env == "production" {
+                    assert_eq!(parsed.adapter, "redis");
+                    assert_eq!(parsed.channel_prefix.as_deref(), Some("blog_production"));
+                    nails_cable::RedisAdapter::new(parsed.redis).expect("valid RedisAdapter config");
+                }
+            }
         }
     }
 }

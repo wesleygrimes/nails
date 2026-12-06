@@ -185,6 +185,25 @@ impl Postgres {
             })
             .collect()
     }
+
+    /// Waits up to `timeout` for at least one PostgreSQL `LISTEN`/`NOTIFY`
+    /// notification, then drains any additional already-buffered notifications
+    /// without blocking.
+    pub(super) fn poll_notifications(&self, timeout: std::time::Duration) -> Result<Vec<(String, String)>> {
+        use postgres::fallible_iterator::FallibleIterator;
+        let mut client = self.client();
+        let mut out = Vec::new();
+        let mut notifs = client.notifications();
+        let first = notifs.timeout_iter(timeout).next().map_err(error)?;
+        if let Some(first) = first {
+            out.push((first.channel().to_string(), first.payload().to_string()));
+            let mut iter = notifs.iter();
+            while let Some(next) = iter.next().map_err(error)? {
+                out.push((next.channel().to_string(), next.payload().to_string()));
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// Reads column `i` into a [`Value`], by its Postgres type.

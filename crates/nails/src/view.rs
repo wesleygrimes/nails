@@ -469,11 +469,8 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
             return Err(TemplateError::new(ErrorKind::InvalidOperation, "dom_id needs a model"));
         }
         let id = record.get_attr("id")?;
-        let dom_id = match (id.is_true(), prefix) {
-            (true, Some(prefix)) => format!("{prefix}_{key}_{id}"),
-            (true, None) => format!("{key}_{id}"),
-            (false, prefix) => format!("{}_{key}", prefix.as_deref().unwrap_or("new")),
-        };
+        let id_str = id.is_true().then(|| id.to_string());
+        let dom_id = dom_id_str(&key.to_string(), id_str.as_deref(), prefix.as_deref());
         Ok(safe(h(&dom_id)))
     });
 
@@ -503,6 +500,46 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
     env.add_function("simple_format", |text: String| -> Value {
         let paragraphs: Vec<String> = text.split("\n\n").map(|p| format!("<p>{}</p>", h(p).replace('\n', "<br>\n"))).collect();
         safe(paragraphs.join("\n\n"))
+    });
+
+    env.add_function("action_cable_meta_tag", || -> std::result::Result<Value, TemplateError> {
+        let srv = crate::cable::server();
+        let cfg = srv.config();
+        let url = cfg.url.as_deref().or(cfg.mount_path.as_deref()).ok_or_else(|| {
+            TemplateError::new(ErrorKind::InvalidOperation, "No Action Cable URL configured -- please configure this at Cable::url or Cable::mount_path")
+        })?;
+        Ok(safe(format!("<meta name=\"action-cable-url\" content=\"{}\">", h(url))))
+    });
+
+    let turbo_app = app.clone();
+    env.add_function("turbo_stream_from", move |args: Rest<Value>, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
+        let mut parts = Vec::with_capacity(args.len());
+        for arg in args.iter() {
+            if let Ok(id) = arg.get_attr("id")
+                && present(&id)
+                && let Some(model_name) = arg
+                    .get_attr("__nails_model_name")
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .or_else(|| arg.get_attr("__nails_model").ok().and_then(|v| v.as_str().map(cruet::to_pascal_case)))
+            {
+                parts.push(format!("{model_name}:{id}"));
+            } else if present(arg) {
+                let s = arg.to_string();
+                if !s.is_empty() {
+                    parts.push(s);
+                }
+            }
+        }
+        if parts.is_empty() {
+            return Err(TemplateError::new(ErrorKind::InvalidOperation, "turbo_stream_from requires at least one streamable argument"));
+        }
+        let stream_name = parts.join(":");
+        let channel: Option<String> = kwargs.get("channel")?;
+        let channel = channel.unwrap_or_else(|| crate::cable::turbo::TURBO_STREAMS_CHANNEL.to_string());
+        let attrs = html_attrs(&kwargs, &["channel"])?;
+        let signed = crate::cable::turbo::sign_stream_name_with_key(&stream_name, &turbo_app.turbo_stream_key());
+        Ok(safe(format!("<turbo-cable-stream-source channel=\"{}\" signed-stream-name=\"{}\"{attrs}></turbo-cable-stream-source>", h(&channel), h(&signed))))
     });
 
     env.add_filter("truncate", |s: String, length: Option<usize>| -> String {
@@ -575,6 +612,58 @@ pub(crate) fn render_mail(template: &str, format: &str, locals: &Value) -> Resul
     }
 }
 
+/// Renders a `MiniJinja` HTML partial without layout (for Turbo Stream broadcasts
+/// or programmatic rendering). Accepts `"posts/post"` (resolving to
+/// `app/views/posts/_post.html.jinja` if present, else `posts/post.html.jinja`)
+/// or an explicit template path.
+pub fn render_partial(partial: &str, locals: Value) -> Result<String> {
+    let app = crate::app::current().ok_or_else(|| crate::Error::Other("Rendering partials needs a booted Nails application".into()))?.clone();
+    let views_root = app.root.join("app/views");
+    let template_name = if partial.ends_with(".jinja") {
+        partial.to_string()
+    } else {
+        let underscored = match partial.rsplit_once('/') {
+            Some((dir, name)) if !name.starts_with('_') => format!("{dir}/_{name}.{EXTENSION}"),
+            Some(_) => format!("{partial}.{EXTENSION}"),
+            None if !partial.starts_with('_') => format!("_{partial}.{EXTENSION}"),
+            None => format!("{partial}.{EXTENSION}"),
+        };
+        if views_root.join(&underscored).exists() { underscored } else { format!("{partial}.{EXTENSION}") }
+    };
+    let host = format!("{}://{}", app.default_protocol, app.default_host);
+    let env = environment(&app);
+    let mut vars: BTreeMap<String, Value> = BTreeMap::new();
+    vars.insert(VIEW_REQUEST.into(), ViewRequest::value(host, String::new()));
+    if let Ok(keys) = locals.try_iter() {
+        for key in keys {
+            vars.insert(key.to_string(), locals.get_item(&key).unwrap_or(Value::UNDEFINED));
+        }
+    }
+    Ok(env.get_template(&template_name)?.render(&vars)?)
+}
+
+fn dom_id_str(key: &str, id: Option<&str>, prefix: Option<&str>) -> String {
+    match (id, prefix) {
+        (Some(id), Some(prefix)) => format!("{prefix}_{key}_{id}"),
+        (Some(id), None) => format!("{key}_{id}"),
+        (None, prefix) => format!("{}_{key}", prefix.unwrap_or("new")),
+    }
+}
+
+/// Rails `dom_id(record)`: `"post_1"` for a persisted record, `"new_post"` when unsaved.
+/// Matches the `{{ dom_id(record) }}` template helper.
+pub fn dom_id<M: crate::Model>(record: &M) -> String {
+    let id = (!record.is_new_record()).then(|| record.id().to_string());
+    dom_id_str(M::PARAM_KEY, id.as_deref(), None)
+}
+
+/// Rails `dom_id(record, prefix)`: `"edit_post_1"` for a persisted record, `"edit_post"` when unsaved.
+/// Matches the `{{ dom_id(record, prefix) }}` template helper.
+pub fn dom_id_with<M: crate::Model>(record: &M, prefix: &str) -> String {
+    let id = (!record.is_new_record()).then(|| record.id().to_string());
+    dom_id_str(M::PARAM_KEY, id.as_deref(), Some(prefix))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -588,6 +677,7 @@ mod tests {
     fn helpers_escape_hostile_input() {
         let mut routes = Routes::new();
         routes.resources::<PostsController>("posts");
+        let _cable_guard = crate::app::tests::CABLE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let env = build_environment(Arc::new(crate::app::tests::app("test", routes)));
         let x = r#"<script>"'&"#;
         let post = minijinja::context! {
@@ -669,6 +759,18 @@ mod tests {
             let form = format!("<form action=\"/posts\" accept-charset=\"UTF-8\" method=\"post\">{token}{expected}</form>");
             assert_eq!(render("t.html.jinja", &source), form, "{fields}");
         }
+        assert_eq!(render("t.html.jinja", "{{ action_cable_meta_tag() }}"), "<meta name=\"action-cable-url\" content=\"/cable\">");
+        let turbo_tag = render("t.html.jinja", "{{ turbo_stream_from(post, 'comments') }}");
+        assert!(turbo_tag.starts_with("<turbo-cable-stream-source channel=\"Turbo::StreamsChannel\" signed-stream-name=\""));
+        assert!(turbo_tag.ends_with("\"></turbo-cable-stream-source>"));
+        let signed = turbo_tag.split("signed-stream-name=\"").nth(1).unwrap().split('"').next().unwrap();
+        let app_for_verify = crate::app::tests::app("test", Routes::new());
+        assert_eq!(crate::cable::turbo::verify_stream_name_with_key(signed, &app_for_verify.turbo_stream_key()).as_deref(), Some("Post:1:comments"));
+        let api_key = minijinja::context! { id => 9, __nails_model => "api_key", __nails_model_name => "APIKey" };
+        let env2 = build_environment(Arc::new(crate::app::tests::app("test", Routes::new())));
+        let acronym_tag = env2.render_named_str("t.html.jinja", "{{ turbo_stream_from(api_key) }}", minijinja::context! { api_key }).unwrap();
+        let acronym_signed = acronym_tag.split("signed-stream-name=\"").nth(1).unwrap().split('"').next().unwrap();
+        assert_eq!(crate::cable::turbo::verify_stream_name_with_key(acronym_signed, &app_for_verify.turbo_stream_key()).as_deref(), Some("APIKey:9"));
         assert_eq!(render("t.json.jinja", "{{ x }} {{ post_url(1) }}"), r#""\u003cscript\u003e\"'\u0026" "/posts/1""#);
         assert_eq!(render("t.text.jinja", "{{ x }}"), x);
         assert_eq!(

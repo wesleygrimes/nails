@@ -19,12 +19,12 @@ there, not every option. Each gap links the one issue that tracks it.
 | Testing | partial | `fixture_file_upload` and multipart posts ([#166](https://github.com/wesleygrimes/nails/issues/166), after Active Storage) |
 | Command line and generators | done | |
 | Active Storage | missing | [#7](https://github.com/wesleygrimes/nails/issues/7) |
-| Action Cable | missing | [#8](https://github.com/wesleygrimes/nails/issues/8) |
+| Action Cable and Solid Cable | done | |
 | Action Text | missing | [#171](https://github.com/wesleygrimes/nails/issues/171) |
 | Action Mailbox | missing | [#172](https://github.com/wesleygrimes/nails/issues/172) |
 | Caching and Solid Cache | missing | [#169](https://github.com/wesleygrimes/nails/issues/169) |
 | I18n | missing | [#170](https://github.com/wesleygrimes/nails/issues/170) |
-| Hotwire | partial | Stimulus and Turbo Stream helpers ([#173](https://github.com/wesleygrimes/nails/issues/173)) |
+| Hotwire | partial | Stimulus ([#173](https://github.com/wesleygrimes/nails/issues/173)) |
 | Kamal | missing | [#12](https://github.com/wesleygrimes/nails/issues/12) |
 
 When a gap closes, update its row in the same pull request.
@@ -59,7 +59,7 @@ When a gap closes, update its row in the same pull request.
 | `Post.upsert_all([...], unique_by: :slug)` | `Post::upsert_all(&[..], &["slug"])?` (`ON CONFLICT (slug) DO UPDATE`; Postgres, SQLite 3.24+) |
 | `scope :published, -> { where(published: true) }` | a plain associated fn: `impl Post { pub fn published() -> Relation<Post> { Post::where_eq("published", true) } }`, chained like any relation |
 | `enum :status, { draft: "draft", published: "published" }` | `#[nails(enum(status = ["draft", "published"]))]` on a `status: String` field → `is_draft()`, `set_published()` (then save), `Post::draft()`, `Post::STATUSES`, inclusion validation. Stored as the string, not an integer |
-| `after_commit :notify` | `impl Callbacks { fn after_commit(&self) }`, after a save or destroy once the outermost transaction commits (skipped on rollback); `nails::record::after_commit(\|\| ...)` for any block |
+| `after_commit`, `after_create_commit`, `after_update_commit`, `after_destroy_commit` | same methods on `impl Callbacks` once the outermost transaction commits (skipped on rollback); `nails::record::after_commit(\|\| ...)` for any block |
 | `has_secure_password` | `#[nails(has_secure_password)]` with `password_digest` and `#[nails(skip)]` `password`/`password_confirmation` fields → `user.authenticate(pw)`, `User::authenticate_by("email_address", email, pw)?` |
 | `user.password_reset_token`, `User.find_by_password_reset_token(token)` | `user.password_reset_token()`, `User::find_by_password_reset_token(&token)?` (15 minutes, void once the password changes) |
 | `generates_token_for :purpose, expires_in: ... { value }` | `impl GeneratesTokenFor for User { fn token_definition(&self, purpose) -> Option<(Duration, String)> }` → `user.generate_token_for("purpose")`, `User::find_by_token_for("purpose", &token)?` |
@@ -133,7 +133,7 @@ When a gap closes, update its row in the same pull request.
 | `<%= yield %>` / `content_for :title` | `{{ yield }}` / `{{ content_for("title", "...") }}` |
 | `link_to`, `button_to`, `form_with` | same names, Jinja call syntax |
 | `f.select :status, choices, include_blank: true`, `f.collection_select`, `f.radio_button`, `f.file_field` (`multipart: true`) | `select("status", choices, include_blank=true)`, `collection_select`, `radio_button`, `file_field` (`form_with(..., multipart=true)`), plus `time_field`, `search_field`, `color_field` |
-| `dom_id(post)`, `dom_id(post, :edit)` | `dom_id(post)`, `dom_id(post, "edit")` |
+| `dom_id(post)`, `dom_id(post, :edit)` | `{{ dom_id(post) }}`, `{{ dom_id(post, "edit") }}` in views; `dom_id(&post)`, `dom_id_with(&post, "edit")` in Rust (`nails::prelude::*`) |
 | `rails new --api` | `nails new --api` (no sessions, CSRF or views) |
 | `rails new -d postgresql` | `nails new -d postgresql` |
 
@@ -158,6 +158,25 @@ When a gap closes, update its row in the same pull request.
 | letter_opener / `ActionMailer::Base.deliveries` | `/nails/mails` in development / `nails::mailer::deliveries()` in test |
 | `attachments["invoice.pdf"] = bytes`, `attachments.inline["logo.png"]` | `.attach("invoice.pdf", bytes)`, `.attach_inline("logo.png", bytes)` shown with `<img src="cid:logo.png">` |
 | `test/mailers/previews/user_mailer_preview.rb` at `/rails/mailers` | `app/mailers/previews/user_mailer_preview.rs` (`p.add("user_mailer/welcome", \|\| Ok(...))`) at `/nails/mailers` in development |
+
+## Action Cable & Solid Cable
+
+| Rails | Nails |
+|---|---|
+| `ApplicationCable::Connection < ActionCable::Connection::Base` | `impl Connection for ApplicationConnection` (`connect`, `disconnect`, `before_command`, `around_command`, `after_command`, `rescue_from`) |
+| `identified_by :current_user`, `reject_unauthorized_connection` | `Connection::identifiers()` + `ctx.identify("current_user", &user)`, `return Err(ctx.reject_unauthorized_connection())` |
+| `class ChatChannel < ApplicationCable::Channel` | `#[nails::channel] impl ChatChannel` (`subscribed`, `unsubscribed`, `before_subscribe`, `after_subscribe`, `rescue_from`, plus `pub fn action(&mut self, data: ActionData \| Params \| T, ctx: &mut ChannelCtx) -> Result<()>` auto-routed via `perform`; private `fn` stays internal) or manual `impl Channel` |
+| `stream_from "chat_1"`, `stream_for @room`, `stream_or_reject_for` | `ctx.stream_from("chat_1")?`, `ctx.stream_for(&room)?`, `ctx.stream_or_reject_for(room.as_ref())?` (`stream_from_raw` / `stream_from_json` / `stream_from_with::<Self>` / `stream_from_json_with::<Self>`) |
+| `stop_stream_from`, `stop_stream_for`, `stop_all_streams` | same names on `ChannelCtx` |
+| `periodically :tick, every: 5.seconds` | `#[periodically(every = "5s")] fn tick(&mut self, ctx: &mut ChannelCtx) -> Result<()>` inside `#[nails::channel]` (or manual `Channel::periodic_timers()`) |
+| `ActionCable.server.broadcast("chat_1", msg)` | `nails::cable::broadcast("chat_1", &msg)?` (`ChatChannel::broadcast_to(&room, &msg)?`); opt-in body-free debug logs via `cable.debug(true)` or `NAILS_CABLE_DEBUG=1` |
+| `ActionCable.server.remote_connections.where(current_user: u).disconnect` | `nails::cable::server().remote_connections().where_id("current_user", &u).disconnect(true)?` |
+| `<%= action_cable_meta_tag %>` | `{{ action_cable_meta_tag() }}` |
+| `<%= turbo_stream_from @room %>`, `Turbo::StreamsChannel`, `Turbo::Broadcastable` | `{{ turbo_stream_from(room) }}` (HMAC-signed stream names), auto-registered `TurboStreamsChannel`, `TurboBroadcast` on every model (`self.broadcast_append_to(&room)?`, `broadcast_replace_to`, `broadcast_remove_to`), `TurboStreams::broadcast_*_partial_to`, `c.wants_turbo_stream()` / `Response::turbo_stream(...)` |
+| `app/javascript/channels/consumer.js` + `rails g channel` JS | `public/assets/channels/consumer.js` (`@rails/actioncable` + `<turbo-cable-stream-source>`) + `nails g channel` scaffolds `public/assets/channels/<name>_channel.js` |
+| `config/cable.yml` (`solid_cable`, `postgresql`, `redis`, `async`, `inline`, `test`) | Same `config/cable.yml` via `nails-cable` (`nails_cable::install(cable)` or `nails new --cable=solid_cable\|postgresql\|redis`): Solid Cable (SQLite/Postgres, batched writes, polling listener, autotrimming, optional AES-256-GCM encryption), native PostgreSQL `LISTEN`/`NOTIFY` (`features = ["postgres"]`, 8 KB `NOTIFY` payload limit), and Redis pub/sub (`features = ["redis"]`, TLS + Sentinel) |
+| `ActionCable::Connection::TestCase`, `ActionCable::Channel::TestCase` | `ConnectionTest<Conn>`, `ChannelTest<Ch>` (`stub_connection`, `subscribe`, `perform`, `advance_time`, `transmissions`, `assert_has_stream_for`) |
+| `assert_broadcasts`, `assert_no_broadcasts`, `assert_broadcast_on`, `capture_broadcasts` | same names in `nails::testing` (accepting `&str` or `String`), plus `ChatChannel::assert_broadcasts(&room, 1, \|\| ...)` via `ChannelTestAssertions` |
 
 ## Testing
 
@@ -199,7 +218,7 @@ When a gap closes, update its row in the same pull request.
 | `bin/rails credentials:edit -e production` | `nails credentials:edit -e production` |
 | `Rails.application.credentials.dig(:aws, :key)` | `nails::credentials().get("aws.key")` |
 
-Generators: `scaffold`, `model`, `migration`, `controller`, `job`, `mailer`,
+Generators: `scaffold`, `model`, `migration`, `controller`, `job`, `channel`, `mailer`,
 `script`, `system_test` and `authentication`. Field types: `string`, `text`, `integer`, `float`,
 `decimal` (or `decimal{10,2}` for precision and scale), `boolean`, `date`, `datetime` and `references`.
 
