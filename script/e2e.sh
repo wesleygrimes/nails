@@ -13,6 +13,8 @@ cd "$repo"
 unset DATABASE_URL DATABASE_PATH NAILS_ENV
 export NAILS_PATH="$repo/crates/nails"
 export NAILS_QUEUE_PATH="$repo/crates/nails-queue"
+export NAILS_CABLE_PATH="$repo/crates/nails-cable"
+export NAILS_CACHE_PATH="$repo/crates/nails-cache"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo/target}"
 if [[ "$CARGO_TARGET_DIR" != /* ]]; then
   export CARGO_TARGET_DIR="$repo/$CARGO_TARGET_DIR"

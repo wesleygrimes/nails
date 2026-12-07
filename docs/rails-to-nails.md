@@ -22,7 +22,7 @@ there, not every option. Each gap links the one issue that tracks it.
 | Action Cable and Solid Cable | done | |
 | Action Text | missing | [#171](https://github.com/wesleygrimes/nails/issues/171) |
 | Action Mailbox | missing | [#172](https://github.com/wesleygrimes/nails/issues/172) |
-| Caching and Solid Cache | missing | [#169](https://github.com/wesleygrimes/nails/issues/169) |
+| Caching and Solid Cache | done | |
 | I18n | missing | [#170](https://github.com/wesleygrimes/nails/issues/170) |
 | Hotwire | partial | Stimulus ([#173](https://github.com/wesleygrimes/nails/issues/173)) |
 | Kamal | missing | [#12](https://github.com/wesleygrimes/nails/issues/12) |
@@ -177,6 +177,20 @@ When a gap closes, update its row in the same pull request.
 | `config/cable.yml` (`solid_cable`, `postgresql`, `redis`, `async`, `inline`, `test`) | Same `config/cable.yml` via `nails-cable` (`nails_cable::install(cable)` or `nails new --cable=solid_cable\|postgresql\|redis`): Solid Cable (SQLite/Postgres, batched writes, polling listener, autotrimming, optional AES-256-GCM encryption), native PostgreSQL `LISTEN`/`NOTIFY` (`features = ["postgres"]`, 8 KB `NOTIFY` payload limit), and Redis pub/sub (`features = ["redis"]`, TLS + Sentinel) |
 | `ActionCable::Connection::TestCase`, `ActionCable::Channel::TestCase` | `ConnectionTest<Conn>`, `ChannelTest<Ch>` (`stub_connection`, `subscribe`, `perform`, `advance_time`, `transmissions`, `assert_has_stream_for`) |
 | `assert_broadcasts`, `assert_no_broadcasts`, `assert_broadcast_on`, `capture_broadcasts` | same names in `nails::testing` (accepting `&str` or `String`), plus `ChatChannel::assert_broadcasts(&room, 1, \|\| ...)` via `ChannelTestAssertions` |
+
+## Caching and Solid Cache
+
+| Rails | Nails |
+|---|---|
+| `Rails.cache.read` / `write` / `fetch` / `delete` / `exist?` | `nails::cache::read`, `write`, `fetch`, `delete`, `exist` (or on a `Store`, plus `*_with` for `CacheOptions`: `expires_in`, `expires_at`, `version`, `race_condition_ttl`, `skip_nil`, `force`, `unless_exist`, `compress`, `compress_threshold`, `namespace`, `raw`) |
+| `fetch(key) { \|k, opts\| opts.expires_at = ... }` | `cache.fetch_with("key", &opts, \|k, write_opts\| { write_opts.set_expires_at(...); Ok(val) })` |
+| `read_multi`, `write_multi`, `fetch_multi`, `delete_multi` | same names on `Store` and `nails::cache` |
+| `increment`, `decrement`, `read_counter`, `write_counter` | same names on `Store` and `nails::cache` |
+| `delete_matched(/pattern/)`, `cleanup`, `clear` | `cache.delete_matched(&regex)`, `cache.cleanup()`, `cache.clear()` |
+| `post.cache_key`, `cache_version`, `cache_key_with_version` | same methods on every `#[nails::model]` (implements `CacheKey`, supporting recyclable cache keys) |
+| `ActiveSupport::Cache::MemoryStore`, `FileStore`, `NullStore` | `MemoryStore` (LRU, 32 MiB default), `FileStore` (Adler-32 sharded atomic files), `NullStore` |
+| `ActiveSupport::Cache::Strategy::LocalCache` | `store.with_local_cache(\|\| ...)` (also wraps every HTTP request automatically) |
+| `SolidCache::Store` / `config/cache.yml` | `nails-cache` crate (`nails_cache::install` + `config/cache.yml`: SQLite/PostgreSQL `solid_cache_entries`, Maglev consistent-hash sharding, FIFO expiry by `max_age` / `max_entries` / `max_size` with moving-average size estimation, background thread or `ExpiryJob`, failsafe on transient DB errors, optional AES-256-GCM encryption, `nails cache:status\|cache:clear\|cache:expire`) |
 
 ## Testing
 

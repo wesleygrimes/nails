@@ -500,7 +500,7 @@ impl Connection {
     /// (acquiring the WAL writer reservation up front under `busy_timeout`,
     /// avoiding `SQLITE_BUSY_SNAPSHOT` on read-then-write sequences), or normal
     /// `begin()` when nested or on Postgres.
-    pub(crate) fn begin_immediate(&self) -> Result<()> {
+    pub fn begin_immediate(&self) -> Result<()> {
         let depth = self.depth.get();
         if depth == 0 && self.dialect() == Dialect::Sqlite {
             self.execute_batch("BEGIN IMMEDIATE")?;

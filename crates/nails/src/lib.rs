@@ -12,6 +12,7 @@
 pub mod app;
 pub mod assoc;
 pub mod cable;
+pub mod cache;
 #[doc(hidden)]
 pub mod console;
 pub mod controller;
@@ -40,6 +41,7 @@ pub use cable::{
     ActionData, Broadcastable, Cable, CableError, Channel, ChannelCtx, CommandNext, Connection, ConnectionCtx, PeriodicTimer, TurboBroadcast, TurboStreams,
     TurboStreamsChannel,
 };
+pub use cache::{Cache, CacheError, CacheKey, CacheOptions, FileStore, MemoryStore, NullStore, Store, StoreOptions, WriteOptions};
 pub use controller::{Controller, Ctx, Disposition, HasCurrent, Request, Response};
 pub use credentials::credentials;
 pub use error::{Error, Result};
@@ -117,10 +119,11 @@ pub mod health {
 /// Everything a controller, model, or channel file needs: `use nails::prelude::*;`
 pub mod prelude {
     pub use crate::{
-        ActionData, Association, Backoff, Broadcastable, Cable, CableError, Callbacks, Channel, ChannelCtx, CommandNext, Comparison, ConcurrencyLimit,
-        Connection, ConnectionCtx, Controller, Ctx, Date, DateTime, Decimal, Disposition, EnqueueCtx, EnqueuedJob, Error, Errors, GeneratesTokenFor,
-        HasCurrent, Job, JobCtx, JobError, Json, Loaded, Mail, Model, Numericality, OnConflict, OnError, Params, PeriodicTimer, RecordRef, Relation, Response,
-        Result, RetryPolicy, Routes, ToParam, TurboBroadcast, TurboStreams, Validations, context, dom_id, dom_id_with, json, transaction,
+        ActionData, Association, Backoff, Broadcastable, Cable, CableError, Cache, CacheError, CacheKey, CacheOptions, Callbacks, Channel, ChannelCtx,
+        CommandNext, Comparison, ConcurrencyLimit, Connection, ConnectionCtx, Controller, Ctx, Date, DateTime, Decimal, Disposition, EnqueueCtx, EnqueuedJob,
+        Error, Errors, FileStore, GeneratesTokenFor, HasCurrent, Job, JobCtx, JobError, Json, Loaded, Mail, MemoryStore, Model, NullStore, Numericality,
+        OnConflict, OnError, Params, PeriodicTimer, RecordRef, Relation, Response, Result, RetryPolicy, Routes, Store, StoreOptions, ToParam, TurboBroadcast,
+        TurboStreams, Validations, WriteOptions, context, dom_id, dom_id_with, json, transaction,
     };
 }
 

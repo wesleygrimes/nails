@@ -306,6 +306,23 @@ pub trait ToParam {
     fn to_param(&self) -> String;
 }
 
+/// Default `CacheKey::cache_key` for `#[nails::model]` types (`"posts/42"` or `"posts/new"`).
+#[doc(hidden)]
+pub fn model_cache_key<M: Model>(record: &M) -> String {
+    if record.is_new_record() { format!("{}/new", M::TABLE) } else { format!("{}/{}", M::TABLE, record.id()) }
+}
+
+/// Default `CacheKey::cache_version` for `#[nails::model]` types (microsecond `updated_at`).
+#[doc(hidden)]
+pub fn model_cache_version<M: Model>(record: &M) -> Option<String> {
+    let idx = M::COLUMNS.iter().position(|&c| c == "updated_at")?;
+    let values = record.values();
+    match values.get(idx)? {
+        Value::DateTime(dt) => Some(dt.format("%Y%m%d%H%M%S%6f").to_string()),
+        _ => None,
+    }
+}
+
 impl<T: ToParam + ?Sized> ToParam for &T {
     fn to_param(&self) -> String {
         (**self).to_param()

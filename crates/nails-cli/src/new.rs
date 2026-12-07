@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use crate::templates::app as t;
-use crate::{cable_crate_path, create_file, framework_path, queue_crate_path};
+use crate::{cable_crate_path, cache_crate_path, create_file, framework_path, queue_crate_path};
 
 /// The databases `nails new -d` accepts.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -87,6 +87,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let nails = framework_path();
     let nails_queue = queue_crate_path();
     let nails_cable = cable_crate_path();
+    let nails_cache = cache_crate_path();
     let api = args.iter().any(|a| a == "--api");
 
     let fill = |s: &str| {
@@ -95,6 +96,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             .replace("__NAILS_PATH__", &nails.display().to_string())
             .replace("__NAILS_QUEUE_PATH__", &nails_queue.display().to_string())
             .replace("__NAILS_CABLE_PATH__", &nails_cable.display().to_string())
+            .replace("__NAILS_CACHE_PATH__", &nails_cache.display().to_string())
             .replace("__VERSION__", crate::VERSION)
     };
 
@@ -159,6 +161,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     "nails = { package = \"nails-framework\", path = \"__NAILS_PATH__\" }",
                     "nails = { package = \"nails-framework\", path = \"__NAILS_PATH__\", features = [\"postgres\"] }",
                 );
+                contents = contents.replace(
+                    "nails-cache = { package = \"nails-framework-cache\", path = \"__NAILS_CACHE_PATH__\" }",
+                    "nails-cache = { package = \"nails-framework-cache\", path = \"__NAILS_CACHE_PATH__\", features = [\"postgres\"] }",
+                );
             }
             if !cable_features.is_empty() {
                 let feats = cable_features.join(", ");
@@ -173,6 +179,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         create_file(&root, rel, &fill(&contents))?;
     }
     create_file(&root, "config/cable.yml", &cable_yml(&name, cable))?;
+    create_file(&root, "config/cache.yml", &fill(t::CACHE_YML))?;
     create_file(&root, "config/database.yml", &database_yml(&name, database))?;
     for (code, message) in [
         ("400", "The server cannot process the request due to a client error."),
@@ -251,6 +258,22 @@ mod tests {
                     assert_eq!(parsed.channel_prefix.as_deref(), Some("blog_production"));
                     nails_cable::RedisAdapter::new(parsed.redis).expect("valid RedisAdapter config");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn cache_yml_template_loads_for_each_environment() {
+        let root = std::path::Path::new("/app");
+        let yml = t::CACHE_YML.replace("__APP__", "blog");
+        assert!(!yml.contains("<%"));
+        for env in ["development", "test", "production"] {
+            let parsed = nails_cache::CacheEnvConfig::from_yaml(root, &yml, env).unwrap().expect("env config");
+            if env == "production" {
+                assert_eq!(parsed.adapter, "solid_cache");
+                assert_eq!(parsed.solid_cache.max_size, Some(256 * 1024 * 1024));
+            } else {
+                assert_eq!(parsed.adapter, "memory_store");
             }
         }
     }

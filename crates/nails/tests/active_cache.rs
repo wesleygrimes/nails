@@ -1,0 +1,325 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use nails::cache::{
+    CacheError, CacheEvent, CacheKey, CacheOptions, Compressor, FileStore, MemoryStore, NullStore, Store, StoreOptions, expand_cache_key, subscribe_events,
+};
+use nails::prelude::*;
+use nails::testing::{freeze_time, travel};
+use regex::Regex;
+use tempfile::TempDir;
+
+#[nails::model]
+#[derive(Debug, Clone, Default)]
+struct CachedPost {
+    pub id: i64,
+    pub title: String,
+    pub updated_at: DateTime,
+}
+
+impl Validations for CachedPost {}
+
+fn run_shared_store_suite(store: &Store) {
+    // Basic read / write / exist / delete
+    assert_eq!(store.read::<String>("missing").unwrap(), None);
+    assert!(!store.exist("missing").unwrap());
+
+    assert!(store.write("city", &"Duckburgh").unwrap());
+    assert!(store.exist("city").unwrap());
+    assert_eq!(store.read::<String>("city").unwrap().as_deref(), Some("Duckburgh"));
+
+    assert!(store.delete("city").unwrap());
+    assert!(!store.delete("city").unwrap());
+    assert_eq!(store.read::<String>("city").unwrap(), None);
+
+    // Caching None (nil) vs skip_nil: true
+    let calls = AtomicUsize::new(0);
+    let first: Option<String> = store
+        .fetch("nil_cached", || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        })
+        .unwrap();
+    assert_eq!(first, None);
+    assert!(store.exist("nil_cached").unwrap());
+    let second: Option<String> = store
+        .fetch("nil_cached", || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Some("should not run".into()))
+        })
+        .unwrap();
+    assert_eq!(second, None);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let skipped: Option<String> = store.fetch_with("nil_skipped", &CacheOptions::new().skip_nil(true), |_k, _opts| Ok(None)).unwrap();
+    assert_eq!(skipped, None);
+    assert!(!store.exist("nil_skipped").unwrap());
+
+    // force: true
+    store.write("today", &"Monday").unwrap();
+    let forced: String = store.fetch_with("today", &CacheOptions::new().force(true), |_k, _opts| Ok("Tuesday".into())).unwrap();
+    assert_eq!(forced, "Tuesday");
+    assert_eq!(store.read::<String>("today").unwrap().as_deref(), Some("Tuesday"));
+    assert!(store.fetch_or_read::<String>("today", &CacheOptions::new().force(true)).is_err());
+
+    // unless_exist
+    assert!(!store.write_with("today", &"Wednesday", &CacheOptions::new().unless_exist(true)).unwrap());
+    assert_eq!(store.read::<String>("today").unwrap().as_deref(), Some("Tuesday"));
+    assert!(store.write_with("brand_new", &"Fresh", &CacheOptions::new().unless_exist(true)).unwrap());
+    assert_eq!(store.read::<String>("brand_new").unwrap().as_deref(), Some("Fresh"));
+
+    // Dynamic WriteOptions inside fetch_with
+    freeze_time(|| {
+        let val: String = store
+            .fetch_with("dynamic_ttl", &CacheOptions::new(), |_key, opts| {
+                opts.set_expires_in(Duration::from_secs(5));
+                opts.set_version("v1");
+                Ok("token-123".into())
+            })
+            .unwrap();
+        assert_eq!(val, "token-123");
+        assert_eq!(store.read_with::<String>("dynamic_ttl", &CacheOptions::new().version("v1")).unwrap().as_deref(), Some("token-123"));
+        assert_eq!(store.read_with::<String>("dynamic_ttl", &CacheOptions::new().version("v2")).unwrap(), None);
+
+        travel(Duration::from_secs(6), || {
+            assert_eq!(store.read::<String>("dynamic_ttl").unwrap(), None);
+        });
+    });
+
+    // expires_in + expires_at conflict
+    let conflict = CacheOptions::new().expires_in(Duration::from_secs(5)).expires_at(nails::now());
+    assert!(matches!(store.write_with("bad", &"x", &conflict), Err(Error::Cache(CacheError::InvalidArgument(_)))));
+
+    // Blank key rejection
+    assert!(matches!(store.write("", &"x"), Err(Error::Cache(CacheError::InvalidArgument(_)))));
+
+    // race_condition_ttl dog-pile prevention
+    freeze_time(|| {
+        store.write_with("dogpile", &"v1", &CacheOptions::new().expires_in(Duration::from_secs(10))).unwrap();
+        travel(Duration::from_secs(12), || {
+            let mut inner_seen: Option<String> = None;
+            let regenerated: String = store
+                .fetch_with("dogpile", &CacheOptions::new().race_condition_ttl(Duration::from_secs(5)), |_k, _opts| {
+                    // While regenerating, another reader should still see the stale "v1" entry.
+                    inner_seen = store.read::<String>("dogpile").unwrap();
+                    Ok("v2".into())
+                })
+                .unwrap();
+            assert_eq!(inner_seen.as_deref(), Some("v1"));
+            assert_eq!(regenerated, "v2");
+            assert_eq!(store.read::<String>("dogpile").unwrap().as_deref(), Some("v2"));
+        });
+    });
+
+    // Multi operations: write_multi / read_multi / fetch_multi / delete_multi
+    store.write_multi(&[("m1", 10_i64), ("m2", 20_i64)]).unwrap();
+    let found = store.read_multi::<i64, _>(&["m1", "m2", "m3"]).unwrap();
+    assert_eq!(found.len(), 2);
+    assert_eq!(found["m1"], 10);
+    assert_eq!(found["m2"], 20);
+
+    let fetched = store.fetch_multi::<i64, _, _>(&["m1", "m3", "m4"], |key| Ok(if *key == "m3" { 30 } else { 40 })).unwrap();
+    assert_eq!(fetched["m1"], 10);
+    assert_eq!(fetched["m3"], 30);
+    assert_eq!(fetched["m4"], 40);
+    assert_eq!(store.read::<i64>("m3").unwrap(), Some(30));
+
+    let deleted = store.delete_multi(&["m1", "m3", "nonexistent"]).unwrap();
+    assert_eq!(deleted, 2);
+    assert!(!store.exist("m1").unwrap());
+    assert!(store.exist("m2").unwrap());
+
+    // Counters: increment / decrement / read_counter / write_counter
+    assert_eq!(store.increment("views", 1).unwrap(), Some(1));
+    assert_eq!(store.increment("views", 5).unwrap(), Some(6));
+    assert_eq!(store.decrement("views", 2).unwrap(), Some(4));
+    assert_eq!(store.read_counter("views").unwrap(), Some(4));
+    store.write_counter("views", 100).unwrap();
+    assert_eq!(store.increment("views", 1).unwrap(), Some(101));
+
+    // delete_matched
+    store.write("user_1", &"a").unwrap();
+    store.write("user_2", &"b").unwrap();
+    store.write("post_1", &"c").unwrap();
+    store.delete_matched(&Regex::new("^user_").unwrap()).unwrap();
+    assert!(!store.exist("user_1").unwrap());
+    assert!(!store.exist("user_2").unwrap());
+    assert!(store.exist("post_1").unwrap());
+
+    // Recyclable cache keys with #[nails::model]
+    let mut post = CachedPost {
+        id: 42,
+        title: "Hello".into(),
+        updated_at: chrono::NaiveDate::from_ymd_opt(2026, 12, 7).unwrap().and_hms_micro_opt(12, 0, 0, 123_456).unwrap(),
+        ..Default::default()
+    };
+    assert_eq!(post.cache_key(), "cached_posts/42");
+    assert_eq!(post.cache_version().as_deref(), Some("20261207120000123456"));
+    assert_eq!(post.cache_key_with_version(), "cached_posts/42-20261207120000123456");
+
+    store.write(&post, &"rendered v1").unwrap();
+    assert_eq!(store.read::<String>(&post).unwrap().as_deref(), Some("rendered v1"));
+    post.updated_at = chrono::NaiveDate::from_ymd_opt(2026, 12, 7).unwrap().and_hms_micro_opt(12, 5, 0, 0).unwrap();
+    assert_eq!(store.read::<String>(&post).unwrap(), None);
+}
+
+#[test]
+fn memory_store_full_behavior() {
+    let store = MemoryStore::new().into_store();
+    run_shared_store_suite(&store);
+
+    // cleanup removes expired entries
+    freeze_time(|| {
+        store.write_with("short", &"bye", &CacheOptions::new().expires_in(Duration::from_secs(2))).unwrap();
+        store.write("keep", &"stay").unwrap();
+        travel(Duration::from_secs(5), || {
+            store.cleanup().unwrap();
+            assert!(!store.exist("short").unwrap());
+            assert!(store.exist("keep").unwrap());
+        });
+    });
+
+    store.clear().unwrap();
+    assert_eq!(store.downcast_ref::<MemoryStore>().unwrap().len(), 0);
+}
+
+#[test]
+fn memory_store_lru_pruning_respects_max_size() {
+    let mem = MemoryStore::with_options(StoreOptions::new().compress(false), 1200, Duration::from_secs(2));
+    let store = mem.into_store();
+
+    store.write("a", &"x".repeat(200)).unwrap();
+    store.write("b", &"y".repeat(200)).unwrap();
+    // Touch "a" so "b" becomes LRU.
+    assert!(store.read::<String>("a").unwrap().is_some());
+    store.write("c", &"z".repeat(200)).unwrap();
+
+    // After exceeding 1200 bytes (3 * ~450 > 1200), "b" (oldest unused) should be evicted first.
+    let inner = store.downcast_ref::<MemoryStore>().unwrap();
+    assert!(inner.cache_size() <= 1200);
+    assert!(!store.exist("b").unwrap());
+    assert!(store.exist("c").unwrap());
+}
+
+#[test]
+fn file_store_full_behavior_and_preserves_gitkeep() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join(".keep"), "").unwrap();
+    let store = FileStore::new(dir.path()).into_store();
+    run_shared_store_suite(&store);
+
+    // Long keys > 250 bytes truncate cleanly and round-trip
+    let long_key = "segment/".repeat(50);
+    store.write(&long_key, &"long-value").unwrap();
+    assert_eq!(store.read::<String>(&long_key).unwrap().as_deref(), Some("long-value"));
+
+    // clear deletes cache files but keeps `.keep`
+    store.clear().unwrap();
+    assert!(dir.path().join(".keep").exists());
+    assert!(!store.exist(&long_key).unwrap());
+}
+
+#[test]
+fn null_store_discards_outside_local_cache_and_caches_inside() {
+    let store = NullStore::new().into_store();
+    assert!(store.write("k", &"v").unwrap());
+    assert_eq!(store.read::<String>("k").unwrap(), None);
+    assert!(!store.exist("k").unwrap());
+    assert!(!store.delete("k").unwrap());
+    assert_eq!(store.increment("c", 1).unwrap(), None);
+    store.clear().unwrap();
+    store.cleanup().unwrap();
+
+    // Inside LocalCache, NullStore caches reads & writes for the duration of the block.
+    store.with_local_cache(|| {
+        assert!(store.write("k", &"cached-locally").unwrap());
+        assert_eq!(store.read::<String>("k").unwrap().as_deref(), Some("cached-locally"));
+        assert!(store.exist("k").unwrap());
+    });
+    assert_eq!(store.read::<String>("k").unwrap(), None);
+}
+
+#[test]
+fn local_cache_records_hits_misses_and_invalidates_on_mutations() {
+    let store = MemoryStore::new().into_store();
+    store.write("k1", &"v1").unwrap();
+
+    let events = Arc::new(std::sync::Mutex::new(Vec::<CacheEvent>::new()));
+    let events_c = events.clone();
+    let _sub = subscribe_events(move |ev| {
+        events_c.lock().unwrap().push(ev.clone());
+    });
+
+    store.with_local_cache(|| {
+        // First read populates LocalStore.
+        assert_eq!(store.read::<String>("k1").unwrap().as_deref(), Some("v1"));
+        // Second read hits LocalStore.
+        assert_eq!(store.read::<String>("k1").unwrap().as_deref(), Some("v1"));
+
+        // Recorded miss prevents hitting backing store twice.
+        assert_eq!(store.read::<String>("absent").unwrap(), None);
+        assert_eq!(store.read::<String>("absent").unwrap(), None);
+
+        // Mutation updates local cache immediately.
+        store.write("k1", &"v2").unwrap();
+        assert_eq!(store.read::<String>("k1").unwrap().as_deref(), Some("v2"));
+
+        store.delete("k1").unwrap();
+        assert_eq!(store.read::<String>("k1").unwrap(), None);
+    });
+
+    let recorded = events.lock().unwrap();
+    let local_reads = recorded.iter().filter(|e| e.name == "cache_read.active_support" && e.store.contains("LocalStore")).count();
+    assert!(local_reads >= 2, "expected at least 2 LocalStore reads, got {local_reads}");
+}
+
+#[test]
+fn compression_namespaces_and_option_validation() {
+    // Custom compressor invoked above compress_threshold
+    struct CountingCompressor(Arc<AtomicUsize>);
+    impl Compressor for CountingCompressor {
+        fn deflate(&self, input: &[u8]) -> Result<Vec<u8>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            nails::cache::ZlibCompressor.deflate(input)
+        }
+        fn inflate(&self, input: &[u8]) -> Result<Vec<u8>> {
+            nails::cache::ZlibCompressor.inflate(input)
+        }
+    }
+
+    let count = Arc::new(AtomicUsize::new(0));
+    let opts = StoreOptions::builder()
+        .namespace("v1")
+        .compress(true)
+        .compress_threshold(64)
+        .compressor(Some(Arc::new(CountingCompressor(count.clone()))))
+        .raise_on_invalid_cache_expiration_time(true)
+        .build()
+        .unwrap();
+
+    let store = MemoryStore::with_options(opts, 1024 * 1024, Duration::from_secs(2)).into_store();
+    store.write("small", &"tiny").unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+
+    let big = "compressible ".repeat(30);
+    store.write("big", &big).unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert_eq!(store.read::<String>("big").unwrap().as_deref(), Some(big.as_str()));
+
+    // Negative expires_in raises when raise_on_invalid_cache_expiration_time is true
+    assert!(store.write_with("neg", &"v", &CacheOptions::new().expires_in_secs(-5.0)).is_err());
+
+    // Namespace isolation & runtime set_namespace
+    store.write("shared", &"in-v1").unwrap();
+    store.set_namespace(Some("v2"));
+    assert_eq!(store.read::<String>("shared").unwrap(), None);
+    assert_eq!(store.read_with::<String>("shared", &CacheOptions::new().namespace("v1")).unwrap().as_deref(), Some("in-v1"));
+
+    // Mutually exclusive coder + serializer rejected
+    let conflict = StoreOptions::builder().coder(None).serializer(Arc::new(nails::cache::JsonSerializer)).build();
+    assert!(conflict.is_err());
+
+    // expand_cache_key
+    assert_eq!(expand_cache_key(&["foo", "bar"], Some("views")), "views/foo/bar");
+}

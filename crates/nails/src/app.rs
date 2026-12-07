@@ -12,6 +12,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 
 use crate::cable::Cable;
+use crate::cache::Cache;
 use crate::controller::{Ctx, Request, Response};
 use crate::error::Error;
 use crate::jobs::Jobs;
@@ -140,13 +141,24 @@ pub struct Application {
     seeds: Option<fn() -> crate::Result<()>>,
     jobs: Option<fn(&mut Jobs)>,
     cable: Option<fn(&mut Cable)>,
+    cache: Option<fn(&mut Cache)>,
     mailer_previews: Option<fn(&mut crate::mailer::MailerPreviews)>,
     api_only: bool,
 }
 
 impl Application {
     pub fn new(name: &str) -> Self {
-        Self { name: name.to_string(), routes: Routes::new(), migrations: vec![], seeds: None, jobs: None, cable: None, mailer_previews: None, api_only: false }
+        Self {
+            name: name.to_string(),
+            routes: Routes::new(),
+            migrations: vec![],
+            seeds: None,
+            jobs: None,
+            cable: None,
+            cache: None,
+            mailer_previews: None,
+            api_only: false,
+        }
     }
 
     /// `Rails.application.routes.draw do ... end`
@@ -184,6 +196,12 @@ impl Application {
         self
     }
 
+    /// Cache store and backend configuration (`config.cache_store`).
+    pub fn cache(mut self, register: fn(&mut Cache)) -> Self {
+        self.cache = Some(register);
+        self
+    }
+
     /// `test/mailers/previews`: browsable at `/nails/mailers` in development.
     pub fn mailer_previews(mut self, register: fn(&mut crate::mailer::MailerPreviews)) -> Self {
         self.mailer_previews = Some(register);
@@ -210,6 +228,12 @@ impl Application {
         }
         let cable_server = cable.build_for_env(root, env, for_test).unwrap_or_else(|e| panic!("configuring Action Cable: {e}"));
         crate::cable::install_server(cable_server);
+
+        let mut cache = Cache::default();
+        if let Some(register) = self.cache {
+            register(&mut cache);
+        }
+        crate::cache::install(cache, root, env, for_test).unwrap_or_else(|e| panic!("configuring Cache: {e}"));
 
         let mut previews = crate::mailer::MailerPreviews::default();
         if let Some(register) = self.mailer_previews {
@@ -239,6 +263,7 @@ impl Application {
             migration::migrate(&migrations)?;
             crate::jobs::prepare_schema()?;
             crate::cable::prepare_schema()?;
+            crate::cache::prepare_schema()?;
             crate::rate_limit::ensure_table()?;
             crate::testing::load_fixtures(&fixtures)
         });
@@ -266,6 +291,7 @@ impl Application {
         migration::migrate(&self.migrations)
             .and_then(|()| crate::jobs::prepare_schema())
             .and_then(|()| crate::cable::prepare_schema())
+            .and_then(|()| crate::cache::prepare_schema())
             .and_then(|()| crate::rate_limit::ensure_table())
             .expect("load schema into the system test database");
         self.test_state(root)
@@ -325,16 +351,18 @@ impl Application {
         if serving {
             let _ = crate::jobs::prepare_schema();
             let _ = crate::cable::prepare_schema();
+            let _ = crate::cache::prepare_schema();
         }
 
         (state, db)
     }
 
     /// Boots the app without running a command, for scripts and the console
-    /// (`bin/rails runner`): models, mailers, jobs and Action Cable work afterwards.
+    /// (`bin/rails runner`): models, mailers, jobs, Action Cable and cache work afterwards.
     pub fn boot(mut self) -> Arc<AppState> {
         let state = self.prepare(false, "3000").0;
         let _ = crate::cable::prepare_schema();
+        let _ = crate::cache::prepare_schema();
         state
     }
 
@@ -356,6 +384,7 @@ impl Application {
             }
             cmd if cmd == "jobs" || cmd.starts_with("jobs:") => {
                 let _ = crate::cable::prepare_schema();
+                let _ = crate::cache::prepare_schema();
                 match crate::jobs::backend::active_backend().and_then(|b| b.run_command(cmd, &args, &root, &env)) {
                     Some(res) => res,
                     None => Err(Error::Other(format!(
@@ -368,6 +397,15 @@ impl Application {
                     Some(res) => res,
                     None => Err(Error::Other(format!(
                         "command '{cmd}' requires a cable backend (add `nails-framework-cable` and call `nails_cable::install(cable)` in `app/channels/mod.rs`)"
+                    ))),
+                }
+            }
+            cmd if cmd == "cache" || cmd.starts_with("cache:") => {
+                let _ = crate::cache::prepare_schema();
+                match crate::cache::backend::active_backend().and_then(|b| b.run_command(cmd, &args, &root, &env)) {
+                    Some(res) => res,
+                    None => Err(Error::Other(format!(
+                        "command '{cmd}' requires a cache backend (add `nails-framework-cache` and call `nails_cache::install(cache)` in `.cache(...)`)"
                     ))),
                 }
             }
@@ -399,13 +437,14 @@ impl Application {
             }
             other => {
                 eprintln!(
-                    "Unrecognized command \"{other}\"\n\nCommands: server, jobs, jobs:check, jobs:status, jobs:work_off, jobs:clear, jobs:retry, jobs:pause, jobs:resume, cable:status, cable:trim, db:migrate, db:rollback, db:migrate:status, db:schema:dump, db:seed, db:create, db:prepare, db:drop, routes"
+                    "Unrecognized command \"{other}\"\n\nCommands: server, jobs, jobs:check, jobs:status, jobs:work_off, jobs:clear, jobs:retry, jobs:pause, jobs:resume, cable:status, cable:trim, cache:status, cache:clear, cache:expire, db:migrate, db:rollback, db:migrate:status, db:schema:dump, db:seed, db:create, db:prepare, db:drop, routes"
                 );
                 std::process::exit(1);
             }
         };
         if !serving {
             crate::cable::shutdown_global();
+            crate::cache::shutdown_global();
         }
         if let Err(e) = result {
             eprintln!("nails aborted!\n{}: {e}", e.class_name());
@@ -479,6 +518,7 @@ fn serve(state: Arc<AppState>, bind: &str, port: &str) {
         supervisor.shutdown();
         crate::cable::shutdown_global();
     }
+    crate::cache::shutdown_global();
     println!("- Goodbye!");
 }
 
@@ -504,6 +544,7 @@ fn recreate_test_database(config: &crate::db::Config, migrations: &[Migration]) 
     migration::migrate(migrations)
         .and_then(|()| crate::jobs::prepare_schema())
         .and_then(|()| crate::cable::prepare_schema())
+        .and_then(|()| crate::cache::prepare_schema())
         .and_then(|()| crate::rate_limit::ensure_table())
         .unwrap_or_else(|e| panic!("loading the schema: {e}"));
 }
@@ -714,24 +755,30 @@ fn is_digested(path: &str) -> bool {
 }
 
 /// The full request lifecycle, run on a blocking worker thread.
+///
+/// Wraps each request in `Rails.cache.with_local_cache` (matching Rails'
+/// `ActiveSupport::Cache::Strategy::LocalCache::Middleware`).
 pub(crate) fn dispatch(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
-    if !app.force_ssl {
-        return process(app, request, body);
-    }
-    if !request.is_ssl() {
-        if is_health_check(&app, &request) {
+    let cache = crate::cache::store();
+    cache.with_local_cache(|| {
+        if !app.force_ssl {
             return process(app, request, body);
         }
-        return redirect_to_https(&app, &request);
-    }
-    let mut response = process(app, request, body);
-    response.headers.push(("strict-transport-security".into(), "max-age=63072000; includeSubDomains".into()));
-    for (name, value) in &mut response.headers {
-        if name == "set-cookie" && !value.split(';').any(|attr| attr.trim().eq_ignore_ascii_case("secure")) {
-            value.push_str("; secure");
+        if !request.is_ssl() {
+            if is_health_check(&app, &request) {
+                return process(app, request, body);
+            }
+            return redirect_to_https(&app, &request);
         }
-    }
-    response
+        let mut response = process(app, request, body);
+        response.headers.push(("strict-transport-security".into(), "max-age=63072000; includeSubDomains".into()));
+        for (name, value) in &mut response.headers {
+            if name == "set-cookie" && !value.split(';').any(|attr| attr.trim().eq_ignore_ascii_case("secure")) {
+                value.push_str("; secure");
+            }
+        }
+        response
+    })
 }
 
 /// Load balancers probe `nails::health::show` over plain HTTP, so it must not redirect.

@@ -126,6 +126,7 @@ Stop the disposable container afterward with `docker stop nails-dev-postgres`.
 | [nails-cli](crates/nails-cli/src) | The `nails` executable, commands, generators and templates |
 | [nails-macros](crates/nails-macros/src) | The `#[nails::model]` and `#[nails::channel]` procedural macros |
 | [nails-cable](crates/nails-cable/src) | Solid Cable, PostgreSQL, and Redis Action Cable adapters |
+| [nails-cache](crates/nails-cache/src) | Solid Cache database-backed cache store (SQLite/PostgreSQL) |
 | [nails-queue](crates/nails-queue/src) | Database-backed jobs, workers and scheduling |
 
 ## Style

@@ -924,6 +924,16 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             }
         }
 
+        impl ::nails::CacheKey for #ident {
+            fn cache_key(&self) -> String {
+                ::nails::record::model_cache_key(self)
+            }
+
+            fn cache_version(&self) -> Option<String> {
+                ::nails::record::model_cache_version(self)
+            }
+        }
+
         impl ::nails::__private::serde::Serialize for #ident {
             fn serialize<S: ::nails::__private::serde::Serializer>(&self, serializer: S) -> ::std::result::Result<S::Ok, S::Error> {
                 use ::nails::__private::serde::ser::SerializeStruct;

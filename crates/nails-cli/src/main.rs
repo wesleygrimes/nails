@@ -37,6 +37,8 @@ Inside an application:
   nails jobs:status | jobs:work_off          Show queue counts / run due jobs once
   nails jobs:clear                           Delete finished jobs older than a day
   nails cable:status | cable:trim            Show Solid Cable counts / trim expired messages
+  nails cache:status | cache:clear | cache:expire
+                                             Show Solid Cache stats / clear / expire entries
   nails test                                 Run the test suite (except system tests)
   nails test:system                          Run the system tests in test/system (headless Chrome)
   nails version (-v)                         Show the Nails version";
@@ -81,7 +83,9 @@ fn main() {
         "runner" | "r" => app_root().and_then(|root| runner::runner(&root, rest)),
         "dbconsole" | "db" => app_root().and_then(|root| runner::dbconsole(&root)),
         "routes" | "jobs" => app_root().map(|root| cargo(&root, &["run", "--quiet", "--"], &args)),
-        c if c.starts_with("db:") || c.starts_with("jobs:") || c.starts_with("cable:") => app_root().map(|root| cargo(&root, &["run", "--quiet", "--"], &args)),
+        c if c.starts_with("db:") || c.starts_with("jobs:") || c.starts_with("cable:") || c.starts_with("cache:") => {
+            app_root().map(|root| cargo(&root, &["run", "--quiet", "--"], &args))
+        }
         other => Err(format!("Unrecognized command \"{other}\"\n\n{USAGE}")),
     };
     if let Err(e) = result {
@@ -150,6 +154,22 @@ pub fn cable_crate_path() -> PathBuf {
                 return p;
             }
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../nails-cable").canonicalize().expect("nails-cable crate path")
+        },
+        PathBuf::from,
+    )
+}
+
+/// Where the `nails-cache` crate lives, for the generated app's Cargo.toml.
+pub fn cache_crate_path() -> PathBuf {
+    std::env::var("NAILS_CACHE_PATH").map_or_else(
+        |_| {
+            let sibling = framework_path().parent().map(|p| p.join("nails-cache"));
+            if let Some(p) = sibling
+                && p.exists()
+            {
+                return p;
+            }
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../nails-cache").canonicalize().expect("nails-cache crate path")
         },
         PathBuf::from,
     )

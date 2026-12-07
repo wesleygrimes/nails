@@ -71,6 +71,7 @@ impl Drop for TestTransaction {
                 let _ = testable.clear_for_test();
             }
             crate::mailer::clear_deliveries();
+            crate::cache::local_cache::clear_all_for_thread();
             PERFORMED_LOG.with(|log| log.borrow_mut().clear());
         }
     }
