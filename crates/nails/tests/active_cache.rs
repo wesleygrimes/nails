@@ -289,14 +289,12 @@ fn compression_namespaces_and_option_validation() {
     }
 
     let count = Arc::new(AtomicUsize::new(0));
-    let opts = StoreOptions::builder()
+    let opts = StoreOptions::new()
         .namespace("v1")
         .compress(true)
         .compress_threshold(64)
         .compressor(Some(Arc::new(CountingCompressor(count.clone()))))
-        .raise_on_invalid_cache_expiration_time(true)
-        .build()
-        .unwrap();
+        .raise_on_invalid_cache_expiration_time(true);
 
     let store = MemoryStore::with_options(opts, 1024 * 1024, Duration::from_secs(2)).into_store();
     store.write("small", &"tiny").unwrap();
@@ -307,18 +305,15 @@ fn compression_namespaces_and_option_validation() {
     assert_eq!(count.load(Ordering::SeqCst), 1);
     assert_eq!(store.read::<String>("big").unwrap().as_deref(), Some(big.as_str()));
 
-    // Negative expires_in raises when raise_on_invalid_cache_expiration_time is true
-    assert!(store.write_with("neg", &"v", &CacheOptions::new().expires_in_secs(-5.0)).is_err());
+    // Negative expiration raises when raise_on_invalid_cache_expiration_time is true
+    let past = nails::now() - chrono::Duration::seconds(5);
+    assert!(store.write_with("neg", &"v", &CacheOptions::new().expires_at(past)).is_err());
 
     // Namespace isolation & runtime set_namespace
     store.write("shared", &"in-v1").unwrap();
     store.set_namespace(Some("v2"));
     assert_eq!(store.read::<String>("shared").unwrap(), None);
     assert_eq!(store.read_with::<String>("shared", &CacheOptions::new().namespace("v1")).unwrap().as_deref(), Some("in-v1"));
-
-    // Mutually exclusive coder + serializer rejected
-    let conflict = StoreOptions::builder().coder(None).serializer(Arc::new(nails::cache::JsonSerializer)).build();
-    assert!(conflict.is_err());
 
     // expand_cache_key
     assert_eq!(expand_cache_key(&["foo", "bar"], Some("views")), "views/foo/bar");

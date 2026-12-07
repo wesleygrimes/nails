@@ -10,24 +10,18 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
-use nails::cache::backend::{CacheStore, next_local_cache_id};
+use nails::cache::backend::{CacheStore, deserialize_entry, next_local_cache_id, padded_ttl_secs, serialize_entry};
 use nails::cache::{CacheError, Entry, MAX_KEY_SIZE, MergedOptions, Store, StoreOptions, truncate_key};
 use nails::error::{Error, Result};
 
-use crate::failsafe::{ErrorHandler, default_store_error_handler, failsafe_any};
 use crate::maglev_hash::MaglevHash;
+use crate::pool::{ConnPool, DEFAULT_POOL_SIZE, DEFAULT_POOL_TIMEOUT, DEFAULT_SOCKET_TIMEOUT, ErrorHandler, default_store_error_handler, failsafe_any};
 
 /// Default Memcached address when none is configured (`127.0.0.1:11211`).
 pub const DEFAULT_MEMCACHE_SERVER: &str = "127.0.0.1:11211";
-/// Default pool size (`ActiveSupport::Cache::Store::DEFAULT_POOL_OPTIONS`).
-pub const DEFAULT_POOL_SIZE: usize = 5;
-/// Default pool checkout timeout (5s).
-pub const DEFAULT_POOL_TIMEOUT: Duration = Duration::from_secs(5);
-/// Default socket timeout (1s).
-pub const DEFAULT_SOCKET_TIMEOUT: Duration = Duration::from_secs(1);
 /// Default backoff before retrying a failed Memcached server (60s).
 pub const DEFAULT_DOWN_RETRY_DELAY: Duration = Duration::from_secs(60);
 
@@ -55,8 +49,6 @@ const STATUS_INCR_DECR_NON_NUMERIC: u16 = 0x0006;
 
 /// Memcached treats expiration values > 30 days as Unix timestamps rather than relative seconds.
 const MAX_RELATIVE_TTL_SECS: u64 = 30 * 24 * 3600;
-/// Extra TTL added when `race_condition_ttl` is set (matching Rails `5.minutes`).
-const RACE_CONDITION_TTL_PAD_SECS: f64 = 300.0;
 
 /// Configuration for [`MemCacheStore`].
 #[derive(Clone)]
@@ -182,6 +174,14 @@ impl MemCacheConfig {
         self
     }
 
+    pub(crate) fn apply_pool(&mut self, pool: &crate::pool::PoolConfig) {
+        self.pool_size = pool.pool_size.max(1);
+        self.pool_timeout = pool.pool_timeout;
+        self.connect_timeout = pool.connect_timeout;
+        self.read_timeout = pool.read_timeout;
+        self.write_timeout = pool.write_timeout;
+    }
+
     pub fn effective_servers(&self) -> Vec<String> {
         let raw = if !self.servers.is_empty() {
             self.servers.clone()
@@ -273,15 +273,11 @@ impl MemCacheStore {
     }
 
     fn serialize(&self, entry: &Entry, options: &MergedOptions) -> Result<Vec<u8>> {
-        if options.raw {
-            return entry.value_bytes();
-        }
-        let coder = &self.config.store_options.coder;
-        if coder.supports_compression() && options.compress { coder.dump_compressed(entry, options.compress_threshold) } else { coder.dump(entry) }
+        serialize_entry(&self.config.store_options, entry, options)
     }
 
     fn deserialize(&self, payload: &[u8], raw: bool) -> Option<Entry> {
-        if raw { Some(Entry::from_raw_bytes(payload.to_vec(), None, None)) } else { self.config.store_options.coder.load(payload).ok().flatten() }
+        deserialize_entry(&self.config.store_options, payload, raw)
     }
 }
 
@@ -466,11 +462,7 @@ pub fn escape_memcache_key(key: &str) -> String {
 }
 
 fn memcache_ttl(options: &MergedOptions) -> u32 {
-    let mut secs = options.expires_in.unwrap_or(0.0);
-    if options.race_condition_ttl.is_some() && secs > 0.0 && !options.raw {
-        secs += RACE_CONDITION_TTL_PAD_SECS;
-    }
-    memcache_ttl_raw(Some(secs))
+    memcache_ttl_raw(padded_ttl_secs(options))
 }
 
 fn memcache_ttl_raw(expires_in: Option<f64>) -> u32 {
@@ -487,119 +479,40 @@ fn memcache_ttl_raw(expires_in: Option<f64>) -> u32 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Per-server connection pool with dead-server cooldown
-// ---------------------------------------------------------------------------
-
-struct PoolInner {
-    idle: Vec<BinaryConn>,
-    checked_out: usize,
-    down_until: Option<Instant>,
-}
-
 struct ServerPool {
     addr: String,
-    max_size: usize,
-    pool_timeout: Duration,
     connect_timeout: Duration,
     read_timeout: Duration,
     write_timeout: Duration,
-    down_retry_delay: Duration,
     username: Option<String>,
     password: Option<String>,
-    inner: Mutex<PoolInner>,
-    available: Condvar,
+    pool: ConnPool<BinaryConn>,
 }
 
 impl ServerPool {
     fn new(addr: String, cfg: &MemCacheConfig) -> Self {
+        let pool = ConnPool::new(addr.clone(), cfg.pool_size, cfg.pool_timeout, Some(cfg.down_retry_delay));
         Self {
             addr,
-            max_size: cfg.pool_size.max(1),
-            pool_timeout: cfg.pool_timeout,
             connect_timeout: cfg.connect_timeout,
             read_timeout: cfg.read_timeout,
             write_timeout: cfg.write_timeout,
-            down_retry_delay: cfg.down_retry_delay,
             username: cfg.username.clone(),
             password: cfg.password.clone(),
-            inner: Mutex::new(PoolInner { idle: Vec::new(), checked_out: 0, down_until: None }),
-            available: Condvar::new(),
+            pool,
         }
     }
 
     fn is_marked_down(&self) -> bool {
-        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        inner.down_until.is_some_and(|until| Instant::now() < until)
-    }
-
-    fn mark_down(&self) {
-        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        inner.idle.clear();
-        inner.down_until = Some(Instant::now() + self.down_retry_delay);
+        self.pool.is_down()
     }
 
     fn with_conn<T>(&self, op: impl FnOnce(&mut BinaryConn) -> Result<T>) -> Result<T> {
-        let mut conn = self.checkout()?;
-        let outcome = op(&mut conn);
-        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        inner.checked_out = inner.checked_out.saturating_sub(1);
-        match &outcome {
-            Ok(_) => {
-                inner.down_until = None;
-                inner.idle.push(conn);
-            }
-            Err(Error::Cache(CacheError::Store(_))) => {
-                inner.down_until = Some(Instant::now() + self.down_retry_delay);
-            }
-            Err(_) => {
-                inner.idle.push(conn);
-            }
-        }
-        self.available.notify_one();
-        outcome
-    }
-
-    fn checkout(&self) -> Result<BinaryConn> {
-        let deadline = Instant::now() + self.pool_timeout;
-        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        loop {
-            if let Some(conn) = inner.idle.pop() {
-                inner.checked_out += 1;
-                return Ok(conn);
-            }
-            if inner.checked_out < self.max_size {
-                inner.checked_out += 1;
-                drop(inner);
-                match BinaryConn::connect(
-                    &self.addr,
-                    self.connect_timeout,
-                    self.read_timeout,
-                    self.write_timeout,
-                    self.username.as_deref(),
-                    self.password.as_deref(),
-                ) {
-                    Ok(conn) => return Ok(conn),
-                    Err(err) => {
-                        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        guard.checked_out = guard.checked_out.saturating_sub(1);
-                        self.available.notify_one();
-                        drop(guard);
-                        self.mark_down();
-                        return Err(err);
-                    }
-                }
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(Error::Cache(CacheError::Store(format!("MemCacheStore connection pool timed out for {}", self.addr))));
-            }
-            let (guard, timeout_res) = self.available.wait_timeout(inner, deadline - now).unwrap_or_else(std::sync::PoisonError::into_inner);
-            inner = guard;
-            if timeout_res.timed_out() && inner.idle.is_empty() && inner.checked_out >= self.max_size {
-                return Err(Error::Cache(CacheError::Store(format!("MemCacheStore connection pool timed out for {}", self.addr))));
-            }
-        }
+        self.pool.with_conn(
+            || BinaryConn::connect(&self.addr, self.connect_timeout, self.read_timeout, self.write_timeout, self.username.as_deref(), self.password.as_deref()),
+            op,
+            |err| matches!(err, Error::Cache(CacheError::Store(_))),
+        )
     }
 }
 

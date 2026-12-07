@@ -12,18 +12,12 @@ use std::time::Duration;
 
 use nails::cache::StoreOptions;
 
-use crate::failsafe::{ErrorHandler, default_store_error_handler};
+use crate::pool::{DEFAULT_POOL_SIZE, DEFAULT_POOL_TIMEOUT, DEFAULT_SOCKET_TIMEOUT as DEFAULT_REDIS_TIMEOUT, ErrorHandler, default_store_error_handler};
 
 /// Default Redis URL when omitted from `config/cache.yml` and `REDIS_URL`.
 pub const DEFAULT_REDIS_URL: &str = "redis://127.0.0.1:6379/0";
 /// Maximum entries scanned per `SCAN` batch (`RedisCacheStore::SCAN_BATCH_SIZE`).
 pub const SCAN_BATCH_SIZE: usize = 1000;
-/// Default connection pool size per node (`DEFAULT_POOL_OPTIONS[:size]`).
-pub const DEFAULT_POOL_SIZE: usize = 5;
-/// Default connection pool checkout timeout (`DEFAULT_POOL_OPTIONS[:timeout]`).
-pub const DEFAULT_POOL_TIMEOUT: Duration = Duration::from_secs(5);
-/// Default Redis connect / read / write timeout (`DEFAULT_REDIS_OPTIONS`).
-pub const DEFAULT_REDIS_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Configuration for [`RedisCacheStore`] (`adapter: redis` / `redis_cache_store` in `config/cache.yml`).
 #[derive(Clone)]
@@ -145,6 +139,14 @@ impl RedisCacheConfig {
         self
     }
 
+    pub(crate) fn apply_pool(&mut self, pool: &crate::pool::PoolConfig) {
+        self.pool_size = pool.pool_size.max(1);
+        self.pool_timeout = pool.pool_timeout;
+        self.connect_timeout = pool.connect_timeout;
+        self.read_timeout = pool.read_timeout;
+        self.write_timeout = pool.write_timeout;
+    }
+
     pub fn effective_urls(&self) -> Vec<String> {
         if !self.urls.is_empty() {
             return self.urls.clone();
@@ -176,20 +178,17 @@ impl RedisCacheConfig {
 mod live {
     use std::any::Any;
     use std::collections::{BTreeMap, HashMap};
-    use std::sync::{Arc, Condvar, Mutex, OnceLock};
-    use std::time::{Duration, Instant};
+    use std::sync::{Arc, OnceLock};
+    use std::time::Duration;
 
-    use nails::cache::backend::{CacheStore, next_local_cache_id};
+    use nails::cache::backend::{CacheStore, deserialize_entry, next_local_cache_id, padded_ttl_secs, serialize_entry};
     use nails::cache::{CacheError, Entry, MergedOptions, Store, StoreOptions};
     use nails::error::{Error, Result};
     use redis::{ConnectionAddr, IntoConnectionInfo, TlsMode};
 
     use super::{RedisCacheConfig, SCAN_BATCH_SIZE};
-    use crate::failsafe::{ErrorHandler, failsafe_any};
     use crate::maglev_hash::MaglevHash;
-
-    /// Extra TTL added when `race_condition_ttl` is set (matching Rails `5.minutes`).
-    const RACE_CONDITION_TTL_PAD_SECS: f64 = 300.0;
+    use crate::pool::{ConnPool, ErrorHandler, failsafe_any};
 
     fn redis_err(err: redis::RedisError) -> Error {
         Error::Cache(CacheError::Store(format!("Redis error: {err}")))
@@ -261,15 +260,11 @@ mod live {
         }
 
         fn serialize(&self, entry: &Entry, options: &MergedOptions) -> Result<Vec<u8>> {
-            if options.raw {
-                return entry.value_bytes();
-            }
-            let coder = &self.config.store_options.coder;
-            if coder.supports_compression() && options.compress { coder.dump_compressed(entry, options.compress_threshold) } else { coder.dump(entry) }
+            serialize_entry(&self.config.store_options, entry, options)
         }
 
         fn deserialize(&self, payload: &[u8], raw: bool) -> Option<Entry> {
-            if raw { Some(Entry::from_raw_bytes(payload.to_vec(), None, None)) } else { self.config.store_options.coder.load(payload).ok().flatten() }
+            deserialize_entry(&self.config.store_options, payload, raw)
         }
 
         fn supports_expire_nx(&self) -> bool {
@@ -529,14 +524,7 @@ mod live {
     }
 
     fn compute_px_ms(options: &MergedOptions) -> Option<u64> {
-        let mut secs = options.expires_in?;
-        if options.race_condition_ttl.is_some() && secs > 0.0 && !options.raw {
-            secs += RACE_CONDITION_TTL_PAD_SECS;
-        }
-        if secs <= 0.0 {
-            return None;
-        }
-        Some((1000.0 * secs).ceil() as u64)
+        padded_ttl_secs(options).map(|secs| (1000.0 * secs).ceil() as u64)
     }
 
     fn parse_redis_info(raw: &str) -> BTreeMap<String, String> {
@@ -570,83 +558,32 @@ mod live {
     // Pooled Redis connection per node (with Sentinel support)
     // -----------------------------------------------------------------------
 
-    struct PoolInner {
-        idle: Vec<redis::Connection>,
-        checked_out: usize,
-    }
-
     struct RedisNodePool {
         url: String,
         sentinels: Vec<String>,
         sentinel_service_name: String,
-        max_size: usize,
-        pool_timeout: Duration,
         connect_timeout: Duration,
         read_timeout: Duration,
         write_timeout: Duration,
-        inner: Mutex<PoolInner>,
-        available: Condvar,
+        pool: ConnPool<redis::Connection>,
     }
 
     impl RedisNodePool {
         fn new(url: String, cfg: &RedisCacheConfig) -> Self {
+            let pool = ConnPool::new(url.clone(), cfg.pool_size, cfg.pool_timeout, None);
             Self {
                 url,
                 sentinels: cfg.sentinels.clone(),
                 sentinel_service_name: cfg.effective_sentinel_service_name(),
-                max_size: cfg.pool_size.max(1),
-                pool_timeout: cfg.pool_timeout,
                 connect_timeout: cfg.connect_timeout,
                 read_timeout: cfg.read_timeout,
                 write_timeout: cfg.write_timeout,
-                inner: Mutex::new(PoolInner { idle: Vec::new(), checked_out: 0 }),
-                available: Condvar::new(),
+                pool,
             }
         }
 
         fn with_conn<T>(&self, op: impl FnOnce(&mut redis::Connection) -> Result<T>) -> Result<T> {
-            let mut conn = self.checkout()?;
-            let outcome = op(&mut conn);
-            let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            inner.checked_out = inner.checked_out.saturating_sub(1);
-            if outcome.is_ok() {
-                inner.idle.push(conn);
-            }
-            self.available.notify_one();
-            outcome
-        }
-
-        fn checkout(&self) -> Result<redis::Connection> {
-            let deadline = Instant::now() + self.pool_timeout;
-            let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            loop {
-                if let Some(conn) = inner.idle.pop() {
-                    inner.checked_out += 1;
-                    return Ok(conn);
-                }
-                if inner.checked_out < self.max_size {
-                    inner.checked_out += 1;
-                    drop(inner);
-                    match self.open_connection() {
-                        Ok(conn) => return Ok(conn),
-                        Err(err) => {
-                            let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                            guard.checked_out = guard.checked_out.saturating_sub(1);
-                            self.available.notify_one();
-                            return Err(err);
-                        }
-                    }
-                }
-                let now = Instant::now();
-                if now >= deadline {
-                    return Err(Error::Cache(CacheError::Store(format!("RedisCacheStore connection pool timed out for {}", self.url))));
-                }
-                let (guard, timeout_res) = self.available.wait_timeout(inner, deadline - now).unwrap_or_else(std::sync::PoisonError::into_inner);
-                inner = guard;
-                if timeout_res.timed_out() && inner.idle.is_empty() && inner.checked_out >= self.max_size {
-                    return Err(Error::Cache(CacheError::Store(format!("RedisCacheStore connection pool timed out for {}", self.url))));
-                }
-            }
+            self.pool.with_conn(|| self.open_connection(), op, |_| true)
         }
 
         fn open_connection(&self) -> Result<redis::Connection> {

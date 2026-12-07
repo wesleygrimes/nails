@@ -4,8 +4,11 @@
 //! `Stats`, and `ActiveSupport::Cache::Strategy::LocalCache`.
 
 use std::any::Any;
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use nails::cache::backend::{CacheStore, next_local_cache_id};
 use nails::cache::{CacheError, Entry, MergedOptions, Store, StoreOptions, truncate_key_bytes};
@@ -14,12 +17,28 @@ use nails::jobs::Job;
 
 use crate::configuration::{ClearWith, ExpiryMethod, SolidCacheConfig};
 use crate::connections::Connections;
-use crate::encryption::LazyEncryptor;
-use crate::entry;
-use crate::execution::BackgroundExecutor;
+use crate::entry::{self, LazyEncryptor};
 use crate::expiration::{self, ExpiryJob, ExpiryLimits};
-use crate::failsafe::{ErrorHandler, failsafe};
-use crate::stats::{SolidCacheStats, collect_stats};
+use crate::pool::{ErrorHandler, failsafe};
+
+/// Maximum queued background expiry tasks (`max_queue: 100`).
+pub const MAX_BACKGROUND_QUEUE: usize = 100;
+
+/// Per-shard statistics returned inside [`SolidCacheStats`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShardStats {
+    pub max_age: Option<Duration>,
+    pub oldest_age: Option<Duration>,
+    pub max_entries: Option<i64>,
+    pub entries: i64,
+}
+
+/// Top-level statistics returned by [`SolidCacheStore::stats`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct SolidCacheStats {
+    pub connections: usize,
+    pub connection_stats: BTreeMap<String, ShardStats>,
+}
 
 /// Database-backed FIFO cache store matching Rails 8's `SolidCache::Store`.
 pub struct SolidCacheStore {
@@ -60,7 +79,11 @@ impl SolidCacheStore {
 
     /// Returns per-shard cache statistics (`SolidCache::Store#stats`).
     pub fn stats(&self) -> Result<SolidCacheStats> {
-        collect_stats(&self.connections, self.config.max_age, self.config.max_entries)
+        let per_shard = self.connections.with_each(|_shard, conn| {
+            let oldest_age = entry::oldest_created_at(conn)?.map(|dt| (nails::now() - dt).to_std().unwrap_or(Duration::ZERO));
+            Ok(ShardStats { max_age: self.config.max_age, oldest_age, max_entries: self.config.max_entries, entries: entry::id_range(conn)? })
+        })?;
+        Ok(SolidCacheStats { connections: self.connections.count(), connection_stats: per_shard.into_iter().collect() })
     }
 
     /// Manually runs one expiry batch on every shard, returning total rows deleted.
@@ -381,5 +404,99 @@ impl CacheStore for SolidCacheStore {
 impl From<SolidCacheStore> for Store {
     fn from(store: SolidCacheStore) -> Self {
         store.into_store()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded single-thread background executor (`SolidCache::Store::Execution`)
+// ---------------------------------------------------------------------------
+
+type BgTask = Box<dyn FnOnce() -> Result<()> + Send + 'static>;
+
+struct DrainState {
+    in_flight: Mutex<usize>,
+    idle: Condvar,
+}
+
+struct BackgroundExecutor {
+    tx: Mutex<Option<mpsc::SyncSender<BgTask>>>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+    drain: Arc<DrainState>,
+    scheduled_count: AtomicUsize,
+}
+
+impl BackgroundExecutor {
+    fn new(error_handler: Option<ErrorHandler>) -> Self {
+        let (tx, rx) = mpsc::sync_channel::<BgTask>(MAX_BACKGROUND_QUEUE);
+        let drain = Arc::new(DrainState { in_flight: Mutex::new(0), idle: Condvar::new() });
+        let drain_bg = drain.clone();
+
+        let handle = thread::Builder::new()
+            .name("solid_cache_bg".into())
+            .spawn(move || {
+                while let Ok(task) = rx.recv() {
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(task)) {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            if let Some(ref handler) = error_handler {
+                                let _ = handler("async", &err, "None");
+                            }
+                        }
+                        Err(_) => {
+                            if let Some(ref handler) = error_handler {
+                                let err = Error::Other("Solid Cache background task panicked".into());
+                                let _ = handler("async", &err, "None");
+                            }
+                        }
+                    }
+                    let mut count = drain_bg.in_flight.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        drain_bg.idle.notify_all();
+                    }
+                }
+            })
+            .expect("spawn solid_cache_bg thread");
+
+        Self { tx: Mutex::new(Some(tx)), thread: Mutex::new(Some(handle)), drain, scheduled_count: AtomicUsize::new(0) }
+    }
+
+    fn execute(&self, task: impl FnOnce() -> Result<()> + Send + 'static) -> bool {
+        let tx_guard = self.tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(tx) = tx_guard.as_ref() else {
+            return false;
+        };
+        let mut in_flight = self.drain.in_flight.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if tx.try_send(Box::new(task)).is_ok() {
+            *in_flight += 1;
+            self.scheduled_count.fetch_add(1, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn scheduled_task_count(&self) -> usize {
+        self.scheduled_count.load(Ordering::Relaxed)
+    }
+
+    fn wait_for_idle(&self) {
+        let mut count = self.drain.in_flight.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *count > 0 {
+            count = self.drain.idle.wait(count).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    fn shutdown(&self) {
+        self.tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if let Some(handle) = self.thread.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for BackgroundExecutor {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }

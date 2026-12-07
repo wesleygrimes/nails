@@ -8,8 +8,7 @@ use nails::db::{Connection, ToValue};
 use nails::error::Result;
 use rand::RngExt;
 
-use crate::encryption::LazyEncryptor;
-use crate::entry::{self, KEY_HASH_MAX, KEY_HASH_MIN};
+use crate::entry::{self, KEY_HASH_MAX, KEY_HASH_MIN, LazyEncryptor};
 
 /// Key under which moving-average size estimates are persisted in the cache itself.
 pub const ESTIMATES_KEY: &[u8] = b"__solid_cache_entry_size_moving_average_estimates";

@@ -13,8 +13,7 @@ use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 
 use crate::connections::Connections;
-use crate::encryption::LazyEncryptor;
-use crate::entry;
+use crate::entry::{self, LazyEncryptor};
 use crate::size;
 
 /// For every write, Solid Cache attempts to delete `EXPIRY_MULTIPLIER` times as many

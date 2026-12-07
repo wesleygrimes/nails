@@ -35,15 +35,15 @@ pub const DEFAULT_COMPRESS_LIMIT: usize = 1024;
 /// Default maximum normalized key length in bytes (`Store::MAX_KEY_SIZE`).
 pub const MAX_KEY_SIZE: usize = 250;
 
-pub use coder::{Coder, Compressor, DefaultCoder, JsonSerializer, PassthroughCoder, Serializer, ZlibCompressor};
-pub use entry::{Entry, EntryPayload, PayloadKind};
+pub use coder::{Coder, Compressor, DefaultCoder, PassthroughCoder, ZlibCompressor};
+pub use entry::{Entry, EntryPayload};
 pub use file_store::FileStore;
 pub use key::{
     CacheKey, digest_hexdigest, expand_and_namespace_key, expand_cache_key, key_matcher, normalize_key, normalize_version, truncate_key, truncate_key_bytes,
 };
 pub use memory_store::{DEFAULT_MAX_PRUNE_TIME, DEFAULT_MEMORY_STORE_SIZE, MemoryStore, PER_ENTRY_OVERHEAD};
 pub use null_store::NullStore;
-pub use options::{CacheOptions, MergedOptions, Namespace, StoreOptions, StoreOptionsBuilder, WriteOptions};
+pub use options::{CacheOptions, MergedOptions, Namespace, StoreOptions, WriteOptions};
 pub use registry::{Cache, install, install_store, lookup_store, shutdown, store};
 pub use store::{CacheEvent, CacheStore, EventSubscription, Store, subscribe_events};
 
@@ -104,6 +104,38 @@ pub mod backend {
     pub use super::local_cache::next_local_cache_id;
     pub use super::registry::{CacheBackend, active_backend};
     pub use super::store::CacheStore;
+
+    use super::{Entry, MergedOptions, StoreOptions};
+    use crate::error::Result;
+
+    /// Extra TTL added to backend expirations when `race_condition_ttl` is set (5 minutes).
+    pub const RACE_CONDITION_TTL_PAD_SECS: f64 = 300.0;
+
+    /// Serializes an [`Entry`] according to `store_options` and per-call `options`.
+    pub fn serialize_entry(store_options: &StoreOptions, entry: &Entry, options: &MergedOptions) -> Result<Vec<u8>> {
+        if options.raw {
+            return Ok(entry.raw_bytes().to_vec());
+        }
+        let coder = &store_options.coder;
+        if coder.supports_compression() && options.compress { coder.dump_compressed(entry, options.compress_threshold) } else { coder.dump(entry) }
+    }
+
+    /// Deserializes wire bytes into an [`Entry`], honoring `raw` mode.
+    pub fn deserialize_entry(store_options: &StoreOptions, bytes: &[u8], raw: bool) -> Option<Entry> {
+        if raw {
+            return Some(Entry::from_raw_bytes(bytes.to_vec(), None, None));
+        }
+        store_options.coder.load(bytes).unwrap_or_default()
+    }
+
+    /// Returns the backend TTL in seconds, adding 5 minutes when `race_condition_ttl` is set.
+    pub fn padded_ttl_secs(options: &MergedOptions) -> Option<f64> {
+        let mut secs = options.expires_in?;
+        if options.race_condition_ttl.is_some() && secs > 0.0 && !options.raw {
+            secs += RACE_CONDITION_TTL_PAD_SECS;
+        }
+        (secs > 0.0).then_some(secs)
+    }
 
     /// Derives a 32-byte encryption key from `secret` and `salt` using Rails'
     /// PBKDF2-HMAC-SHA256 (1000 iterations), for encrypted cache payloads.

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::DateTime;
-use crate::cache::coder::{Coder, Compressor, DefaultCoder, JsonSerializer, PassthroughCoder, Serializer, ZlibCompressor};
+use crate::cache::coder::{Coder, Compressor, DefaultCoder, PassthroughCoder};
 use crate::cache::{CacheError, DEFAULT_COMPRESS_LIMIT, MAX_KEY_SIZE};
 use crate::error::{Error, Result};
 
@@ -44,18 +44,6 @@ impl From<&str> for Namespace {
 impl From<String> for Namespace {
     fn from(s: String) -> Self {
         Namespace::Static(s)
-    }
-}
-
-/// Signed duration for expiration times so negative durations passed dynamically
-/// (e.g. from `expires_at` in the past or invalid `expires_in`) can be handled
-/// consistently with Rails' `handle_invalid_expires_in`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ExpirationDuration(pub f64);
-
-impl From<Duration> for ExpirationDuration {
-    fn from(d: Duration) -> Self {
-        Self(d.as_secs_f64())
     }
 }
 
@@ -104,7 +92,7 @@ impl Default for StoreOptions {
             skip_nil: false,
             raw: false,
             max_key_size: Some(MAX_KEY_SIZE),
-            coder: Arc::new(DefaultCoder::new(Arc::new(JsonSerializer), Some(Arc::new(ZlibCompressor)))),
+            coder: Arc::new(DefaultCoder::default()),
             raise_on_invalid_cache_expiration_time: false,
         }
     }
@@ -113,12 +101,6 @@ impl Default for StoreOptions {
 impl StoreOptions {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Builder that validates mutually exclusive options (`coder` vs `serializer`/`compressor`),
-    /// matching `ActiveSupport::Cache::Store#validate_options`.
-    pub fn builder() -> StoreOptionsBuilder {
-        StoreOptionsBuilder::default()
     }
 
     pub fn namespace(mut self, ns: impl Into<Namespace>) -> Self {
@@ -138,6 +120,11 @@ impl StoreOptions {
 
     pub fn compress_threshold(mut self, bytes: usize) -> Self {
         self.compress_threshold = bytes;
+        self
+    }
+
+    pub fn compressor(mut self, compressor: Option<Arc<dyn Compressor>>) -> Self {
+        self.coder = Arc::new(DefaultCoder::new(compressor));
         self
     }
 
@@ -183,130 +170,13 @@ impl StoreOptions {
     }
 }
 
-#[derive(Default)]
-enum ExplicitOption<T> {
-    #[default]
-    Unset,
-    Disabled,
-    Custom(T),
-}
-
-impl<T> ExplicitOption<T> {
-    fn is_set(&self) -> bool {
-        !matches!(self, ExplicitOption::Unset)
-    }
-
-    fn from_option(opt: Option<T>) -> Self {
-        match opt {
-            Some(v) => ExplicitOption::Custom(v),
-            None => ExplicitOption::Disabled,
-        }
-    }
-}
-
-/// Validating builder for [`StoreOptions`], rejecting conflicting `coder` +
-/// `serializer`/`compressor` combinations like Rails' `Store#validate_options`.
-#[derive(Default)]
-pub struct StoreOptionsBuilder {
-    base: StoreOptions,
-    explicit_coder: ExplicitOption<Arc<dyn Coder>>,
-    explicit_serializer: Option<Arc<dyn Serializer>>,
-    explicit_compressor: ExplicitOption<Arc<dyn Compressor>>,
-}
-
-impl StoreOptionsBuilder {
-    pub fn namespace(mut self, ns: impl Into<Namespace>) -> Self {
-        self.base.namespace = Some(ns.into());
-        self
-    }
-
-    pub fn compress(mut self, enabled: bool) -> Self {
-        self.base.compress = enabled;
-        self
-    }
-
-    pub fn compress_threshold(mut self, bytes: usize) -> Self {
-        self.base.compress_threshold = bytes;
-        self
-    }
-
-    pub fn expires_in(mut self, ttl: Duration) -> Self {
-        self.base.expires_in = Some(ttl);
-        self
-    }
-
-    pub fn race_condition_ttl(mut self, ttl: Duration) -> Self {
-        self.base.race_condition_ttl = Some(ttl);
-        self
-    }
-
-    pub fn skip_nil(mut self, skip: bool) -> Self {
-        self.base.skip_nil = skip;
-        self
-    }
-
-    pub fn max_key_size(mut self, size: Option<usize>) -> Self {
-        self.base.max_key_size = size;
-        self
-    }
-
-    pub fn coder(mut self, coder: Option<Arc<dyn Coder>>) -> Self {
-        self.explicit_coder = ExplicitOption::from_option(coder);
-        self
-    }
-
-    pub fn serializer(mut self, serializer: Arc<dyn Serializer>) -> Self {
-        self.explicit_serializer = Some(serializer);
-        self
-    }
-
-    pub fn compressor(mut self, compressor: Option<Arc<dyn Compressor>>) -> Self {
-        self.explicit_compressor = ExplicitOption::from_option(compressor);
-        self
-    }
-
-    pub fn raise_on_invalid_cache_expiration_time(mut self, raise: bool) -> Self {
-        self.base.raise_on_invalid_cache_expiration_time = raise;
-        self
-    }
-
-    pub fn build(mut self) -> Result<StoreOptions> {
-        if self.explicit_coder.is_set() && self.explicit_serializer.is_some() {
-            return Err(Error::Cache(CacheError::InvalidArgument("Cannot specify :serializer and :coder options together".into())));
-        }
-        if self.explicit_coder.is_set() && self.explicit_compressor.is_set() {
-            return Err(Error::Cache(CacheError::InvalidArgument("Cannot specify :compressor and :coder options together".into())));
-        }
-
-        match self.explicit_coder {
-            ExplicitOption::Custom(c) => self.base.coder = c,
-            ExplicitOption::Disabled => self.base.coder = Arc::new(PassthroughCoder),
-            ExplicitOption::Unset => {
-                if self.explicit_serializer.is_some() || self.explicit_compressor.is_set() {
-                    let serializer = self.explicit_serializer.unwrap_or_else(|| Arc::new(JsonSerializer));
-                    let compressor = match self.explicit_compressor {
-                        ExplicitOption::Unset => Some(Arc::new(ZlibCompressor) as Arc<dyn Compressor>),
-                        ExplicitOption::Disabled => None,
-                        ExplicitOption::Custom(c) => Some(c),
-                    };
-                    self.base.coder = Arc::new(DefaultCoder::new(serializer, compressor));
-                }
-            }
-        }
-        Ok(self.base)
-    }
-}
-
-/// Per-call options for cache operations (`read`, `write`, `fetch`, `delete`, etc.).
+/// Per-operation options passed to `read_with`, `write_with`, `fetch_with`, etc.
 #[derive(Clone, Debug, Default)]
 pub struct CacheOptions {
-    /// Overrides the store namespace for this call (`Some(None)` clears it).
     pub namespace: Option<Option<Namespace>>,
     pub compress: Option<bool>,
     pub compress_threshold: Option<usize>,
     pub expires_in: Option<Duration>,
-    /// Signed seconds override for testing or negative expiration checks.
-    pub expires_in_secs: Option<f64>,
     pub expires_at: Option<DateTime>,
     pub version: Option<String>,
     pub race_condition_ttl: Option<Duration>,
@@ -314,7 +184,6 @@ pub struct CacheOptions {
     pub force: bool,
     pub unless_exist: bool,
     pub raw: Option<bool>,
-    /// Atomically delete on read when supported (`read("k", delete: true)` -> Redis `GETDEL`).
     pub delete: bool,
 }
 
@@ -345,12 +214,6 @@ impl CacheOptions {
 
     pub fn expires_in(mut self, ttl: Duration) -> Self {
         self.expires_in = Some(ttl);
-        self
-    }
-
-    /// Sets `expires_in` as a signed float in seconds (matching Ruby's numeric `expires_in`).
-    pub fn expires_in_secs(mut self, secs: f64) -> Self {
-        self.expires_in_secs = Some(secs);
         self
     }
 
@@ -417,21 +280,14 @@ impl MergedOptions {
     /// Merges store defaults (with current store namespace) and per-call options,
     /// validating `expires_in` / `expires_at` conflicts and negative expiration times.
     pub fn resolve(store: &StoreOptions, current_namespace: Option<&Namespace>, call: &CacheOptions) -> Result<Self> {
-        let has_expires_in = call.expires_in.is_some() || call.expires_in_secs.is_some();
-        if has_expires_in && call.expires_at.is_some() {
+        if call.expires_in.is_some() && call.expires_at.is_some() {
             return Err(Error::Cache(CacheError::InvalidArgument("Either :expires_in or :expires_at can be supplied, but not both".into())));
         }
 
-        let mut expires_in: Option<f64> = if let Some(at) = call.expires_at {
-            let now_ts = crate::cache::entry::now_timestamp();
-            let at_ts = crate::cache::entry::datetime_to_timestamp(at);
-            Some(at_ts - now_ts)
-        } else if let Some(secs) = call.expires_in_secs {
-            Some(secs)
-        } else if let Some(d) = call.expires_in {
-            Some(d.as_secs_f64())
+        let mut expires_in = if let Some(at) = call.expires_at {
+            Some(crate::cache::entry::datetime_to_timestamp(at) - crate::cache::entry::now_timestamp())
         } else {
-            store.expires_in.map(|d| d.as_secs_f64())
+            call.expires_in.or(store.expires_in).map(|d| d.as_secs_f64())
         };
 
         if let Some(secs) = expires_in
@@ -469,14 +325,14 @@ impl MergedOptions {
 
 /// Dynamic write options passed into `Store::fetch_with` closures (`ActiveSupport::Cache::WriteOptions`).
 ///
-/// Ensures conflicting `expires_in` and `expires_at` options are never set together.
+/// Setting `expires_in` clears any previous `expires_at` and vice versa.
 #[derive(Clone, Debug, Default)]
 pub struct WriteOptions {
-    pub(crate) version: Option<String>,
-    pub(crate) expires_in: Option<Duration>,
-    pub(crate) expires_at: Option<DateTime>,
-    pub(crate) version_changed: bool,
-    pub(crate) expiry_changed: bool,
+    pub version: Option<String>,
+    pub expires_in: Option<Duration>,
+    pub expires_at: Option<DateTime>,
+    version_changed: bool,
+    expiry_changed: bool,
 }
 
 impl WriteOptions {
@@ -484,17 +340,9 @@ impl WriteOptions {
         Self { version: call.version.clone(), expires_in: call.expires_in, expires_at: call.expires_at, version_changed: false, expiry_changed: false }
     }
 
-    pub fn version(&self) -> Option<&str> {
-        self.version.as_deref()
-    }
-
     pub fn set_version(&mut self, version: impl Into<String>) {
         self.version = Some(version.into());
         self.version_changed = true;
-    }
-
-    pub fn expires_in(&self) -> Option<Duration> {
-        self.expires_in
     }
 
     /// Sets `expires_in` and clears any previous `expires_at`.
@@ -502,10 +350,6 @@ impl WriteOptions {
         self.expires_at = None;
         self.expires_in = Some(ttl);
         self.expiry_changed = true;
-    }
-
-    pub fn expires_at(&self) -> Option<DateTime> {
-        self.expires_at
     }
 
     /// Sets `expires_at` and clears any previous `expires_in`.
@@ -521,7 +365,6 @@ impl WriteOptions {
         }
         if self.expiry_changed {
             call.expires_in = self.expires_in;
-            call.expires_in_secs = None;
             call.expires_at = self.expires_at;
         }
     }

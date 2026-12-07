@@ -30,17 +30,14 @@
 
 pub mod configuration;
 pub mod connections;
-pub mod encryption;
 pub mod entry;
-pub mod execution;
 pub mod expiration;
-pub mod failsafe;
 pub mod maglev_hash;
 pub mod mem_cache_store;
+pub mod pool;
 pub mod redis_cache_store;
 pub mod schema;
 pub mod size;
-pub mod stats;
 pub mod store;
 
 use std::any::Any;
@@ -56,18 +53,16 @@ pub use configuration::{
     ExpiryMethod, SolidCacheConfig, parse_bytes, parse_duration,
 };
 pub use connections::Connections;
-pub use encryption::{LazyEncryptor, ValueEncryptor};
-pub use entry::{ESTIMATED_ENCRYPTION_OVERHEAD, ESTIMATED_ROW_OVERHEAD, MULTI_BATCH_SIZE, byte_size_for, key_hash_for};
+pub use entry::{ESTIMATED_ENCRYPTION_OVERHEAD, ESTIMATED_ROW_OVERHEAD, LazyEncryptor, MULTI_BATCH_SIZE, ValueEncryptor, byte_size_for, key_hash_for};
 pub use expiration::{EXPIRY_MULTIPLIER, ExpiryJob, ExpiryLimits};
-pub use failsafe::{ErrorHandler, default_error_handler, default_store_error_handler, is_transient_db_error, raising_error_handler};
 pub use maglev_hash::{MaglevHash, TABLE_SIZE as MAGLEV_TABLE_SIZE};
 pub use mem_cache_store::{DEFAULT_MEMCACHE_SERVER, MemCacheConfig, MemCacheStore, escape_memcache_key};
+pub use pool::{ErrorHandler, PoolConfig, default_error_handler, default_store_error_handler, is_transient_db_error, raising_error_handler};
 #[cfg(feature = "redis")]
 pub use redis_cache_store::RedisCacheStore;
 pub use redis_cache_store::{DEFAULT_REDIS_URL, RedisCacheConfig, SCAN_BATCH_SIZE};
 pub use size::{ESTIMATES_KEY, Estimate, MovingAverageEstimate, estimated_size};
-pub use stats::{ShardStats, SolidCacheStats};
-pub use store::SolidCacheStore;
+pub use store::{MAX_BACKGROUND_QUEUE, ShardStats, SolidCacheStats, SolidCacheStore};
 
 /// Focused imports for application cache setup (`use nails_cache::prelude::*;`).
 pub mod prelude {

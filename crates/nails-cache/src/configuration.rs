@@ -9,18 +9,16 @@ use std::time::Duration;
 use nails::cache::{CacheError, StoreOptions};
 use nails::db::Config as DbConfig;
 use nails::error::{Error, Result};
+use serde::Deserialize;
 
-use crate::failsafe::{ErrorHandler, default_error_handler};
 use crate::mem_cache_store::MemCacheConfig;
+use crate::pool::{ErrorHandler, default_error_handler};
 use crate::redis_cache_store::RedisCacheConfig;
 
-/// Default expiry batch size (`100`).
 pub const DEFAULT_EXPIRY_BATCH_SIZE: usize = 100;
 /// Default maximum entry age (`2.weeks` = 336 hours).
 pub const DEFAULT_MAX_AGE: Duration = Duration::from_hours(336);
-/// Default maximum key byte length (`1024`).
 pub const DEFAULT_MAX_KEY_BYTESIZE: usize = 1024;
-/// Default sample count for `max_size` estimation (`10_000`).
 pub const DEFAULT_SIZE_ESTIMATE_SAMPLES: usize = 10_000;
 
 /// How background expiry runs (`expiry_method: :thread | :job`).
@@ -42,16 +40,27 @@ pub enum ClearWith {
 /// Target database configuration for `SolidCache::Record`.
 #[derive(Clone, Debug, Default)]
 pub enum ConnectionConfig {
-    /// Uses the application's primary Nails database connection (`Unmanaged`).
     #[default]
     Primary,
-    /// Uses a single named or explicit database (`Single`).
-    Single { name: String, db: DbConfig },
-    /// Uses multiple named database shards routed via Maglev hashing (`Sharded`).
+    Single {
+        name: String,
+        db: DbConfig,
+    },
     Sharded(BTreeMap<String, DbConfig>),
 }
 
 impl ConnectionConfig {
+    pub fn from_shards(shards: BTreeMap<String, DbConfig>) -> Self {
+        match shards.len() {
+            0 => ConnectionConfig::Primary,
+            1 => {
+                let (name, db) = shards.into_iter().next().expect("1 shard");
+                ConnectionConfig::Single { name, db }
+            }
+            _ => ConnectionConfig::Sharded(shards),
+        }
+    }
+
     pub fn is_sharded(&self) -> bool {
         matches!(self, ConnectionConfig::Single { .. } | ConnectionConfig::Sharded(_))
     }
@@ -81,40 +90,24 @@ impl ConnectionConfig {
     }
 }
 
-/// Configuration for [`crate::SolidCacheStore`] (`SolidCache::Configuration` + store options).
+/// Configuration for [`crate::SolidCacheStore`].
 #[derive(Clone)]
 pub struct SolidCacheConfig {
-    /// Base `ActiveSupport::Cache::Store` options (`namespace`, `compress`, `expires_in`, etc.).
     pub store_options: StoreOptions,
-    /// Database connection topology (`Primary`, `Single`, or `Sharded`).
     pub connections: ConnectionConfig,
-    /// Optional subset of shard names to use (matching `shards:` store option).
     pub shards: Option<Vec<String>>,
-    /// Number of samples for `max_size` estimation (default `10_000`).
     pub size_estimate_samples: usize,
-    /// Encrypt stored `solid_cache_entries.value` blobs with AES-256-GCM (default `false`).
     pub encrypt: bool,
-    /// Optional explicit 32-byte encryption key (falls back to `secret_key_base`).
     pub encryption_key: Option<[u8; 32]>,
-    /// Batch size for deleting expired entries (default `100`).
     pub expiry_batch_size: usize,
-    /// Background expiry strategy: `Thread` (default) or `Job`.
     pub expiry_method: ExpiryMethod,
-    /// Queue name when `expiry_method == ExpiryMethod::Job` (default `"default"`).
     pub expiry_queue: String,
-    /// Maximum age of entries in the cache (default `Some(2 weeks)`).
     pub max_age: Option<Duration>,
-    /// Maximum number of entries in the cache (default `None`).
     pub max_entries: Option<i64>,
-    /// Maximum estimated byte size of the cache (default `None`).
     pub max_size: Option<i64>,
-    /// How `clear` empties the table (`Truncate` in dev/prod, `Delete` in test).
     pub clear_with: ClearWith,
-    /// Maximum normalized key size in bytes (default `1024`).
     pub max_key_bytesize: usize,
-    /// Whether to instrument DB queries (default `true`).
     pub active_record_instrumentation: bool,
-    /// Handler called when a transient DB error is caught by `Failsafe`.
     pub error_handler: Option<ErrorHandler>,
 }
 
@@ -185,15 +178,7 @@ impl SolidCacheConfig {
     }
 
     pub fn databases(&mut self, shards: impl IntoIterator<Item = (impl Into<String>, DbConfig)>) -> &mut Self {
-        let map: BTreeMap<String, DbConfig> = shards.into_iter().map(|(k, v)| (k.into(), v)).collect();
-        self.connections = if map.is_empty() {
-            ConnectionConfig::Primary
-        } else if map.len() == 1 {
-            let (name, db) = map.into_iter().next().expect("1 item");
-            ConnectionConfig::Single { name, db }
-        } else {
-            ConnectionConfig::Sharded(map)
-        };
+        self.connections = ConnectionConfig::from_shards(shards.into_iter().map(|(k, v)| (k.into(), v)).collect());
         self
     }
 
@@ -288,12 +273,8 @@ impl SolidCacheConfig {
     }
 
     pub(crate) fn normalized(mut self) -> Self {
-        if self.expiry_batch_size < 1 {
-            self.expiry_batch_size = 1;
-        }
-        if self.size_estimate_samples < 1 {
-            self.size_estimate_samples = 1;
-        }
+        self.expiry_batch_size = self.expiry_batch_size.max(1);
+        self.size_estimate_samples = self.size_estimate_samples.max(1);
         self
     }
 }
@@ -301,23 +282,209 @@ impl SolidCacheConfig {
 /// Parsed environment section from `config/cache.yml` or `config/solid_cache.yml`.
 #[derive(Clone, Debug)]
 pub struct CacheEnvConfig {
-    /// Store adapter name: `"solid_cache"` (default), `"redis"`, `"memcache"`,
-    /// `"memory_store"`, `"null_store"`, or `"file_store"`.
     pub adapter: String,
-    /// Path when `adapter == "file_store"`.
     pub file_path: Option<String>,
-    /// Maximum size in bytes when `adapter == "memory_store"` (`size:`).
     pub memory_size: Option<usize>,
-    /// Maximum prune duration when `adapter == "memory_store"` (`max_prune_time:`).
     pub max_prune_time: Option<Duration>,
     pub solid_cache: SolidCacheConfig,
     pub redis: RedisCacheConfig,
     pub memcache: MemCacheConfig,
 }
 
+// ---------------------------------------------------------------------------
+// Serde YAML schema (`config/cache.yml` / `config/solid_cache.yml`)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RawCacheEnv {
+    #[serde(alias = "store")]
+    adapter: Option<String>,
+    path: Option<String>,
+    size: Option<ScalarVal>,
+    max_prune_time: Option<ScalarVal>,
+    database: Option<String>,
+    databases: Option<OneOrMany>,
+    connects_to: Option<RawConnectsTo>,
+    size_estimate_samples: Option<ScalarVal>,
+    encrypt: Option<bool>,
+    #[serde(flatten)]
+    top_store: RawStoreOptions,
+    store_options: Option<RawStoreOptions>,
+    // Network store fields (Redis / Memcached)
+    #[serde(alias = "url")]
+    urls: Option<OneOrMany>,
+    #[serde(alias = "addresses")]
+    servers: Option<OneOrMany>,
+    host: Option<String>,
+    port: Option<ScalarVal>,
+    db: Option<ScalarVal>,
+    username: Option<String>,
+    password: Option<String>,
+    ssl: Option<bool>,
+    sentinels: Option<Vec<RawSentinel>>,
+    #[serde(alias = "name")]
+    sentinel_service_name: Option<String>,
+    down_retry_delay: Option<ScalarVal>,
+    #[serde(flatten)]
+    pool: RawPoolOptions,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RawStoreOptions {
+    namespace: Option<String>,
+    compress: Option<bool>,
+    compress_threshold: Option<ScalarVal>,
+    #[serde(alias = "expire_in", alias = "expired_in")]
+    expires_in: Option<ScalarVal>,
+    race_condition_ttl: Option<ScalarVal>,
+    skip_nil: Option<bool>,
+    cache_nils: Option<bool>,
+    max_age: Nullable<ScalarVal>,
+    max_entries: Nullable<ScalarVal>,
+    max_size: Nullable<ScalarVal>,
+    expiry_batch_size: Option<ScalarVal>,
+    expiry_method: Option<String>,
+    expiry_queue: Option<String>,
+    clear_with: Option<String>,
+    max_key_bytesize: Option<ScalarVal>,
+    active_record_instrumentation: Option<bool>,
+    shards: Nullable<Vec<String>>,
+    cluster: Option<RawCluster>,
+    clusters: Option<Vec<RawCluster>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RawPoolOptions {
+    pool: Option<RawPoolBlock>,
+    pool_size: Option<ScalarVal>,
+    pool_timeout: Option<ScalarVal>,
+    connect_timeout: Option<ScalarVal>,
+    read_timeout: Option<ScalarVal>,
+    write_timeout: Option<ScalarVal>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RawPoolBlock {
+    size: Option<ScalarVal>,
+    timeout: Option<ScalarVal>,
+}
+
+#[derive(Deserialize)]
+struct RawCluster {
+    shards: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawSentinel {
+    Url(String),
+    Map { host: String, port: Option<ScalarVal>, password: Option<String> },
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RawConnectsTo {
+    shards: Option<BTreeMap<String, RawRoleMap>>,
+    database: Option<RawDbOrRoleMap>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RawRoleMap {
+    writing: Option<String>,
+    reading: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawDbOrRoleMap {
+    Name(String),
+    Roles(RawRoleMap),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum OneOrMany {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl OneOrMany {
+    fn into_vec(self) -> Vec<String> {
+        match self {
+            OneOrMany::One(s) if !s.is_empty() => vec![s],
+            OneOrMany::One(_) => Vec::new(),
+            OneOrMany::Many(v) => v.into_iter().filter(|s| !s.is_empty()).collect(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ScalarVal {
+    Int(i64),
+    Float(f64),
+    Str(String),
+}
+
+impl ScalarVal {
+    fn as_usize(&self) -> Option<usize> {
+        match self {
+            ScalarVal::Int(n) => usize::try_from(*n).ok(),
+            ScalarVal::Float(_) => None,
+            ScalarVal::Str(s) => s.trim().parse().ok(),
+        }
+    }
+
+    fn as_i64(&self) -> Option<i64> {
+        match self {
+            ScalarVal::Int(n) => Some(*n),
+            ScalarVal::Float(_) => None,
+            ScalarVal::Str(s) => s.trim().parse().ok(),
+        }
+    }
+
+    fn as_duration(&self) -> Option<Duration> {
+        match self {
+            ScalarVal::Int(n) => (*n >= 0).then(|| Duration::from_secs(*n as u64)),
+            ScalarVal::Float(f) => (*f >= 0.0 && f.is_finite()).then(|| Duration::from_secs_f64(*f)),
+            ScalarVal::Str(s) => parse_duration(s),
+        }
+    }
+
+    fn as_bytes(&self) -> Option<i64> {
+        match self {
+            ScalarVal::Int(n) => (*n >= 0).then_some(*n),
+            ScalarVal::Float(_) => None,
+            ScalarVal::Str(s) => parse_bytes(s),
+        }
+    }
+}
+
+/// Distinguishes an omitted YAML field (`Unset`) from an explicit `null` (`Null`).
+#[derive(Default)]
+enum Nullable<T> {
+    #[default]
+    Unset,
+    Null,
+    Set(T),
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Nullable<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        Ok(match Option::<T>::deserialize(deserializer)? {
+            Some(v) => Nullable::Set(v),
+            None => Nullable::Null,
+        })
+    }
+}
+
 impl CacheEnvConfig {
-    /// Looks up `SOLID_CACHE_CONFIG`, then `config/cache.yml`, then `config/solid_cache.yml`
-    /// (exact same search order as `SolidCache::Engine`).
+    /// Looks up `SOLID_CACHE_CONFIG`, then `config/cache.yml`, then `config/solid_cache.yml`.
     pub fn load_file_with_base(root: &Path, env: &str, base: SolidCacheConfig) -> Result<Option<Self>> {
         let candidate = if let Ok(explicit) = std::env::var("SOLID_CACHE_CONFIG")
             && !explicit.is_empty()
@@ -350,342 +517,260 @@ impl CacheEnvConfig {
             return Ok(None);
         }
 
-        let adapter = section.get("adapter").or_else(|| section.get("store")).and_then(serde_yaml::Value::as_str).unwrap_or("solid_cache").to_string();
-        let file_path = section.get("path").and_then(serde_yaml::Value::as_str).map(str::to_string);
-        let memory_size = section.get("size").and_then(parse_yaml_bytes).map(|n| n as usize);
-        let max_prune_time = section.get("max_prune_time").and_then(parse_yaml_duration);
+        let mut raw: RawCacheEnv = serde_yaml::from_value(section.clone()).map_err(|e| e.to_string())?;
+        let adapter = raw.adapter.take().unwrap_or_else(|| "solid_cache".into());
+        let is_solid = matches!(adapter.as_str(), "solid_cache" | "solid_cache_store");
 
         let mut cfg = base;
         if env == "test" {
             cfg.clear_with = ClearWith::Delete;
         }
 
-        let is_solid = matches!(adapter.as_str(), "solid_cache" | "solid_cache_store");
         if is_solid {
-            // Enforce mutual exclusivity of `database`, `databases`, and `connects_to`
-            // (matching `SolidCache::Configuration#set_connects_to`).
-            let has_database = section.get("database").is_some_and(|v| !v.is_null());
-            let has_databases = section.get("databases").is_some_and(|v| !v.is_null());
-            let has_connects_to = section.get("connects_to").is_some_and(|v| !v.is_null());
-            let conn_specs = usize::from(has_database) + usize::from(has_databases) + usize::from(has_connects_to);
-            if conn_specs > 1 {
+            let specs = usize::from(raw.database.is_some()) + usize::from(raw.databases.is_some()) + usize::from(raw.connects_to.is_some());
+            if specs > 1 {
                 return Err("You can only specify one of :database, :databases, or :connects_to".into());
             }
-
-            if has_database && let Some(db_val) = section.get("database").and_then(serde_yaml::Value::as_str) {
-                let db_cfg = resolve_db_reference(root, env, db_val)?;
-                cfg.connections = ConnectionConfig::Single { name: db_val.to_string(), db: db_cfg };
-            } else if has_databases && let Some(dbs_val) = section.get("databases") {
-                let db_names: Vec<&str> = if let Some(s) = dbs_val.as_str() {
-                    vec![s]
-                } else if let Some(seq) = dbs_val.as_sequence() {
-                    seq.iter().filter_map(serde_yaml::Value::as_str).collect()
-                } else {
-                    Vec::new()
-                };
+            if let Some(name) = raw.database.take() {
+                cfg.connections = ConnectionConfig::Single { db: resolve_db_reference(root, env, &name)?, name };
+            } else if let Some(dbs) = raw.databases.take() {
                 let mut shards = BTreeMap::new();
-                for name in db_names {
-                    let db_cfg = resolve_db_reference(root, env, name)?;
-                    shards.insert(name.to_string(), db_cfg);
+                for name in dbs.into_vec() {
+                    shards.insert(name.clone(), resolve_db_reference(root, env, &name)?);
                 }
-                cfg.connections = if shards.is_empty() {
-                    ConnectionConfig::Primary
-                } else if shards.len() == 1 {
-                    let (name, db) = shards.into_iter().next().expect("1 shard");
-                    ConnectionConfig::Single { name, db }
-                } else {
-                    ConnectionConfig::Sharded(shards)
-                };
-            } else if has_connects_to && let Some(ct) = section.get("connects_to") {
-                cfg.connections = parse_connects_to(root, env, ct)?;
+                cfg.connections = ConnectionConfig::from_shards(shards);
+            } else if let Some(ct) = raw.connects_to.take() {
+                cfg.connections = resolve_connects_to(root, env, ct)?;
             }
         }
 
-        if let Some(v) = section.get("size_estimate_samples").and_then(yaml_as_usize) {
-            cfg.size_estimate_samples(v);
+        if let Some(samples) = raw.size_estimate_samples.as_ref().and_then(ScalarVal::as_usize) {
+            cfg.size_estimate_samples(samples);
         }
-        if let Some(v) = section.get("encrypt").and_then(serde_yaml::Value::as_bool) {
-            cfg.encrypt = v;
-        }
-
-        // Apply `store_options` (and also accept top-level store options for convenience).
-        apply_store_options(&mut cfg, section)?;
-        if let Some(so) = section.get("store_options")
-            && !so.is_null()
-        {
-            apply_store_options(&mut cfg, so)?;
+        if let Some(enc) = raw.encrypt {
+            cfg.encrypt = enc;
         }
 
-        let mut base_store_opts = cfg.store_options.clone();
-        if !is_solid && base_store_opts.max_key_size.is_none() {
-            base_store_opts.max_key_size = Some(nails::cache::MAX_KEY_SIZE);
+        std::mem::take(&mut raw.top_store).apply_to(&mut cfg)?;
+        if let Some(nested) = raw.store_options.take() {
+            nested.apply_to(&mut cfg)?;
         }
 
-        let redis = parse_redis_config(section, base_store_opts.clone());
-        let memcache = parse_memcache_config(section, base_store_opts);
+        let mut net_store_opts = cfg.store_options.clone();
+        if !is_solid && net_store_opts.max_key_size.is_none() {
+            net_store_opts.max_key_size = Some(nails::cache::MAX_KEY_SIZE);
+        }
 
-        Ok(Some(Self { adapter, file_path, memory_size, max_prune_time, solid_cache: cfg.normalized(), redis, memcache }))
+        let pool_cfg = raw.pool.to_pool_config();
+        let redis = build_redis_config(&raw, net_store_opts.clone(), &pool_cfg);
+        let memcache = build_memcache_config(&raw, net_store_opts, &pool_cfg);
+
+        Ok(Some(Self {
+            adapter,
+            file_path: raw.path,
+            memory_size: raw.size.and_then(|v| v.as_bytes()).map(|n| n as usize),
+            max_prune_time: raw.max_prune_time.and_then(|v| v.as_duration()),
+            solid_cache: cfg.normalized(),
+            redis,
+            memcache,
+        }))
     }
 }
 
-fn apply_store_options(cfg: &mut SolidCacheConfig, mapping: &serde_yaml::Value) -> std::result::Result<(), String> {
-    if let Some(v) = mapping.get("namespace").and_then(serde_yaml::Value::as_str)
-        && !v.is_empty()
-    {
-        cfg.store_options = cfg.store_options.clone().namespace(v.to_string());
-    }
-    if let Some(v) = mapping.get("compress").and_then(serde_yaml::Value::as_bool) {
-        cfg.store_options.compress = v;
-    }
-    if let Some(v) = mapping.get("compress_threshold")
-        && let Some(bytes) = parse_yaml_bytes(v)
-    {
-        cfg.store_options.compress_threshold = bytes as usize;
-    }
-    if let Some(v) = mapping.get("expires_in").or_else(|| mapping.get("expire_in")).or_else(|| mapping.get("expired_in"))
-        && let Some(d) = parse_yaml_duration(v)
-    {
-        cfg.store_options.expires_in = Some(d);
-    }
-    if let Some(v) = mapping.get("race_condition_ttl")
-        && let Some(d) = parse_yaml_duration(v)
-    {
-        cfg.store_options.race_condition_ttl = Some(d);
-    }
-    if let Some(v) = mapping.get("skip_nil").and_then(serde_yaml::Value::as_bool) {
-        cfg.store_options.skip_nil = v;
-    } else if let Some(v) = mapping.get("cache_nils").and_then(serde_yaml::Value::as_bool) {
-        cfg.store_options.skip_nil = !v;
-    }
-    if let Some(v) = mapping.get("max_age") {
-        if v.is_null() {
-            cfg.max_age = None;
-        } else if let Some(d) = parse_yaml_duration(v) {
-            cfg.max_age = Some(d);
+impl RawStoreOptions {
+    fn apply_to(self, cfg: &mut SolidCacheConfig) -> std::result::Result<(), String> {
+        if let Some(ns) = self.namespace.filter(|s| !s.is_empty()) {
+            cfg.store_options = cfg.store_options.clone().namespace(ns);
         }
-    }
-    if let Some(v) = mapping.get("max_entries") {
-        if v.is_null() {
-            cfg.max_entries = None;
-        } else if let Some(n) = yaml_as_i64(v) {
-            cfg.max_entries = Some(n);
+        if let Some(v) = self.compress {
+            cfg.store_options.compress = v;
         }
-    }
-    if let Some(v) = mapping.get("max_size") {
-        if v.is_null() {
-            cfg.max_size = None;
-        } else if let Some(bytes) = parse_yaml_bytes(v) {
-            cfg.max_size = Some(bytes);
+        if let Some(bytes) = self.compress_threshold.and_then(|v| v.as_bytes()) {
+            cfg.store_options.compress_threshold = bytes as usize;
         }
-    }
-    if let Some(v) = mapping.get("expiry_batch_size").and_then(yaml_as_usize) {
-        cfg.expiry_batch_size(v);
-    }
-    if let Some(v) = mapping.get("expiry_method").and_then(serde_yaml::Value::as_str) {
-        cfg.expiry_method = match v {
-            "thread" => ExpiryMethod::Thread,
-            "job" => ExpiryMethod::Job,
-            other => return Err(format!("Expiry method must be one of `thread` or `job` (got {other:?})")),
-        };
-    }
-    if let Some(v) = mapping.get("expiry_queue").and_then(serde_yaml::Value::as_str) {
-        cfg.expiry_queue = v.to_string();
-    }
-    if let Some(v) = mapping.get("clear_with").and_then(serde_yaml::Value::as_str) {
-        cfg.clear_with = match v {
-            "truncate" => ClearWith::Truncate,
-            "delete" => ClearWith::Delete,
-            other => return Err(format!("`clear_with` must be either `truncate` or `delete` (got {other:?})")),
-        };
-    }
-    if let Some(v) = mapping.get("max_key_bytesize").and_then(yaml_as_usize) {
-        cfg.max_key_bytesize = v;
-    }
-    if let Some(v) = mapping.get("active_record_instrumentation").and_then(serde_yaml::Value::as_bool) {
-        cfg.active_record_instrumentation = v;
-    }
-    if let Some(v) = mapping.get("shards") {
-        if v.is_null() {
-            cfg.shards = None;
-        } else if let Some(seq) = v.as_sequence() {
-            cfg.shards = Some(seq.iter().filter_map(|i| i.as_str().map(str::to_string)).collect());
-        } else {
-            return Err("`shards` should be an array or null".into());
+        if let Some(d) = self.expires_in.and_then(|v| v.as_duration()) {
+            cfg.store_options.expires_in = Some(d);
         }
-    } else if let Some(cluster) = mapping.get("cluster")
-        && let Some(seq) = cluster.get("shards").and_then(serde_yaml::Value::as_sequence)
-    {
-        cfg.shards = Some(seq.iter().filter_map(|i| i.as_str().map(str::to_string)).collect());
-    } else if let Some(clusters) = mapping.get("clusters").and_then(serde_yaml::Value::as_sequence) {
-        if clusters.len() > 1 {
-            return Err("Multiple clusters are no longer supported".into());
+        if let Some(d) = self.race_condition_ttl.and_then(|v| v.as_duration()) {
+            cfg.store_options.race_condition_ttl = Some(d);
         }
-        if let Some(first) = clusters.first()
-            && let Some(seq) = first.get("shards").and_then(serde_yaml::Value::as_sequence)
-        {
-            cfg.shards = Some(seq.iter().filter_map(|i| i.as_str().map(str::to_string)).collect());
+        if let Some(skip) = self.skip_nil {
+            cfg.store_options.skip_nil = skip;
+        } else if let Some(cache_nils) = self.cache_nils {
+            cfg.store_options.skip_nil = !cache_nils;
         }
+        match self.max_age {
+            Nullable::Unset => {}
+            Nullable::Null => cfg.max_age = None,
+            Nullable::Set(s) => cfg.max_age = s.as_duration(),
+        }
+        match self.max_entries {
+            Nullable::Unset => {}
+            Nullable::Null => cfg.max_entries = None,
+            Nullable::Set(s) => cfg.max_entries = s.as_i64(),
+        }
+        match self.max_size {
+            Nullable::Unset => {}
+            Nullable::Null => cfg.max_size = None,
+            Nullable::Set(s) => cfg.max_size = s.as_bytes(),
+        }
+        if let Some(b) = self.expiry_batch_size.and_then(|v| v.as_usize()) {
+            cfg.expiry_batch_size(b);
+        }
+        if let Some(method) = self.expiry_method {
+            cfg.expiry_method = match method.as_str() {
+                "thread" => ExpiryMethod::Thread,
+                "job" => ExpiryMethod::Job,
+                other => return Err(format!("Expiry method must be one of `thread` or `job` (got {other:?})")),
+            };
+        }
+        if let Some(q) = self.expiry_queue {
+            cfg.expiry_queue = q;
+        }
+        if let Some(clear) = self.clear_with {
+            cfg.clear_with = match clear.as_str() {
+                "truncate" => ClearWith::Truncate,
+                "delete" => ClearWith::Delete,
+                other => return Err(format!("`clear_with` must be either `truncate` or `delete` (got {other:?})")),
+            };
+        }
+        if let Some(max_k) = self.max_key_bytesize.and_then(|v| v.as_usize()) {
+            cfg.max_key_bytesize = max_k;
+        }
+        if let Some(inst) = self.active_record_instrumentation {
+            cfg.active_record_instrumentation = inst;
+        }
+        match self.shards {
+            Nullable::Null => cfg.shards = None,
+            Nullable::Set(s) => cfg.shards = Some(s),
+            Nullable::Unset => {
+                if let Some(cluster) = self.cluster {
+                    if let Some(s) = cluster.shards {
+                        cfg.shards = Some(s);
+                    }
+                } else if let Some(clusters) = self.clusters {
+                    if clusters.len() > 1 {
+                        return Err("Multiple clusters are no longer supported".into());
+                    }
+                    if let Some(first) = clusters.into_iter().next()
+                        && let Some(s) = first.shards
+                    {
+                        cfg.shards = Some(s);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
-    Ok(())
 }
 
-fn parse_redis_config(section: &serde_yaml::Value, store_options: StoreOptions) -> RedisCacheConfig {
+impl RawPoolOptions {
+    fn to_pool_config(&self) -> crate::pool::PoolConfig {
+        let mut pool = crate::pool::PoolConfig::default();
+        if let Some(sz) = self.pool_size.as_ref().or(self.pool.as_ref().and_then(|p| p.size.as_ref())).and_then(ScalarVal::as_usize) {
+            pool.pool_size = sz.max(1);
+        }
+        if let Some(t) = self.pool_timeout.as_ref().or(self.pool.as_ref().and_then(|p| p.timeout.as_ref())).and_then(ScalarVal::as_duration) {
+            pool.pool_timeout = t;
+        }
+        if let Some(t) = self.connect_timeout.as_ref().and_then(ScalarVal::as_duration) {
+            pool.connect_timeout = t;
+        }
+        if let Some(t) = self.read_timeout.as_ref().and_then(ScalarVal::as_duration) {
+            pool.read_timeout = t;
+        }
+        if let Some(t) = self.write_timeout.as_ref().and_then(ScalarVal::as_duration) {
+            pool.write_timeout = t;
+        }
+        pool
+    }
+}
+
+fn build_redis_config(raw: &RawCacheEnv, store_options: StoreOptions, pool: &crate::pool::PoolConfig) -> RedisCacheConfig {
     let mut cfg = RedisCacheConfig { store_options, ..RedisCacheConfig::default() };
+    cfg.apply_pool(pool);
 
-    if let Some(urls) = section.get("urls").or_else(|| section.get("url")) {
-        if let Some(s) = urls.as_str()
-            && !s.is_empty()
-        {
-            cfg.urls = vec![s.to_string()];
-        } else if let Some(seq) = urls.as_sequence() {
-            cfg.urls = seq.iter().filter_map(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_string)).collect();
-        }
-    } else {
-        let host = section.get("host").and_then(serde_yaml::Value::as_str);
-        let port = section.get("port").and_then(yaml_as_usize);
-        let db = section.get("db").and_then(yaml_as_usize);
-        let username = section.get("username").and_then(serde_yaml::Value::as_str);
-        let password = section.get("password").and_then(serde_yaml::Value::as_str);
-        let ssl = section.get("ssl").and_then(serde_yaml::Value::as_bool).unwrap_or(false);
-        if host.is_some() || port.is_some() || db.is_some() || username.is_some() || password.is_some() || ssl {
-            let scheme = if ssl { "rediss" } else { "redis" };
-            let h = host.unwrap_or("127.0.0.1");
-            let p = port.unwrap_or(6379) as u16;
-            let d = db.unwrap_or(0);
-            if let Ok(mut parsed) = url::Url::parse(&format!("{scheme}://{h}:{p}/{d}")) {
-                if let Some(u) = username {
-                    let _ = parsed.set_username(u);
-                }
-                if let Some(pw) = password {
-                    let _ = parsed.set_password(Some(pw));
-                }
-                cfg.urls = vec![parsed.into()];
+    if let Some(urls) = &raw.urls {
+        cfg.urls = match urls {
+            OneOrMany::One(s) if !s.is_empty() => vec![s.clone()],
+            OneOrMany::One(_) => Vec::new(),
+            OneOrMany::Many(v) => v.iter().filter(|s| !s.is_empty()).cloned().collect(),
+        };
+    } else if raw.host.is_some() || raw.port.is_some() || raw.db.is_some() || raw.username.is_some() || raw.password.is_some() || raw.ssl.unwrap_or(false) {
+        let scheme = if raw.ssl.unwrap_or(false) { "rediss" } else { "redis" };
+        let host = raw.host.as_deref().unwrap_or("127.0.0.1");
+        let port = raw.port.as_ref().and_then(ScalarVal::as_usize).unwrap_or(6379) as u16;
+        let db = raw.db.as_ref().and_then(ScalarVal::as_usize).unwrap_or(0);
+        if let Ok(mut parsed) = url::Url::parse(&format!("{scheme}://{host}:{port}/{db}")) {
+            if let Some(u) = &raw.username {
+                let _ = parsed.set_username(u);
             }
+            if let Some(pw) = &raw.password {
+                let _ = parsed.set_password(Some(pw));
+            }
+            cfg.urls = vec![parsed.into()];
         }
     }
 
-    if let Some(sentinels) = section.get("sentinels").and_then(serde_yaml::Value::as_sequence) {
-        cfg.sentinels = sentinels.iter().filter_map(parse_sentinel_entry).collect();
+    if let Some(sentinels) = &raw.sentinels {
+        cfg.sentinels = sentinels
+            .iter()
+            .filter_map(|entry| match entry {
+                RawSentinel::Url(s) => Some(if s.contains("://") { s.clone() } else { format!("redis://{s}") }),
+                RawSentinel::Map { host, port, password } => {
+                    let p = port.as_ref().and_then(ScalarVal::as_usize).unwrap_or(26379) as u16;
+                    let mut parsed = url::Url::parse(&format!("redis://{host}:{p}")).ok()?;
+                    if let Some(pw) = password {
+                        let _ = parsed.set_password(Some(pw));
+                    }
+                    Some(parsed.into())
+                }
+            })
+            .collect();
     }
-    cfg.sentinel_service_name =
-        section.get("sentinel_service_name").or_else(|| section.get("name")).and_then(serde_yaml::Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
-
-    if let Some(pool) = section.get("pool") {
-        if let Some(sz) = pool.get("size").and_then(yaml_as_usize) {
-            cfg.pool_size(sz);
-        }
-        if let Some(t) = pool.get("timeout").and_then(parse_yaml_duration) {
-            cfg.pool_timeout(t);
-        }
-    }
-    if let Some(sz) = section.get("pool_size").and_then(yaml_as_usize) {
-        cfg.pool_size(sz);
-    }
-    if let Some(t) = section.get("pool_timeout").and_then(parse_yaml_duration) {
-        cfg.pool_timeout(t);
-    }
-    if let Some(t) = section.get("connect_timeout").and_then(parse_yaml_duration) {
-        cfg.connect_timeout(t);
-    }
-    if let Some(t) = section.get("read_timeout").and_then(parse_yaml_duration) {
-        cfg.read_timeout(t);
-    }
-    if let Some(t) = section.get("write_timeout").and_then(parse_yaml_duration) {
-        cfg.write_timeout(t);
-    }
+    cfg.sentinel_service_name = raw.sentinel_service_name.as_deref().filter(|s| !s.is_empty()).map(str::to_string);
     cfg
 }
 
-fn parse_sentinel_entry(v: &serde_yaml::Value) -> Option<String> {
-    if let Some(s) = v.as_str() {
-        return Some(if s.contains("://") { s.to_string() } else { format!("redis://{s}") });
-    }
-    let host = v.get("host").and_then(serde_yaml::Value::as_str)?;
-    let port = v.get("port").and_then(yaml_as_usize).unwrap_or(26379) as u16;
-    let mut parsed = url::Url::parse(&format!("redis://{host}:{port}")).ok()?;
-    if let Some(pw) = v.get("password").and_then(serde_yaml::Value::as_str) {
-        let _ = parsed.set_password(Some(pw));
-    }
-    Some(parsed.into())
-}
-
-fn parse_memcache_config(section: &serde_yaml::Value, store_options: StoreOptions) -> MemCacheConfig {
+fn build_memcache_config(raw: &RawCacheEnv, store_options: StoreOptions, pool: &crate::pool::PoolConfig) -> MemCacheConfig {
     let mut cfg = MemCacheConfig { store_options, ..MemCacheConfig::default() };
+    cfg.apply_pool(pool);
 
-    if let Some(servers) = section.get("servers").or_else(|| section.get("addresses")).or_else(|| section.get("url")) {
-        if let Some(s) = servers.as_str()
-            && !s.is_empty()
-        {
-            cfg.servers = s.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
-        } else if let Some(seq) = servers.as_sequence() {
-            cfg.servers = seq.iter().filter_map(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_string)).collect();
-        }
+    if let Some(servers) = raw.servers.as_ref().or(raw.urls.as_ref()) {
+        cfg.servers = match servers {
+            OneOrMany::One(s) => s.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect(),
+            OneOrMany::Many(v) => v.iter().filter(|s| !s.is_empty()).cloned().collect(),
+        };
     }
-    if let Some(u) = section.get("username").and_then(serde_yaml::Value::as_str) {
-        cfg.username = Some(u.to_string());
-    }
-    if let Some(p) = section.get("password").and_then(serde_yaml::Value::as_str) {
-        cfg.password = Some(p.to_string());
-    }
-    if let Some(pool) = section.get("pool") {
-        if let Some(sz) = pool.get("size").and_then(yaml_as_usize) {
-            cfg.pool_size(sz);
-        }
-        if let Some(t) = pool.get("timeout").and_then(parse_yaml_duration) {
-            cfg.pool_timeout(t);
-        }
-    }
-    if let Some(sz) = section.get("pool_size").and_then(yaml_as_usize) {
-        cfg.pool_size(sz);
-    }
-    if let Some(t) = section.get("pool_timeout").and_then(parse_yaml_duration) {
-        cfg.pool_timeout(t);
-    }
-    if let Some(t) = section.get("connect_timeout").and_then(parse_yaml_duration) {
-        cfg.connect_timeout(t);
-    }
-    if let Some(t) = section.get("read_timeout").and_then(parse_yaml_duration) {
-        cfg.read_timeout(t);
-    }
-    if let Some(t) = section.get("write_timeout").and_then(parse_yaml_duration) {
-        cfg.write_timeout(t);
-    }
-    if let Some(t) = section.get("down_retry_delay").and_then(parse_yaml_duration) {
+    cfg.username.clone_from(&raw.username);
+    cfg.password.clone_from(&raw.password);
+    if let Some(t) = raw.down_retry_delay.as_ref().and_then(ScalarVal::as_duration) {
         cfg.down_retry_delay(t);
     }
     cfg
 }
 
-fn parse_connects_to(root: &Path, env: &str, ct: &serde_yaml::Value) -> std::result::Result<ConnectionConfig, String> {
-    if let Some(shards_map) = ct.get("shards").and_then(serde_yaml::Value::as_mapping) {
+fn resolve_connects_to(root: &Path, env: &str, ct: RawConnectsTo) -> std::result::Result<ConnectionConfig, String> {
+    if let Some(shards_map) = ct.shards {
         let mut shards = BTreeMap::new();
-        for (k, v) in shards_map {
-            let Some(shard_name) = k.as_str() else { continue };
-            let db_name = v.get("writing").or_else(|| v.get("reading")).and_then(serde_yaml::Value::as_str).unwrap_or(shard_name);
-            let db_cfg = resolve_db_reference(root, env, db_name)?;
-            shards.insert(shard_name.to_string(), db_cfg);
+        for (shard_name, roles) in shards_map {
+            let db_name = roles.writing.or(roles.reading).unwrap_or_else(|| shard_name.clone());
+            shards.insert(shard_name, resolve_db_reference(root, env, &db_name)?);
         }
-        return Ok(if shards.is_empty() {
-            ConnectionConfig::Primary
-        } else if shards.len() == 1 {
-            let (name, db) = shards.into_iter().next().expect("1 shard");
-            ConnectionConfig::Single { name, db }
-        } else {
-            ConnectionConfig::Sharded(shards)
-        });
+        return Ok(ConnectionConfig::from_shards(shards));
     }
-    if let Some(db) = ct.get("database") {
-        let db_name = if let Some(s) = db.as_str() { Some(s) } else { db.get("writing").or_else(|| db.get("reading")).and_then(serde_yaml::Value::as_str) };
-        if let Some(name) = db_name {
-            let db_cfg = resolve_db_reference(root, env, name)?;
-            return Ok(ConnectionConfig::Single { name: name.to_string(), db: db_cfg });
+    if let Some(db) = ct.database {
+        let name = match db {
+            RawDbOrRoleMap::Name(s) => Some(s),
+            RawDbOrRoleMap::Roles(r) => r.writing.or(r.reading),
+        };
+        if let Some(name) = name {
+            return Ok(ConnectionConfig::Single { db: resolve_db_reference(root, env, &name)?, name });
         }
     }
     Ok(ConnectionConfig::Primary)
 }
 
-/// Resolves a database name (e.g. `cache`, `cache_shard1`) from `config/database.yml`,
-/// or treats a URL / `.sqlite3` path / `:memory:` directly as a `DbConfig`.
 fn resolve_db_reference(root: &Path, env: &str, name: &str) -> std::result::Result<DbConfig, String> {
     if name.starts_with("postgres://") || name.starts_with("postgresql://") || name.starts_with("sqlite3:") || name.starts_with("sqlite:") {
         return DbConfig::from_url(root, name).map_err(|e| e.to_string());
@@ -699,7 +784,6 @@ fn resolve_db_reference(root: &Path, env: &str, name: &str) -> std::result::Resu
     if name.contains('/') || name.ends_with(".sqlite3") || name.ends_with(".db") {
         return Ok(DbConfig::Sqlite(root.join(name)));
     }
-    // Fall back to primary database if no named section exists in database.yml.
     DbConfig::load_file(root, env).map_err(|e| e.to_string())
 }
 
@@ -720,43 +804,13 @@ fn load_named_database(root: &Path, env: &str, name: &str) -> std::result::Resul
     DbConfig::from_yaml(root, &serialized, env).map(Some)
 }
 
-fn yaml_as_usize(v: &serde_yaml::Value) -> Option<usize> {
-    match v {
-        serde_yaml::Value::Number(n) => n.as_u64().and_then(|x| usize::try_from(x).ok()),
-        serde_yaml::Value::String(s) => s.trim().parse().ok(),
-        _ => None,
-    }
-}
-
-fn yaml_as_i64(v: &serde_yaml::Value) -> Option<i64> {
-    match v {
-        serde_yaml::Value::Number(n) => n.as_i64(),
-        serde_yaml::Value::String(s) => s.trim().parse().ok(),
-        _ => None,
-    }
-}
-
-fn parse_yaml_duration(v: &serde_yaml::Value) -> Option<Duration> {
-    match v {
-        serde_yaml::Value::Number(n) => {
-            let secs = n.as_f64()?;
-            if secs.is_sign_negative() || !secs.is_finite() { None } else { Some(Duration::from_secs_f64(secs)) }
-        }
-        serde_yaml::Value::String(s) => parse_duration(s),
-        _ => None,
-    }
-}
-
-/// Parses a Rails-style duration string (`"2.weeks"`, `"60.days"`, `"1.hour"`, `"3600"`).
+/// Parses Rails-style duration strings (`"2.weeks"`, `"60 days"`, `"1.hour"`, `"3600"`).
 pub fn parse_duration(raw: &str) -> Option<Duration> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
     if let Ok(secs) = trimmed.parse::<f64>() {
         return (secs >= 0.0 && secs.is_finite()).then(|| Duration::from_secs_f64(secs));
     }
-    let (amount_str, unit) = trimmed.rsplit_once('.')?;
+    let (amount_str, unit) = trimmed.rsplit_once(['.', ' '])?;
     let amount: f64 = amount_str.trim().parse().ok()?;
     if amount < 0.0 || !amount.is_finite() {
         return None;
@@ -773,24 +827,13 @@ pub fn parse_duration(raw: &str) -> Option<Duration> {
     Some(Duration::from_secs_f64(amount * multiplier))
 }
 
-fn parse_yaml_bytes(v: &serde_yaml::Value) -> Option<i64> {
-    match v {
-        serde_yaml::Value::Number(n) => n.as_i64(),
-        serde_yaml::Value::String(s) => parse_bytes(s),
-        _ => None,
-    }
-}
-
-/// Parses Rails-style byte sizes (`"256.megabytes"`, `"1.gigabyte"`, `"1024"`, `"64.kilobytes"`).
+/// Parses Rails-style byte sizes (`"256.megabytes"`, `"1 gigabyte"`, `"1024"`, `"64.kilobytes"`).
 pub fn parse_bytes(raw: &str) -> Option<i64> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
     if let Ok(n) = trimmed.parse::<i64>() {
         return (n >= 0).then_some(n);
     }
-    let (amount_str, unit) = trimmed.rsplit_once('.')?;
+    let (amount_str, unit) = trimmed.rsplit_once(['.', ' '])?;
     let amount: f64 = amount_str.trim().parse().ok()?;
     if amount < 0.0 || !amount.is_finite() {
         return None;
@@ -813,11 +856,11 @@ mod tests {
     #[test]
     fn parses_durations_and_byte_sizes() {
         assert_eq!(parse_duration("2.weeks"), Some(Duration::from_hours(336)));
-        assert_eq!(parse_duration("60.days"), Some(Duration::from_hours(1440)));
+        assert_eq!(parse_duration("60 days"), Some(Duration::from_hours(1440)));
         assert_eq!(parse_duration("3600"), Some(Duration::from_secs(3600)));
 
         assert_eq!(parse_bytes("256.megabytes"), Some(256 * 1024 * 1024));
-        assert_eq!(parse_bytes("2.gigabytes"), Some(2 * 1024 * 1024 * 1024));
+        assert_eq!(parse_bytes("2 gigabytes"), Some(2 * 1024 * 1024 * 1024));
         assert_eq!(parse_bytes("1.kilobyte"), Some(1024));
         assert_eq!(parse_bytes("4096"), Some(4096));
     }
