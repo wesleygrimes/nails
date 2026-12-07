@@ -11,6 +11,8 @@ use nails::db::Config as DbConfig;
 use nails::error::{Error, Result};
 
 use crate::failsafe::{ErrorHandler, default_error_handler};
+use crate::mem_cache_store::MemCacheConfig;
+use crate::redis_cache_store::RedisCacheConfig;
 
 /// Default expiry batch size (`100`).
 pub const DEFAULT_EXPIRY_BATCH_SIZE: usize = 100;
@@ -139,8 +141,10 @@ impl fmt::Debug for SolidCacheConfig {
 
 impl Default for SolidCacheConfig {
     fn default() -> Self {
+        // Solid Cache enforces `max_key_bytesize` (1024) rather than base `Store::MAX_KEY_SIZE` (250).
+        let store_options = StoreOptions { max_key_size: None, ..StoreOptions::default() };
         Self {
-            store_options: StoreOptions::default(),
+            store_options,
             connections: ConnectionConfig::Primary,
             shards: None,
             size_estimate_samples: DEFAULT_SIZE_ESTIMATE_SAMPLES,
@@ -297,11 +301,18 @@ impl SolidCacheConfig {
 /// Parsed environment section from `config/cache.yml` or `config/solid_cache.yml`.
 #[derive(Clone, Debug)]
 pub struct CacheEnvConfig {
-    /// Store adapter name: `"solid_cache"` (default), `"memory_store"`, `"null_store"`, or `"file_store"`.
+    /// Store adapter name: `"solid_cache"` (default), `"redis"`, `"memcache"`,
+    /// `"memory_store"`, `"null_store"`, or `"file_store"`.
     pub adapter: String,
     /// Path when `adapter == "file_store"`.
     pub file_path: Option<String>,
+    /// Maximum size in bytes when `adapter == "memory_store"` (`size:`).
+    pub memory_size: Option<usize>,
+    /// Maximum prune duration when `adapter == "memory_store"` (`max_prune_time:`).
+    pub max_prune_time: Option<Duration>,
     pub solid_cache: SolidCacheConfig,
+    pub redis: RedisCacheConfig,
+    pub memcache: MemCacheConfig,
 }
 
 impl CacheEnvConfig {
@@ -341,42 +352,53 @@ impl CacheEnvConfig {
 
         let adapter = section.get("adapter").or_else(|| section.get("store")).and_then(serde_yaml::Value::as_str).unwrap_or("solid_cache").to_string();
         let file_path = section.get("path").and_then(serde_yaml::Value::as_str).map(str::to_string);
+        let memory_size = section.get("size").and_then(parse_yaml_bytes).map(|n| n as usize);
+        let max_prune_time = section.get("max_prune_time").and_then(parse_yaml_duration);
 
         let mut cfg = base;
         if env == "test" {
             cfg.clear_with = ClearWith::Delete;
         }
 
-        // Enforce mutual exclusivity of `database`, `databases`, and `connects_to`
-        // (matching `SolidCache::Configuration#set_connects_to`).
-        let has_database = section.get("database").is_some_and(|v| !v.is_null());
-        let has_databases = section.get("databases").is_some_and(|v| !v.is_null());
-        let has_connects_to = section.get("connects_to").is_some_and(|v| !v.is_null());
-        let conn_specs = usize::from(has_database) + usize::from(has_databases) + usize::from(has_connects_to);
-        if conn_specs > 1 {
-            return Err("You can only specify one of :database, :databases, or :connects_to".into());
-        }
-
-        if has_database && let Some(db_val) = section.get("database").and_then(serde_yaml::Value::as_str) {
-            let db_cfg = resolve_db_reference(root, env, db_val)?;
-            cfg.connections = ConnectionConfig::Single { name: db_val.to_string(), db: db_cfg };
-        } else if has_databases && let Some(seq) = section.get("databases").and_then(serde_yaml::Value::as_sequence) {
-            let mut shards = BTreeMap::new();
-            for item in seq {
-                let Some(name) = item.as_str() else { continue };
-                let db_cfg = resolve_db_reference(root, env, name)?;
-                shards.insert(name.to_string(), db_cfg);
+        let is_solid = matches!(adapter.as_str(), "solid_cache" | "solid_cache_store");
+        if is_solid {
+            // Enforce mutual exclusivity of `database`, `databases`, and `connects_to`
+            // (matching `SolidCache::Configuration#set_connects_to`).
+            let has_database = section.get("database").is_some_and(|v| !v.is_null());
+            let has_databases = section.get("databases").is_some_and(|v| !v.is_null());
+            let has_connects_to = section.get("connects_to").is_some_and(|v| !v.is_null());
+            let conn_specs = usize::from(has_database) + usize::from(has_databases) + usize::from(has_connects_to);
+            if conn_specs > 1 {
+                return Err("You can only specify one of :database, :databases, or :connects_to".into());
             }
-            cfg.connections = if shards.is_empty() {
-                ConnectionConfig::Primary
-            } else if shards.len() == 1 {
-                let (name, db) = shards.into_iter().next().expect("1 shard");
-                ConnectionConfig::Single { name, db }
-            } else {
-                ConnectionConfig::Sharded(shards)
-            };
-        } else if has_connects_to && let Some(ct) = section.get("connects_to") {
-            cfg.connections = parse_connects_to(root, env, ct)?;
+
+            if has_database && let Some(db_val) = section.get("database").and_then(serde_yaml::Value::as_str) {
+                let db_cfg = resolve_db_reference(root, env, db_val)?;
+                cfg.connections = ConnectionConfig::Single { name: db_val.to_string(), db: db_cfg };
+            } else if has_databases && let Some(dbs_val) = section.get("databases") {
+                let db_names: Vec<&str> = if let Some(s) = dbs_val.as_str() {
+                    vec![s]
+                } else if let Some(seq) = dbs_val.as_sequence() {
+                    seq.iter().filter_map(serde_yaml::Value::as_str).collect()
+                } else {
+                    Vec::new()
+                };
+                let mut shards = BTreeMap::new();
+                for name in db_names {
+                    let db_cfg = resolve_db_reference(root, env, name)?;
+                    shards.insert(name.to_string(), db_cfg);
+                }
+                cfg.connections = if shards.is_empty() {
+                    ConnectionConfig::Primary
+                } else if shards.len() == 1 {
+                    let (name, db) = shards.into_iter().next().expect("1 shard");
+                    ConnectionConfig::Single { name, db }
+                } else {
+                    ConnectionConfig::Sharded(shards)
+                };
+            } else if has_connects_to && let Some(ct) = section.get("connects_to") {
+                cfg.connections = parse_connects_to(root, env, ct)?;
+            }
         }
 
         if let Some(v) = section.get("size_estimate_samples").and_then(yaml_as_usize) {
@@ -394,7 +416,15 @@ impl CacheEnvConfig {
             apply_store_options(&mut cfg, so)?;
         }
 
-        Ok(Some(Self { adapter, file_path, solid_cache: cfg.normalized() }))
+        let mut base_store_opts = cfg.store_options.clone();
+        if !is_solid && base_store_opts.max_key_size.is_none() {
+            base_store_opts.max_key_size = Some(nails::cache::MAX_KEY_SIZE);
+        }
+
+        let redis = parse_redis_config(section, base_store_opts.clone());
+        let memcache = parse_memcache_config(section, base_store_opts);
+
+        Ok(Some(Self { adapter, file_path, memory_size, max_prune_time, solid_cache: cfg.normalized(), redis, memcache }))
     }
 }
 
@@ -412,7 +442,7 @@ fn apply_store_options(cfg: &mut SolidCacheConfig, mapping: &serde_yaml::Value) 
     {
         cfg.store_options.compress_threshold = bytes as usize;
     }
-    if let Some(v) = mapping.get("expires_in")
+    if let Some(v) = mapping.get("expires_in").or_else(|| mapping.get("expire_in")).or_else(|| mapping.get("expired_in"))
         && let Some(d) = parse_yaml_duration(v)
     {
         cfg.store_options.expires_in = Some(d);
@@ -424,6 +454,8 @@ fn apply_store_options(cfg: &mut SolidCacheConfig, mapping: &serde_yaml::Value) 
     }
     if let Some(v) = mapping.get("skip_nil").and_then(serde_yaml::Value::as_bool) {
         cfg.store_options.skip_nil = v;
+    } else if let Some(v) = mapping.get("cache_nils").and_then(serde_yaml::Value::as_bool) {
+        cfg.store_options.skip_nil = !v;
     }
     if let Some(v) = mapping.get("max_age") {
         if v.is_null() {
@@ -495,6 +527,133 @@ fn apply_store_options(cfg: &mut SolidCacheConfig, mapping: &serde_yaml::Value) 
         }
     }
     Ok(())
+}
+
+fn parse_redis_config(section: &serde_yaml::Value, store_options: StoreOptions) -> RedisCacheConfig {
+    let mut cfg = RedisCacheConfig { store_options, ..RedisCacheConfig::default() };
+
+    if let Some(urls) = section.get("urls").or_else(|| section.get("url")) {
+        if let Some(s) = urls.as_str()
+            && !s.is_empty()
+        {
+            cfg.urls = vec![s.to_string()];
+        } else if let Some(seq) = urls.as_sequence() {
+            cfg.urls = seq.iter().filter_map(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_string)).collect();
+        }
+    } else {
+        let host = section.get("host").and_then(serde_yaml::Value::as_str);
+        let port = section.get("port").and_then(yaml_as_usize);
+        let db = section.get("db").and_then(yaml_as_usize);
+        let username = section.get("username").and_then(serde_yaml::Value::as_str);
+        let password = section.get("password").and_then(serde_yaml::Value::as_str);
+        let ssl = section.get("ssl").and_then(serde_yaml::Value::as_bool).unwrap_or(false);
+        if host.is_some() || port.is_some() || db.is_some() || username.is_some() || password.is_some() || ssl {
+            let scheme = if ssl { "rediss" } else { "redis" };
+            let h = host.unwrap_or("127.0.0.1");
+            let p = port.unwrap_or(6379) as u16;
+            let d = db.unwrap_or(0);
+            if let Ok(mut parsed) = url::Url::parse(&format!("{scheme}://{h}:{p}/{d}")) {
+                if let Some(u) = username {
+                    let _ = parsed.set_username(u);
+                }
+                if let Some(pw) = password {
+                    let _ = parsed.set_password(Some(pw));
+                }
+                cfg.urls = vec![parsed.into()];
+            }
+        }
+    }
+
+    if let Some(sentinels) = section.get("sentinels").and_then(serde_yaml::Value::as_sequence) {
+        cfg.sentinels = sentinels.iter().filter_map(parse_sentinel_entry).collect();
+    }
+    cfg.sentinel_service_name =
+        section.get("sentinel_service_name").or_else(|| section.get("name")).and_then(serde_yaml::Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+
+    if let Some(pool) = section.get("pool") {
+        if let Some(sz) = pool.get("size").and_then(yaml_as_usize) {
+            cfg.pool_size(sz);
+        }
+        if let Some(t) = pool.get("timeout").and_then(parse_yaml_duration) {
+            cfg.pool_timeout(t);
+        }
+    }
+    if let Some(sz) = section.get("pool_size").and_then(yaml_as_usize) {
+        cfg.pool_size(sz);
+    }
+    if let Some(t) = section.get("pool_timeout").and_then(parse_yaml_duration) {
+        cfg.pool_timeout(t);
+    }
+    if let Some(t) = section.get("connect_timeout").and_then(parse_yaml_duration) {
+        cfg.connect_timeout(t);
+    }
+    if let Some(t) = section.get("read_timeout").and_then(parse_yaml_duration) {
+        cfg.read_timeout(t);
+    }
+    if let Some(t) = section.get("write_timeout").and_then(parse_yaml_duration) {
+        cfg.write_timeout(t);
+    }
+    cfg
+}
+
+fn parse_sentinel_entry(v: &serde_yaml::Value) -> Option<String> {
+    if let Some(s) = v.as_str() {
+        return Some(if s.contains("://") { s.to_string() } else { format!("redis://{s}") });
+    }
+    let host = v.get("host").and_then(serde_yaml::Value::as_str)?;
+    let port = v.get("port").and_then(yaml_as_usize).unwrap_or(26379) as u16;
+    let mut parsed = url::Url::parse(&format!("redis://{host}:{port}")).ok()?;
+    if let Some(pw) = v.get("password").and_then(serde_yaml::Value::as_str) {
+        let _ = parsed.set_password(Some(pw));
+    }
+    Some(parsed.into())
+}
+
+fn parse_memcache_config(section: &serde_yaml::Value, store_options: StoreOptions) -> MemCacheConfig {
+    let mut cfg = MemCacheConfig { store_options, ..MemCacheConfig::default() };
+
+    if let Some(servers) = section.get("servers").or_else(|| section.get("addresses")).or_else(|| section.get("url")) {
+        if let Some(s) = servers.as_str()
+            && !s.is_empty()
+        {
+            cfg.servers = s.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
+        } else if let Some(seq) = servers.as_sequence() {
+            cfg.servers = seq.iter().filter_map(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_string)).collect();
+        }
+    }
+    if let Some(u) = section.get("username").and_then(serde_yaml::Value::as_str) {
+        cfg.username = Some(u.to_string());
+    }
+    if let Some(p) = section.get("password").and_then(serde_yaml::Value::as_str) {
+        cfg.password = Some(p.to_string());
+    }
+    if let Some(pool) = section.get("pool") {
+        if let Some(sz) = pool.get("size").and_then(yaml_as_usize) {
+            cfg.pool_size(sz);
+        }
+        if let Some(t) = pool.get("timeout").and_then(parse_yaml_duration) {
+            cfg.pool_timeout(t);
+        }
+    }
+    if let Some(sz) = section.get("pool_size").and_then(yaml_as_usize) {
+        cfg.pool_size(sz);
+    }
+    if let Some(t) = section.get("pool_timeout").and_then(parse_yaml_duration) {
+        cfg.pool_timeout(t);
+    }
+    if let Some(t) = section.get("connect_timeout").and_then(parse_yaml_duration) {
+        cfg.connect_timeout(t);
+    }
+    if let Some(t) = section.get("read_timeout").and_then(parse_yaml_duration) {
+        cfg.read_timeout(t);
+    }
+    if let Some(t) = section.get("write_timeout").and_then(parse_yaml_duration) {
+        cfg.write_timeout(t);
+    }
+    if let Some(t) = section.get("down_retry_delay").and_then(parse_yaml_duration) {
+        cfg.down_retry_delay(t);
+    }
+    cfg
 }
 
 fn parse_connects_to(root: &Path, env: &str, ct: &serde_yaml::Value) -> std::result::Result<ConnectionConfig, String> {

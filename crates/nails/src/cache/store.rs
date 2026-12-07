@@ -14,7 +14,7 @@ use serde::de::DeserializeOwned;
 
 use crate::cache::CacheError;
 use crate::cache::entry::{Entry, now_timestamp};
-use crate::cache::key::{CacheKey, key_matcher, normalize_key, normalize_version};
+use crate::cache::key::{CacheKey, expand_and_namespace_key, key_matcher, normalize_version, truncate_key};
 use crate::cache::local_cache::{self, LocalSlot};
 use crate::cache::options::{CacheOptions, MergedOptions, Namespace, StoreOptions, WriteOptions};
 use crate::error::{Error, Result};
@@ -40,10 +40,21 @@ pub trait CacheStore: Send + Sync {
         true
     }
 
-    /// Store-specific key normalization hook run after `normalize_key`
-    /// (e.g. `FileStore` maps keys to paths; `SolidCacheStore` caps key bytes at `max_key_bytesize`).
+    /// Store-specific key normalization hook run after expanding & namespacing.
+    ///
+    /// By default truncates to `store_options().max_key_size`. Stores with custom
+    /// key rules override this (`FileStore` maps to paths, `MemCacheStore` escapes
+    /// control/whitespace bytes before truncating, `SolidCacheStore` truncates at
+    /// `max_key_bytesize`).
     fn normalize_key_for_store(&self, key: String, _options: &MergedOptions) -> String {
-        key
+        truncate_key(key, self.store_options().max_key_size)
+    }
+
+    /// Whether `write_multi` should populate an active [`local_cache`] with written
+    /// entries (matching `SolidCache::Store::Api#write_multi_entries`) rather than
+    /// merely invalidating them.
+    fn populate_local_cache_on_write_multi(&self) -> bool {
+        false
     }
 
     /// Reads an entry from the underlying storage (`read_entry`).
@@ -101,6 +112,11 @@ pub trait CacheStore: Send + Sync {
     /// Deletes all entries whose normalized key matches `matcher` (`delete_matched`).
     fn delete_matched_entries(&self, _matcher: &Regex, _options: &MergedOptions) -> Result<()> {
         Err(Error::Cache(CacheError::NotSupported(format!("{} does not support delete_matched", self.store_name()))))
+    }
+
+    /// Deletes all entries matching a glob pattern (used by `RedisCacheStore` `SCAN MATCH`).
+    fn delete_matched_glob_entries(&self, _pattern: &str, _options: &MergedOptions) -> Result<()> {
+        Err(Error::Cache(CacheError::NotSupported(format!("{} does not support glob delete_matched", self.store_name()))))
     }
 
     /// Removes expired entries (`cleanup`).
@@ -320,7 +336,7 @@ impl Store {
     /// Reads a typed value from the cache with options (`Rails.cache.read(name, **options)`).
     pub fn read_with<T: DeserializeOwned>(&self, name: &(impl CacheKey + ?Sized), options: &CacheOptions) -> Result<Option<T>> {
         let merged = self.merged_options(options)?;
-        let logical_key = self.normalize_logical_key(name, &merged)?;
+        let logical_key = Self::normalize_logical_key(name, &merged)?;
         let store_key = self.inner.normalize_key_for_store(logical_key.clone(), &merged);
         let version = normalize_version(name, merged.version.as_deref());
 
@@ -364,7 +380,7 @@ impl Store {
         let mut opts = options.clone();
         opts.raw = Some(true);
         let merged = self.merged_options(&opts)?;
-        let logical_key = self.normalize_logical_key(name, &merged)?;
+        let logical_key = Self::normalize_logical_key(name, &merged)?;
         let store_key = self.inner.normalize_key_for_store(logical_key.clone(), &merged);
         let version = normalize_version(name, merged.version.as_deref());
 
@@ -406,7 +422,7 @@ impl Store {
     /// Writes a typed value to the cache with options (`Rails.cache.write(name, value, **options)`).
     pub fn write_with<T: Serialize + ?Sized>(&self, name: &(impl CacheKey + ?Sized), value: &T, options: &CacheOptions) -> Result<bool> {
         let merged = self.merged_options(options)?;
-        let logical_key = self.normalize_logical_key(name, &merged)?;
+        let logical_key = Self::normalize_logical_key(name, &merged)?;
         let store_key = self.inner.normalize_key_for_store(logical_key.clone(), &merged);
         let version = normalize_version(name, merged.version.as_deref());
 
@@ -427,7 +443,7 @@ impl Store {
         let mut opts = options.clone();
         opts.raw = Some(true);
         let merged = self.merged_options(&opts)?;
-        let logical_key = self.normalize_logical_key(name, &merged)?;
+        let logical_key = Self::normalize_logical_key(name, &merged)?;
         let store_key = self.inner.normalize_key_for_store(logical_key.clone(), &merged);
         let version = normalize_version(name, merged.version.as_deref());
 
@@ -455,7 +471,7 @@ impl Store {
         F: FnOnce(&str, &mut WriteOptions) -> Result<T>,
     {
         let merged = self.merged_options(options)?;
-        let logical_key = self.normalize_logical_key(name, &merged)?;
+        let logical_key = Self::normalize_logical_key(name, &merged)?;
         let store_key = self.inner.normalize_key_for_store(logical_key.clone(), &merged);
         let version = normalize_version(name, merged.version.as_deref());
 
@@ -557,7 +573,7 @@ impl Store {
         let mut logical_keys = Vec::with_capacity(items.len());
         let mut entries = Vec::with_capacity(items.len());
         for (name, value) in items {
-            let logical_key = self.normalize_logical_key(name, &merged)?;
+            let logical_key = Self::normalize_logical_key(name, &merged)?;
             let store_key = self.inner.normalize_key_for_store(logical_key.clone(), &merged);
             let version = normalize_version(name, merged.version.as_deref());
             let entry = encode_value_to_entry(value, merged.expires_in, version, merged.raw)?;
@@ -566,6 +582,8 @@ impl Store {
         }
 
         let event = self.new_event("write_multi", None, logical_keys);
+        let populate_local = self.inner.populate_local_cache_on_write_multi();
+        let local_copy = if populate_local && self.has_local_cache() { Some(entries.clone()) } else { None };
         if let Some(id) = self.inner.local_cache_id() {
             local_cache::with_store_mut(id, |local| {
                 for (k, _) in &entries {
@@ -574,6 +592,16 @@ impl Store {
             });
         }
         let ok = self.inner.write_multi_entries(entries, &merged)?;
+        if ok
+            && let Some(id) = self.inner.local_cache_id()
+            && let Some(written_entries) = local_copy
+        {
+            local_cache::with_store_mut(id, |local| {
+                for (k, entry) in written_entries {
+                    local.write_entry(k, LocalSlot::Hit(entry));
+                }
+            });
+        }
         self.finish_event("write_multi", &event);
         Ok(ok)
     }
@@ -664,7 +692,7 @@ impl Store {
     /// Deletes a single entry with options.
     pub fn delete_with(&self, name: &(impl CacheKey + ?Sized), options: &CacheOptions) -> Result<bool> {
         let merged = self.merged_options(options)?;
-        let logical_key = self.normalize_logical_key(name, &merged)?;
+        let logical_key = Self::normalize_logical_key(name, &merged)?;
         let store_key = self.inner.normalize_key_for_store(logical_key.clone(), &merged);
         let event = self.new_event("delete", Some(logical_key), vec![]);
         let deleted = self.delete_entry_with_local(&store_key, &merged)?;
@@ -686,7 +714,7 @@ impl Store {
         let mut logical_keys = Vec::with_capacity(names.len());
         let mut store_keys = Vec::with_capacity(names.len());
         for name in names {
-            let logical_key = self.normalize_logical_key(name, &merged)?;
+            let logical_key = Self::normalize_logical_key(name, &merged)?;
             let store_key = self.inner.normalize_key_for_store(logical_key.clone(), &merged);
             logical_keys.push(logical_key);
             store_keys.push(store_key);
@@ -712,7 +740,7 @@ impl Store {
     /// Checks entry existence with options.
     pub fn exist_with(&self, name: &(impl CacheKey + ?Sized), options: &CacheOptions) -> Result<bool> {
         let merged = self.merged_options(options)?;
-        let logical_key = self.normalize_logical_key(name, &merged)?;
+        let logical_key = Self::normalize_logical_key(name, &merged)?;
         let store_key = self.inner.normalize_key_for_store(logical_key.clone(), &merged);
         let version = normalize_version(name, merged.version.as_deref());
 
@@ -741,6 +769,27 @@ impl Store {
         res
     }
 
+    /// Deletes all entries matching a glob pattern (`RedisCacheStore#delete_matched("user_*")`).
+    pub fn delete_matched_glob(&self, pattern: &str) -> Result<()> {
+        self.delete_matched_glob_with(pattern, &CacheOptions::default())
+    }
+
+    /// Deletes all entries matching a glob pattern with options.
+    pub fn delete_matched_glob_with(&self, pattern: &str, options: &CacheOptions) -> Result<()> {
+        let merged = self.merged_options(options)?;
+        let namespaced = match merged.namespace.as_deref() {
+            Some(ns) if !ns.is_empty() => format!("{ns}:{pattern}"),
+            _ => pattern.to_string(),
+        };
+        let event = self.new_event("delete_matched", Some(namespaced.clone()), vec![]);
+        if let Some(id) = self.inner.local_cache_id() {
+            local_cache::with_store_mut(id, local_cache::LocalStore::clear);
+        }
+        let res = self.inner.delete_matched_glob_entries(&namespaced, &merged);
+        self.finish_event("delete_matched", &event);
+        res
+    }
+
     /// Increments an integer counter in the cache (`Rails.cache.increment(name, amount)`).
     pub fn increment(&self, name: &(impl CacheKey + ?Sized), amount: i64) -> Result<Option<i64>> {
         self.increment_with(name, amount, &CacheOptions::default())
@@ -749,7 +798,7 @@ impl Store {
     /// Increments an integer counter with options.
     pub fn increment_with(&self, name: &(impl CacheKey + ?Sized), amount: i64, options: &CacheOptions) -> Result<Option<i64>> {
         let merged = self.merged_options(options)?;
-        let logical_key = self.normalize_logical_key(name, &merged)?;
+        let logical_key = Self::normalize_logical_key(name, &merged)?;
         let store_key = self.inner.normalize_key_for_store(logical_key.clone(), &merged);
         let version = normalize_version(name, merged.version.as_deref());
         let event = self.new_event("increment", Some(logical_key), vec![]);
@@ -774,7 +823,7 @@ impl Store {
     /// Decrements an integer counter with options.
     pub fn decrement_with(&self, name: &(impl CacheKey + ?Sized), amount: i64, options: &CacheOptions) -> Result<Option<i64>> {
         let merged = self.merged_options(options)?;
-        let logical_key = self.normalize_logical_key(name, &merged)?;
+        let logical_key = Self::normalize_logical_key(name, &merged)?;
         let store_key = self.inner.normalize_key_for_store(logical_key.clone(), &merged);
         let version = normalize_version(name, merged.version.as_deref());
         let event = self.new_event("decrement", Some(logical_key), vec![]);
@@ -857,15 +906,15 @@ impl Store {
         MergedOptions::resolve(self.inner.store_options(), current_ns.as_ref(), call)
     }
 
-    fn normalize_logical_key(&self, name: &(impl CacheKey + ?Sized), merged: &MergedOptions) -> Result<String> {
-        normalize_key(name, merged.namespace.as_deref(), self.inner.store_options().max_key_size)
+    fn normalize_logical_key(name: &(impl CacheKey + ?Sized), merged: &MergedOptions) -> Result<String> {
+        expand_and_namespace_key(name, merged.namespace.as_deref())
     }
 
     fn prepare_multi_keys<K: CacheKey>(&self, names: &[K], merged: &MergedOptions) -> Result<Vec<MultiKeyRecord>> {
         let mut records = Vec::with_capacity(names.len());
         for name in names {
             let raw_name = name.cache_key();
-            let logical_key = self.normalize_logical_key(name, merged)?;
+            let logical_key = Self::normalize_logical_key(name, merged)?;
             let store_key = self.inner.normalize_key_for_store(logical_key.clone(), merged);
             let version = normalize_version(name, merged.version.as_deref());
             records.push(MultiKeyRecord { raw_name, logical_key, store_key, version });
@@ -874,6 +923,16 @@ impl Store {
     }
 
     fn read_entry_with_local(&self, store_key: &str, merged: &MergedOptions) -> Result<(Option<Entry>, bool)> {
+        if merged.delete {
+            let entry = self.inner.read_entry(store_key, merged)?;
+            if let Some(id) = self.inner.local_cache_id() {
+                local_cache::with_store_mut(id, |local| {
+                    local.delete_entry(store_key);
+                });
+            }
+            return Ok((entry, false));
+        }
+
         if let Some(id) = self.inner.local_cache_id()
             && let Some(cached) = local_cache::with_store(id, |local| local.read_entry(store_key).cloned())
             && let Some(slot) = cached

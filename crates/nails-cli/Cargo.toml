@@ -19,7 +19,7 @@ nails = { package = "nails-framework", version = "0.1.0", path = "../nails" }
 
 [dev-dependencies]
 nails-cable = { package = "nails-framework-cable", version = "0.1.0", path = "../nails-cable", features = ["redis"] }
-nails-cache = { package = "nails-framework-cache", version = "0.1.0", path = "../nails-cache" }
+nails-cache = { package = "nails-framework-cache", version = "0.1.0", path = "../nails-cache", features = ["redis"] }
 
 [[bin]]
 name = "nails"

@@ -220,6 +220,10 @@ impl CacheStore for SolidCacheStore {
         Some(self.local_cache_id)
     }
 
+    fn populate_local_cache_on_write_multi(&self) -> bool {
+        true
+    }
+
     fn normalize_key_for_store(&self, key: String, _options: &MergedOptions) -> String {
         let truncated = truncate_key_bytes(key.as_bytes(), self.config.max_key_bytesize);
         String::from_utf8_lossy(&truncated).into_owned()

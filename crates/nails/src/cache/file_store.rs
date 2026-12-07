@@ -14,7 +14,7 @@ use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode
 use regex::Regex;
 
 use crate::cache::entry::{Entry, EntryPayload};
-use crate::cache::key::digest_hexdigest;
+use crate::cache::key::{digest_hexdigest, truncate_key};
 use crate::cache::options::{MergedOptions, StoreOptions};
 use crate::cache::store::{CacheStore, Store};
 use crate::error::{Error, Result};
@@ -168,22 +168,40 @@ impl FileStore {
         let lock = self.path_lock(path);
         let _guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        let existing = self.read_path(path);
-        let (num, entry) = match existing {
-            Some(entry) if !entry.is_expired() && !entry.mismatched(version) => {
-                let updated = entry.value_as_i64()?.saturating_add(amount);
-                let next = Entry::new(EntryPayload::Binary(updated.to_string().into_bytes()), None, entry.expires_at(), entry.version().map(str::to_string));
-                (updated, next)
+        let locked_file = if path.exists() {
+            let f = fs::OpenOptions::new().read(true).write(true).open(path).ok();
+            if let Some(ref file) = f {
+                let _ = file.lock();
             }
-            _ => {
-                let next = Entry::from_raw_bytes(amount.to_string().into_bytes(), options.expires_in, version.map(str::to_string));
-                (amount, next)
-            }
+            f
+        } else {
+            None
         };
 
-        let payload = self.serialize(&entry, options)?;
-        self.write_path(path, &payload, false)?;
-        Ok(Some(num))
+        let result = (|| -> Result<Option<i64>> {
+            let existing = self.read_path(path);
+            let (num, entry) = match existing {
+                Some(entry) if !entry.is_expired() && !entry.mismatched(version) => {
+                    let updated = entry.value_as_i64()?.saturating_add(amount);
+                    let next =
+                        Entry::new(EntryPayload::Binary(updated.to_string().into_bytes()), None, entry.expires_at(), entry.version().map(str::to_string));
+                    (updated, next)
+                }
+                _ => {
+                    let next = Entry::from_raw_bytes(amount.to_string().into_bytes(), options.expires_in, version.map(str::to_string));
+                    (amount, next)
+                }
+            };
+
+            let payload = self.serialize(&entry, options)?;
+            self.write_path(path, &payload, false)?;
+            Ok(Some(num))
+        })();
+
+        if let Some(file) = locked_file {
+            let _ = file.unlock();
+        }
+        result
     }
 }
 
@@ -197,7 +215,8 @@ impl CacheStore for FileStore {
     }
 
     fn normalize_key_for_store(&self, key: String, _options: &MergedOptions) -> String {
-        self.key_to_path(&key).to_string_lossy().into_owned()
+        let truncated = truncate_key(key, self.options.max_key_size);
+        self.key_to_path(&truncated).to_string_lossy().into_owned()
     }
 
     fn read_entry(&self, key: &str, _options: &MergedOptions) -> Result<Option<Entry>> {

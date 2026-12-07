@@ -252,6 +252,33 @@ production:
   store_options:
     max_size: 256.megabytes
     namespace: __APP___production
+  # Other production adapters:
+  #   adapter: redis      # requires `features = ["redis"]` on `nails-cache` (reads REDIS_URL)
+  #   adapter: memcache   # reads MEMCACHE_SERVERS or `servers:`
+"##;
+
+    pub const CACHE_YML_REDIS: &str = r##"development:
+  adapter: memory_store
+
+test:
+  adapter: memory_store
+
+production:
+  adapter: redis
+  # Reads REDIS_URL from the environment when `url:` is omitted (defaults to redis://127.0.0.1:6379/0).
+  namespace: __APP___production
+"##;
+
+    pub const CACHE_YML_MEMCACHE: &str = r##"development:
+  adapter: memory_store
+
+test:
+  adapter: memory_store
+
+production:
+  adapter: memcache
+  # Reads MEMCACHE_SERVERS from the environment when `servers:` is omitted (defaults to 127.0.0.1:11211).
+  namespace: __APP___production
 "##;
 
     pub const JOBS_MOD: &str = r##"// Jobs are added here by `nails generate job`. Workers only run jobs

@@ -314,6 +314,8 @@ pub struct CacheOptions {
     pub force: bool,
     pub unless_exist: bool,
     pub raw: Option<bool>,
+    /// Atomically delete on read when supported (`read("k", delete: true)` -> Redis `GETDEL`).
+    pub delete: bool,
 }
 
 impl CacheOptions {
@@ -386,6 +388,12 @@ impl CacheOptions {
         self.raw = Some(raw);
         self
     }
+
+    /// Atomically read and delete the entry when supported (e.g. Redis `GETDEL`).
+    pub fn delete(mut self, delete: bool) -> Self {
+        self.delete = delete;
+        self
+    }
 }
 
 /// Resolved options obtained by merging store defaults with a single call's [`CacheOptions`].
@@ -402,6 +410,7 @@ pub struct MergedOptions {
     pub force: bool,
     pub unless_exist: bool,
     pub raw: bool,
+    pub delete: bool,
 }
 
 impl MergedOptions {
@@ -453,6 +462,7 @@ impl MergedOptions {
             force: call.force,
             unless_exist: call.unless_exist,
             raw: call.raw.unwrap_or(store.raw),
+            delete: call.delete,
         })
     }
 }

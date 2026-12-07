@@ -38,7 +38,9 @@ pub const MAX_KEY_SIZE: usize = 250;
 pub use coder::{Coder, Compressor, DefaultCoder, JsonSerializer, PassthroughCoder, Serializer, ZlibCompressor};
 pub use entry::{Entry, EntryPayload, PayloadKind};
 pub use file_store::FileStore;
-pub use key::{CacheKey, digest_hexdigest, expand_cache_key, key_matcher, normalize_key, normalize_version, truncate_key, truncate_key_bytes};
+pub use key::{
+    CacheKey, digest_hexdigest, expand_and_namespace_key, expand_cache_key, key_matcher, normalize_key, normalize_version, truncate_key, truncate_key_bytes,
+};
 pub use memory_store::{DEFAULT_MAX_PRUNE_TIME, DEFAULT_MEMORY_STORE_SIZE, MemoryStore, PER_ENTRY_OVERHEAD};
 pub use null_store::NullStore;
 pub use options::{CacheOptions, MergedOptions, Namespace, StoreOptions, StoreOptionsBuilder, WriteOptions};
@@ -97,6 +99,8 @@ impl std::error::Error for CacheError {}
 /// Application code should import from `nails::prelude::*` or `nails::cache::*`
 /// rather than this module.
 pub mod backend {
+    pub use regex::Regex;
+
     pub use super::local_cache::next_local_cache_id;
     pub use super::registry::{CacheBackend, active_backend};
     pub use super::store::CacheStore;
@@ -192,6 +196,10 @@ pub fn delete_multi<K: CacheKey>(names: &[K]) -> Result<usize> {
 
 pub fn delete_matched(matcher: &Regex) -> Result<()> {
     store().delete_matched(matcher)
+}
+
+pub fn delete_matched_glob(pattern: &str) -> Result<()> {
+    store().delete_matched_glob(pattern)
 }
 
 pub fn exist(name: &(impl CacheKey + ?Sized)) -> Result<bool> {

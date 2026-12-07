@@ -45,13 +45,13 @@ impl BackgroundExecutor {
                         Ok(Ok(())) => {}
                         Ok(Err(err)) => {
                             if let Some(ref handler) = error_handler {
-                                handler("async", &err, "None");
+                                let _ = handler("async", &err, "None");
                             }
                         }
                         Err(_) => {
                             if let Some(ref handler) = error_handler {
                                 let err = nails::error::Error::Other("Solid Cache background task panicked".into());
-                                handler("async", &err, "None");
+                                let _ = handler("async", &err, "None");
                             }
                         }
                     }

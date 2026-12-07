@@ -271,3 +271,87 @@ fn solid_cache_fifo_expiry_by_max_age_max_entries_max_size_and_job() {
     assert!(performed >= 2);
     nails::cache::shutdown();
 }
+
+#[test]
+fn solid_cache_long_keys_write_multi_local_cache_raising_handler_and_yaml() {
+    let dir = TempDir::new().unwrap();
+    schema::reset_thread_cache();
+
+    // 1. Keys between 251 and 1024 bytes are NOT truncated at base Store::MAX_KEY_SIZE (250).
+    let store = sqlite_store(&dir, "long_keys.sqlite3", |_| {});
+    let long_a = format!("{}a", "x".repeat(400));
+    let long_b = format!("{}b", "x".repeat(400));
+    assert!(store.write(&long_a, &"val_a").unwrap());
+    assert!(store.write(&long_b, &"val_b").unwrap());
+    assert_eq!(store.read::<String>(&long_a).unwrap().as_deref(), Some("val_a"));
+    assert_eq!(store.read::<String>(&long_b).unwrap().as_deref(), Some("val_b"));
+
+    // Verify full 401-byte key is stored untruncated in `solid_cache_entries`.
+    let raw_conn = nails::db::Connection::open(&DbConfig::Sqlite(dir.path().join("long_keys.sqlite3"))).unwrap();
+    let rows = raw_conn.query("SELECT key FROM solid_cache_entries WHERE key = ?", &[long_a.as_bytes().to_value()]).unwrap();
+    assert_eq!(rows.len(), 1, "expected 401-byte key to be stored verbatim without 250-byte truncation");
+
+    // 2. write_multi populates LocalCache inside with_local_cache.
+    store.with_local_cache(|| {
+        store.write_multi(&[("lm1", "one"), ("lm2", "two")]).unwrap();
+        // Delete directly from SQLite bypassing Store so only LocalCache holds the values.
+        raw_conn.execute("DELETE FROM solid_cache_entries WHERE key IN (?, ?)", &[b"lm1".as_slice().to_value(), b"lm2".as_slice().to_value()]).unwrap();
+        assert_eq!(store.read::<String>("lm1").unwrap().as_deref(), Some("one"));
+        assert_eq!(store.read::<String>("lm2").unwrap().as_deref(), Some("two"));
+    });
+    store.shutdown();
+
+    // 3. raising_error_handler re-raises database errors instead of swallowing them.
+    let bad_db = DbConfig::Sqlite(dir.path().join("missing_schema.sqlite3"));
+    let mut cfg = SolidCacheConfig::new();
+    cfg.database(bad_db).error_handler(Some(nails_cache::raising_error_handler()));
+    let strict = SolidCacheStore::new(cfg).unwrap().into_store();
+    // Table does not exist -> SQLite error should be propagated by raising_error_handler.
+    assert!(strict.read::<String>("boom").is_err());
+    strict.shutdown();
+
+    // 4. YAML parsing supports scalar `databases`, `expire_in`, `cache_nils`, `memory_store` sizing,
+    //    `memcache`, and `redis` store configurations.
+    let yaml = r#"
+development:
+  store: memory_store
+  size: 16777216
+  max_prune_time: 1.5
+  expire_in: 300
+  cache_nils: true
+staging:
+  store: solid_cache
+  databases: cache
+  expired_in: 600
+test_mc:
+  store: memcache
+  servers:
+    - 127.0.0.1:11211
+  pool_size: 4
+test_redis:
+  store: redis
+  url: redis://127.0.0.1:6379/0
+  pool_size: 4
+"#;
+
+    let dev = nails_cache::CacheEnvConfig::from_yaml(dir.path(), yaml, "development").unwrap().unwrap();
+    assert_eq!(dev.adapter, "memory_store");
+    assert_eq!(dev.memory_size, Some(16_777_216));
+    assert_eq!(dev.max_prune_time, Some(Duration::from_millis(1500)));
+    assert_eq!(dev.solid_cache.store_options.expires_in, Some(Duration::from_secs(300)));
+    assert!(!dev.solid_cache.store_options.skip_nil);
+
+    let staging = nails_cache::CacheEnvConfig::from_yaml(dir.path(), yaml, "staging").unwrap().unwrap();
+    assert_eq!(staging.adapter, "solid_cache");
+    assert_eq!(staging.solid_cache.store_options.expires_in, Some(Duration::from_secs(600)));
+
+    let mc = nails_cache::CacheEnvConfig::from_yaml(dir.path(), yaml, "test_mc").unwrap().unwrap();
+    assert_eq!(mc.adapter, "memcache");
+    assert_eq!(mc.memcache.servers, vec!["127.0.0.1:11211".to_string()]);
+    assert_eq!(mc.memcache.pool_size, 4);
+
+    let rd = nails_cache::CacheEnvConfig::from_yaml(dir.path(), yaml, "test_redis").unwrap().unwrap();
+    assert_eq!(rd.adapter, "redis");
+    assert_eq!(rd.redis.urls, vec!["redis://127.0.0.1:6379/0".to_string()]);
+    assert_eq!(rd.redis.pool_size, 4);
+}

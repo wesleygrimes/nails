@@ -14,7 +14,7 @@ use std::process::{Command, exit};
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const USAGE: &str = "Usage:
-  nails new APP_PATH [--api] [-d DATABASE] [--cable ADAPTER]
+  nails new APP_PATH [--api] [-d DATABASE] [--cable ADAPTER] [--cache ADAPTER]
                                              Create a new Nails application
 
 Inside an application:

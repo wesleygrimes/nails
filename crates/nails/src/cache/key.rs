@@ -183,17 +183,23 @@ pub fn digest_hexdigest(bytes: &[u8]) -> String {
     hex
 }
 
-/// Expands, validates non-blank, namespaces, and truncates a cache key
-/// (`ActiveSupport::Cache::Store#normalize_key`).
-pub fn normalize_key<K: CacheKey + ?Sized>(key: &K, namespace: Option<&str>, max_key_size: Option<usize>) -> Result<String> {
+/// Expands, validates non-blank, and namespaces a cache key without truncating
+/// (`ActiveSupport::Cache::Store#expand_and_namespace_key`).
+pub fn expand_and_namespace_key<K: CacheKey + ?Sized>(key: &K, namespace: Option<&str>) -> Result<String> {
     let expanded = key.cache_key();
     if expanded.is_empty() {
         return Err(Error::Cache(CacheError::InvalidArgument("key cannot be blank".into())));
     }
-    let namespaced = match namespace {
+    Ok(match namespace {
         Some(ns) if !ns.is_empty() => format!("{ns}:{expanded}"),
         _ => expanded,
-    };
+    })
+}
+
+/// Expands, validates non-blank, namespaces, and truncates a cache key
+/// (`ActiveSupport::Cache::Store#normalize_key`).
+pub fn normalize_key<K: CacheKey + ?Sized>(key: &K, namespace: Option<&str>, max_key_size: Option<usize>) -> Result<String> {
+    let namespaced = expand_and_namespace_key(key, namespace)?;
     Ok(truncate_key(namespaced, max_key_size))
 }
 

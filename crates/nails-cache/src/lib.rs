@@ -36,6 +36,8 @@ pub mod execution;
 pub mod expiration;
 pub mod failsafe;
 pub mod maglev_hash;
+pub mod mem_cache_store;
+pub mod redis_cache_store;
 pub mod schema;
 pub mod size;
 pub mod stats;
@@ -57,15 +59,23 @@ pub use connections::Connections;
 pub use encryption::{LazyEncryptor, ValueEncryptor};
 pub use entry::{ESTIMATED_ENCRYPTION_OVERHEAD, ESTIMATED_ROW_OVERHEAD, MULTI_BATCH_SIZE, byte_size_for, key_hash_for};
 pub use expiration::{EXPIRY_MULTIPLIER, ExpiryJob, ExpiryLimits};
-pub use failsafe::{ErrorHandler, default_error_handler, is_transient_db_error};
+pub use failsafe::{ErrorHandler, default_error_handler, default_store_error_handler, is_transient_db_error, raising_error_handler};
 pub use maglev_hash::{MaglevHash, TABLE_SIZE as MAGLEV_TABLE_SIZE};
+pub use mem_cache_store::{DEFAULT_MEMCACHE_SERVER, MemCacheConfig, MemCacheStore, escape_memcache_key};
+#[cfg(feature = "redis")]
+pub use redis_cache_store::RedisCacheStore;
+pub use redis_cache_store::{DEFAULT_REDIS_URL, RedisCacheConfig, SCAN_BATCH_SIZE};
 pub use size::{ESTIMATES_KEY, Estimate, MovingAverageEstimate, estimated_size};
 pub use stats::{ShardStats, SolidCacheStats};
 pub use store::SolidCacheStore;
 
 /// Focused imports for application cache setup (`use nails_cache::prelude::*;`).
 pub mod prelude {
-    pub use crate::{ClearWith, ExpiryJob, ExpiryMethod, MaglevHash, SolidCacheConfig, SolidCacheStats, SolidCacheStore};
+    #[cfg(feature = "redis")]
+    pub use crate::RedisCacheStore;
+    pub use crate::{
+        ClearWith, ExpiryJob, ExpiryMethod, MaglevHash, MemCacheConfig, MemCacheStore, RedisCacheConfig, SolidCacheConfig, SolidCacheStats, SolidCacheStore,
+    };
 }
 
 /// Installs [`SolidCacheBackend`] with default [`SolidCacheConfig`] onto `cache`.
@@ -131,19 +141,47 @@ impl CacheBackend for SolidCacheBackend {
 
             let store = match env_cfg.adapter.as_str() {
                 "solid_cache" | "solid_cache_store" => SolidCacheStore::new(env_cfg.solid_cache)?.into_store(),
+                "redis" | "redis_cache_store" => {
+                    #[cfg(feature = "redis")]
+                    {
+                        RedisCacheStore::new(env_cfg.redis)?.into_store()
+                    }
+                    #[cfg(not(feature = "redis"))]
+                    {
+                        return Err(Error::Cache(CacheError::Configuration(
+                            "config/cache.yml uses adapter: redis, but nails-cache was built without it; add `features = [\"redis\"]` to nails-cache in Cargo.toml".into(),
+                        )));
+                    }
+                }
+                "memcache" | "mem_cache_store" | "memcached" => MemCacheStore::new(env_cfg.memcache)?.into_store(),
                 "memory_store" | "memory" => {
                     let mut opts = env_cfg.solid_cache.store_options;
                     opts.compress = false;
-                    MemoryStore::with_options(opts, nails::cache::DEFAULT_MEMORY_STORE_SIZE, nails::cache::DEFAULT_MAX_PRUNE_TIME).into_store()
+                    if opts.max_key_size.is_none() {
+                        opts.max_key_size = Some(nails::cache::MAX_KEY_SIZE);
+                    }
+                    let size = env_cfg.memory_size.unwrap_or(nails::cache::DEFAULT_MEMORY_STORE_SIZE);
+                    let prune_time = env_cfg.max_prune_time.unwrap_or(nails::cache::DEFAULT_MAX_PRUNE_TIME);
+                    MemoryStore::with_options(opts, size, prune_time).into_store()
                 }
-                "null_store" | "null" => NullStore::with_options(env_cfg.solid_cache.store_options).into_store(),
+                "null_store" | "null" => {
+                    let mut opts = env_cfg.solid_cache.store_options;
+                    if opts.max_key_size.is_none() {
+                        opts.max_key_size = Some(nails::cache::MAX_KEY_SIZE);
+                    }
+                    NullStore::with_options(opts).into_store()
+                }
                 "file_store" | "file" => {
+                    let mut opts = env_cfg.solid_cache.store_options;
+                    if opts.max_key_size.is_none() {
+                        opts.max_key_size = Some(nails::cache::MAX_KEY_SIZE);
+                    }
                     let path = env_cfg.file_path.map_or_else(|| root.join("tmp/cache"), PathBuf::from);
-                    FileStore::with_options(path, env_cfg.solid_cache.store_options).into_store()
+                    FileStore::with_options(path, opts).into_store()
                 }
                 other => {
                     return Err(Error::Cache(CacheError::Configuration(format!(
-                        "Could not load the '{other}' cache store from config/cache.yml (expected solid_cache, memory_store, null_store, or file_store)"
+                        "Could not load the '{other}' cache store from config/cache.yml (expected solid_cache, redis, memcache, memory_store, null_store, or file_store)"
                     ))));
                 }
             };
