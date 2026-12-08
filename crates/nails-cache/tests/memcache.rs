@@ -22,6 +22,7 @@ const OP_INCREMENT: u8 = 0x05;
 const OP_DECREMENT: u8 = 0x06;
 const OP_FLUSH: u8 = 0x08;
 const OP_NOOP: u8 = 0x0a;
+const OP_VERSION: u8 = 0x0b;
 const OP_GETKQ: u8 = 0x0d;
 const OP_STAT: u8 = 0x10;
 const OP_SETQ: u8 = 0x11;
@@ -261,6 +262,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<MockMemcachedState>) {
                 write_response(&mut stream, opcode, STATUS_OK, opaque, &[], &[], &[])
             }
             OP_NOOP => write_response(&mut stream, opcode, STATUS_OK, opaque, &[], &[], &[]),
+            OP_VERSION => write_response(&mut stream, opcode, STATUS_OK, opaque, &[], &[], b"1.6.mock"),
             OP_STAT => {
                 let count = state.entries.lock().unwrap().len().to_string();
                 write_response(&mut stream, opcode, STATUS_OK, opaque, &[], b"curr_items", count.as_bytes())
@@ -373,7 +375,7 @@ fn memcache_maglev_clustering_and_dead_server_failover() {
     let s3 = MockMemcachedServer::start(None);
 
     let store = memcache_store(vec![s1.addr.to_string(), s2.addr.to_string(), s3.addr.to_string()], |cfg| {
-        cfg.down_retry_delay(Duration::from_secs(30));
+        cfg.pool_timeout(Duration::from_millis(200)).down_retry_delay(Duration::from_secs(30));
     });
 
     let items: Vec<(String, i64)> = (0..60).map(|i| (format!("cluster_key_{i}"), i)).collect();
@@ -416,7 +418,7 @@ fn memcache_sasl_plain_authentication() {
 
     // Bad credentials raise when raising_error_handler is installed.
     let bad = memcache_store(vec![server.addr.to_string()], |cfg| {
-        cfg.credentials("alice", "wrong").error_handler(Some(raising_error_handler()));
+        cfg.credentials("alice", "wrong").pool_timeout(Duration::from_millis(200)).error_handler(Some(raising_error_handler()));
     });
     assert!(bad.read::<String>("auth_key").is_err());
 }
@@ -431,7 +433,7 @@ fn memcache_failsafe_swallow_and_raising_handler() {
 
     // Default error handler swallows transient store failures.
     let tolerant = memcache_store(vec![dead_addr.to_string()], |cfg| {
-        cfg.connect_timeout(Duration::from_millis(200));
+        cfg.pool_timeout(Duration::from_millis(200)).connect_timeout(Duration::from_millis(200));
     });
     assert_eq!(tolerant.read::<String>("k").unwrap(), None);
     assert!(!tolerant.write("k", &"v").unwrap());
@@ -439,7 +441,7 @@ fn memcache_failsafe_swallow_and_raising_handler() {
 
     // Custom raising_error_handler re-raises store errors.
     let strict = memcache_store(vec![dead_addr.to_string()], |cfg| {
-        cfg.connect_timeout(Duration::from_millis(200)).error_handler(Some(raising_error_handler()));
+        cfg.pool_timeout(Duration::from_millis(200)).connect_timeout(Duration::from_millis(200)).error_handler(Some(raising_error_handler()));
     });
     assert!(strict.read::<String>("k").is_err());
 }

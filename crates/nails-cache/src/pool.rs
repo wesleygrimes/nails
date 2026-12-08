@@ -1,9 +1,8 @@
-//! Shared connection pooling and failsafe error handling for `nails-cache` stores.
+//! Shared `r2d2` connection pooling and failsafe error handling for `nails-cache` stores.
 
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
-use nails::cache::CacheError;
 use nails::error::{Error, Result};
 
 /// Default connection pool size (`ActiveSupport::Cache::Store::DEFAULT_POOL_OPTIONS`).
@@ -35,116 +34,11 @@ impl Default for PoolConfig {
     }
 }
 
-struct PoolInner<C> {
-    idle: Vec<C>,
-    checked_out: usize,
-    down_until: Option<Instant>,
-}
-
-/// Generic bounded blocking connection pool with optional dead-node cooldown.
-pub(crate) struct ConnPool<C> {
-    label: String,
-    max_size: usize,
-    pool_timeout: Duration,
-    down_retry_delay: Option<Duration>,
-    inner: Mutex<PoolInner<C>>,
-    available: Condvar,
-}
-
-impl<C> ConnPool<C> {
-    pub(crate) fn new(label: String, max_size: usize, pool_timeout: Duration, down_retry_delay: Option<Duration>) -> Self {
-        Self {
-            label,
-            max_size: max_size.max(1),
-            pool_timeout,
-            down_retry_delay,
-            inner: Mutex::new(PoolInner { idle: Vec::new(), checked_out: 0, down_until: None }),
-            available: Condvar::new(),
-        }
-    }
-
-    pub(crate) fn is_down(&self) -> bool {
-        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        match inner.down_until {
-            Some(until) if Instant::now() < until => true,
-            Some(_) => {
-                inner.down_until = None;
-                false
-            }
-            None => false,
-        }
-    }
-
-    pub(crate) fn mark_down(&self) {
-        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        inner.idle.clear();
-        if let Some(delay) = self.down_retry_delay {
-            inner.down_until = Some(Instant::now() + delay);
-        }
-    }
-
-    /// Checks out a connection (or dials one via `connect`), runs `op`, and returns
-    /// healthy connections to the pool while dropping broken ones.
-    pub(crate) fn with_conn<T>(
-        &self,
-        connect: impl FnOnce() -> Result<C>,
-        op: impl FnOnce(&mut C) -> Result<T>,
-        is_fatal_err: impl Fn(&Error) -> bool,
-    ) -> Result<T> {
-        let mut conn = self.checkout(connect)?;
-        let outcome = op(&mut conn);
-        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        inner.checked_out = inner.checked_out.saturating_sub(1);
-        match &outcome {
-            Ok(_) => {
-                inner.down_until = None;
-                inner.idle.push(conn);
-            }
-            Err(err) if is_fatal_err(err) => {
-                if let Some(delay) = self.down_retry_delay {
-                    inner.down_until = Some(Instant::now() + delay);
-                }
-            }
-            Err(_) => inner.idle.push(conn),
-        }
-        self.available.notify_one();
-        outcome
-    }
-
-    fn checkout(&self, connect: impl FnOnce() -> Result<C>) -> Result<C> {
-        let deadline = Instant::now() + self.pool_timeout;
-        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        loop {
-            if let Some(conn) = inner.idle.pop() {
-                inner.checked_out += 1;
-                return Ok(conn);
-            }
-            if inner.checked_out < self.max_size {
-                inner.checked_out += 1;
-                drop(inner);
-                match connect() {
-                    Ok(conn) => return Ok(conn),
-                    Err(err) => {
-                        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        guard.checked_out = guard.checked_out.saturating_sub(1);
-                        self.available.notify_one();
-                        drop(guard);
-                        self.mark_down();
-                        return Err(err);
-                    }
-                }
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(Error::Cache(CacheError::Store(format!("connection pool timed out for {}", self.label))));
-            }
-            let (guard, timeout_res) = self.available.wait_timeout(inner, deadline - now).unwrap_or_else(std::sync::PoisonError::into_inner);
-            inner = guard;
-            if timeout_res.timed_out() && inner.idle.is_empty() && inner.checked_out >= self.max_size {
-                return Err(Error::Cache(CacheError::Store(format!("connection pool timed out for {}", self.label))));
-            }
-        }
-    }
+/// Builds a lazy `r2d2::Pool` (`build_unchecked`) so store construction succeeds
+/// even if the remote cache server is temporarily unreachable at boot.
+pub(crate) fn build_r2d2_pool<M: r2d2::ManageConnection>(manager: M, pool_size: usize, pool_timeout: Duration, test_on_check_out: bool) -> r2d2::Pool<M> {
+    let max_size = u32::try_from(pool_size.max(1)).unwrap_or(u32::MAX);
+    r2d2::Pool::builder().max_size(max_size).min_idle(Some(0)).connection_timeout(pool_timeout).test_on_check_out(test_on_check_out).build_unchecked(manager)
 }
 
 // ---------------------------------------------------------------------------

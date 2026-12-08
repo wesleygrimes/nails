@@ -174,13 +174,7 @@ pub fn expand_cache_key<K: CacheKey + ?Sized>(key: &K, namespace: Option<&str>) 
 
 /// `ActiveSupport::Digest.hexdigest` (Rails 7+/8 default: first 32 hex chars of SHA-256).
 pub fn digest_hexdigest(bytes: &[u8]) -> String {
-    let hash = Sha256::digest(bytes);
-    let mut hex = String::with_capacity(32);
-    for b in &hash[..16] {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    hex
+    hex::encode(&Sha256::digest(bytes)[..16])
 }
 
 /// Expands, validates non-blank, and namespaces a cache key without truncating
@@ -213,11 +207,7 @@ pub fn truncate_key(key: String, max_key_size: Option<usize>) -> String {
         return key;
     }
     let suffix = format!(":hash:{}", digest_hexdigest(key.as_bytes()));
-    let truncate_at = limit.saturating_sub(suffix.len());
-    let mut end = truncate_at.min(key.len());
-    while end > 0 && !key.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = key.floor_char_boundary(limit.saturating_sub(suffix.len()).min(key.len()));
     format!("{}{suffix}", &key[..end])
 }
 

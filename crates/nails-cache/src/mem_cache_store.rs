@@ -1,59 +1,41 @@
 //! Memcached cache store (`ActiveSupport::Cache::MemCacheStore`).
 //!
-//! Direct port of `activesupport/lib/active_support/cache/mem_cache_store.rb`
-//! using a zero-dependency Memcached Binary Protocol client with connection
-//! pooling, Maglev consistent-hash clustering, dead-server failover, optional
-//! SASL PLAIN authentication, pipelined multi-key operations, and `LocalCache`.
+//! Backed by the `memcache` crate (`r2d2` connection pooling, binary/ASCII
+//! protocols, TCP/Unix/UDP transports, and SASL PLAIN authentication) with
+//! Maglev consistent-hash clustering, dead-server failover, Rails key escaping,
+//! `+5 min` `race_condition_ttl` padding, `LocalCache`, and failsafe handling.
 
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use memcache::{Client, CommandError, ConnectionManager, MemcacheError};
 use nails::cache::backend::{CacheStore, deserialize_entry, next_local_cache_id, padded_ttl_secs, serialize_entry};
 use nails::cache::{CacheError, Entry, MAX_KEY_SIZE, MergedOptions, Store, StoreOptions, truncate_key};
 use nails::error::{Error, Result};
+use url::Url;
 
 use crate::maglev_hash::MaglevHash;
-use crate::pool::{ConnPool, DEFAULT_POOL_SIZE, DEFAULT_POOL_TIMEOUT, DEFAULT_SOCKET_TIMEOUT, ErrorHandler, default_store_error_handler, failsafe_any};
+use crate::pool::{
+    DEFAULT_POOL_SIZE, DEFAULT_POOL_TIMEOUT, DEFAULT_SOCKET_TIMEOUT, ErrorHandler, PoolConfig, build_r2d2_pool, default_store_error_handler, failsafe_any,
+};
 
 /// Default Memcached address when none is configured (`127.0.0.1:11211`).
 pub const DEFAULT_MEMCACHE_SERVER: &str = "127.0.0.1:11211";
 /// Default backoff before retrying a failed Memcached server (60s).
 pub const DEFAULT_DOWN_RETRY_DELAY: Duration = Duration::from_secs(60);
 
-const REQ_MAGIC: u8 = 0x80;
-const RES_MAGIC: u8 = 0x81;
-
-const OP_GET: u8 = 0x00;
-const OP_SET: u8 = 0x01;
-const OP_ADD: u8 = 0x02;
-const OP_DELETE: u8 = 0x04;
-const OP_INCREMENT: u8 = 0x05;
-const OP_DECREMENT: u8 = 0x06;
-const OP_FLUSH: u8 = 0x08;
-const OP_NOOP: u8 = 0x0A;
-const OP_GETKQ: u8 = 0x0D;
-const OP_STAT: u8 = 0x10;
-const OP_SETQ: u8 = 0x11;
-const OP_SASL_AUTH: u8 = 0x21;
-
-const STATUS_OK: u16 = 0x0000;
-const STATUS_KEY_NOT_FOUND: u16 = 0x0001;
-const STATUS_KEY_EXISTS: u16 = 0x0002;
-const STATUS_ITEM_NOT_STORED: u16 = 0x0005;
-const STATUS_INCR_DECR_NON_NUMERIC: u16 = 0x0006;
-
 /// Memcached treats expiration values > 30 days as Unix timestamps rather than relative seconds.
 const MAX_RELATIVE_TTL_SECS: u64 = 30 * 24 * 3600;
+const STATUS_ITEM_NOT_STORED: u16 = 0x0005;
+const STATUS_INCR_DECR_NON_NUMERIC: u16 = 0x0006;
 
 /// Configuration for [`MemCacheStore`].
 #[derive(Clone)]
 pub struct MemCacheConfig {
-    /// One or more Memcached server addresses (`"host"` or `"host:port"`).
+    /// One or more Memcached server addresses (`"host"`, `"host:port"`, or `"memcache://..."`).
     /// When empty, falls back to `MEMCACHE_SERVERS` or `"127.0.0.1:11211"`.
     pub servers: Vec<String>,
     /// Optional SASL PLAIN username.
@@ -174,7 +156,7 @@ impl MemCacheConfig {
         self
     }
 
-    pub(crate) fn apply_pool(&mut self, pool: &crate::pool::PoolConfig) {
+    pub(crate) fn apply_pool(&mut self, pool: &PoolConfig) {
         self.pool_size = pool.pool_size.max(1);
         self.pool_timeout = pool.pool_timeout;
         self.connect_timeout = pool.connect_timeout;
@@ -192,45 +174,101 @@ impl MemCacheConfig {
         } else {
             vec![DEFAULT_MEMCACHE_SERVER.to_string()]
         };
-
-        raw.into_iter().map(|addr| normalize_server_addr(&addr)).collect()
+        raw.into_iter().map(|s| normalize_server_addr(&s)).collect()
     }
 }
 
-fn normalize_server_addr(addr: &str) -> String {
-    let trimmed = addr.trim().strip_prefix("memcache://").or_else(|| addr.trim().strip_prefix("memcached://")).unwrap_or(addr.trim());
+fn normalize_server_addr(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains("://") {
+        return trimmed.to_string();
+    }
     if trimmed.contains(':') { trimmed.to_string() } else { format!("{trimmed}:11211") }
+}
+
+fn build_server_url(addr: &str, cfg: &MemCacheConfig) -> Result<Url> {
+    let raw = if addr.contains("://") { addr.to_string() } else { format!("memcache://{addr}") };
+    let mut url = Url::parse(&raw).map_err(|e| Error::Cache(CacheError::Configuration(format!("invalid Memcached server {addr:?}: {e}"))))?;
+    if let (Some(user), Some(pass)) = (&cfg.username, &cfg.password) {
+        let _ = url.set_username(user);
+        let _ = url.set_password(Some(pass));
+    }
+    let timeout_secs = cfg.read_timeout.max(cfg.write_timeout).as_secs_f64();
+    let has_timeout = url.query_pairs().any(|(k, _)| k == "timeout");
+    if !has_timeout {
+        url.query_pairs_mut().append_pair("timeout", &format!("{timeout_secs}"));
+    }
+    Ok(url)
+}
+
+fn memcache_err(err: MemcacheError) -> Error {
+    Error::Cache(CacheError::Store(format!("Memcached error: {err}")))
+}
+
+struct ServerNode {
+    addr: String,
+    client: Client,
+    down_retry_delay: Duration,
+    down_until: Mutex<Option<Instant>>,
+}
+
+impl ServerNode {
+    fn new(addr: String, cfg: &MemCacheConfig) -> Result<Self> {
+        let url = build_server_url(&addr, cfg)?;
+        let pool = build_r2d2_pool(ConnectionManager::new(url), cfg.pool_size, cfg.pool_timeout, true);
+        let client = Client::with_pool(pool).map_err(memcache_err)?;
+        Ok(Self { addr, client, down_retry_delay: cfg.down_retry_delay, down_until: Mutex::new(None) })
+    }
+
+    fn is_down(&self) -> bool {
+        let mut guard = self.down_until.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match *guard {
+            Some(until) if Instant::now() < until => true,
+            Some(_) => {
+                *guard = None;
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn run<T>(&self, op: impl FnOnce(&Client) -> std::result::Result<T, MemcacheError>) -> Result<T> {
+        match op(&self.client) {
+            Ok(v) => {
+                *self.down_until.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                Ok(v)
+            }
+            Err(err) => {
+                if matches!(err, MemcacheError::IOError(_) | MemcacheError::PoolError(_)) {
+                    *self.down_until.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now() + self.down_retry_delay);
+                }
+                Err(memcache_err(err))
+            }
+        }
+    }
 }
 
 /// Memcached cache store (`ActiveSupport::Cache::MemCacheStore`).
 pub struct MemCacheStore {
     config: MemCacheConfig,
     ring: MaglevHash,
-    pools: HashMap<String, Arc<ServerPool>>,
+    nodes: HashMap<String, Arc<ServerNode>>,
     server_order: Vec<String>,
     local_cache_id: u64,
 }
 
 impl MemCacheStore {
     pub fn new(config: MemCacheConfig) -> Result<Self> {
-        let mut config = config;
-        if config.store_options.max_key_size.is_none() {
-            config.store_options.max_key_size = Some(MAX_KEY_SIZE);
-        }
         let servers = config.effective_servers();
-        let ring = MaglevHash::new(servers.iter().cloned())?;
-        let mut pools = HashMap::with_capacity(servers.len());
-        for addr in &servers {
-            pools.insert(addr.clone(), Arc::new(ServerPool::new(addr.clone(), &config)));
+        if servers.is_empty() {
+            return Err(Error::Cache(CacheError::Configuration("MemCacheStore requires at least one server".into())));
         }
-        Ok(Self { config, ring, pools, server_order: servers, local_cache_id: next_local_cache_id() })
-    }
-
-    /// Convenience constructor for one or more Memcached addresses.
-    pub fn connect(servers: impl IntoIterator<Item = impl Into<String>>) -> Result<Self> {
-        let mut cfg = MemCacheConfig::new();
-        cfg.servers(servers);
-        Self::new(cfg)
+        let ring = MaglevHash::new(servers.clone())?;
+        let mut nodes = HashMap::with_capacity(servers.len());
+        for addr in &servers {
+            nodes.insert(addr.clone(), Arc::new(ServerNode::new(addr.clone(), &config)?));
+        }
+        Ok(Self { config, ring, nodes, server_order: servers, local_cache_id: next_local_cache_id() })
     }
 
     pub fn into_store(self) -> Store {
@@ -245,9 +283,12 @@ impl MemCacheStore {
     pub fn stats(&self) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
         let mut out = BTreeMap::new();
         for addr in &self.server_order {
-            let pool = &self.pools[addr];
-            let server_stats = pool.with_conn(BinaryConn::stats)?;
-            out.insert(addr.clone(), server_stats);
+            let entries = self.nodes[addr].run(Client::stats)?;
+            let mut merged = BTreeMap::new();
+            for (_url, map) in entries {
+                merged.extend(map);
+            }
+            out.insert(addr.clone(), merged);
         }
         Ok(out)
     }
@@ -256,20 +297,19 @@ impl MemCacheStore {
         self.config.error_handler.as_ref()
     }
 
-    fn pool_for_key(&self, key: &str) -> Result<&Arc<ServerPool>> {
+    fn node_for_key(&self, key: &str) -> &Arc<ServerNode> {
         let primary = self.ring.node_str(key);
-        let pool = &self.pools[primary];
-        if !pool.is_marked_down() || self.server_order.len() == 1 {
-            return Ok(pool);
+        let node = &self.nodes[primary];
+        if !node.is_down() || self.server_order.len() == 1 {
+            return node;
         }
-        // Failover to the first healthy server when the primary is marked down.
         for candidate in &self.server_order {
-            let p = &self.pools[candidate];
-            if !p.is_marked_down() {
-                return Ok(p);
+            let n = &self.nodes[candidate];
+            if !n.is_down() {
+                return n;
             }
         }
-        Ok(pool)
+        node
     }
 
     fn serialize(&self, entry: &Entry, options: &MergedOptions) -> Result<Vec<u8>> {
@@ -294,18 +334,13 @@ impl CacheStore for MemCacheStore {
         Some(self.local_cache_id)
     }
 
-    /// Escapes `[\x00-\x20%\x7F-\xFF]` as uppercase `%XX`, then truncates to `max_key_size`
-    /// (`MemCacheStore#normalize_key`).
+    /// Escapes `[\x00-\x20%\x7F-\xFF]` as uppercase `%XX`, then truncates to `max_key_size`.
     fn normalize_key_for_store(&self, key: String, _options: &MergedOptions) -> String {
-        let escaped = escape_memcache_key(&key);
-        truncate_key(escaped, self.config.store_options.max_key_size)
+        truncate_key(escape_memcache_key(&key), self.config.store_options.max_key_size)
     }
 
     fn read_entry(&self, key: &str, options: &MergedOptions) -> Result<Option<Entry>> {
-        let raw = failsafe_any("read_entry", "None", None, self.error_handler(), || {
-            let pool = self.pool_for_key(key)?;
-            pool.with_conn(|c| c.get(key.as_bytes()))
-        })?;
+        let raw = failsafe_any("read_entry", "None", None, self.error_handler(), || self.node_for_key(key).run(|c| c.get::<Vec<u8>>(key)))?;
         Ok(raw.and_then(|bytes| self.deserialize(&bytes, options.raw)))
     }
 
@@ -313,8 +348,14 @@ impl CacheStore for MemCacheStore {
         let payload = self.serialize(&entry, options)?;
         let ttl = memcache_ttl(options);
         failsafe_any("write_entry", "false", false, self.error_handler(), || {
-            let pool = self.pool_for_key(key)?;
-            pool.with_conn(|c| if options.unless_exist { c.add(key.as_bytes(), &payload, ttl) } else { c.set(key.as_bytes(), &payload, ttl) })
+            self.node_for_key(key).run(|c| {
+                let res = if options.unless_exist { c.add(key, payload.as_slice(), ttl) } else { c.set(key, payload.as_slice(), ttl) };
+                match res {
+                    Ok(()) => Ok(true),
+                    Err(MemcacheError::CommandError(CommandError::KeyExists | CommandError::Unknown(STATUS_ITEM_NOT_STORED))) => Ok(false),
+                    Err(err) => Err(err),
+                }
+            })
         })
     }
 
@@ -322,86 +363,26 @@ impl CacheStore for MemCacheStore {
         if keys.is_empty() {
             return Ok(HashMap::new());
         }
-        let mut grouped: HashMap<&str, Vec<&[u8]>> = HashMap::new();
+        let mut grouped: HashMap<&str, Vec<&str>> = HashMap::new();
         for key in keys {
-            let server = self.pool_for_key(key)?.addr.as_str();
-            grouped.entry(server).or_default().push(key.as_bytes());
+            grouped.entry(self.node_for_key(key).addr.as_str()).or_default().push(key.as_str());
         }
 
         let mut results = HashMap::with_capacity(keys.len());
         for (addr, batch) in grouped {
-            let pool = &self.pools[addr];
-            let fetched = failsafe_any("read_multi_entries", "{}", HashMap::new(), self.error_handler(), || pool.with_conn(|c| c.get_multi(&batch)))?;
-            for (k_bytes, val_bytes) in fetched {
+            let fetched =
+                failsafe_any("read_multi_entries", "{}", HashMap::new(), self.error_handler(), || self.nodes[addr].run(|c| c.gets::<Vec<u8>>(&batch)))?;
+            for (k, val_bytes) in fetched {
                 if let Some(entry) = self.deserialize(&val_bytes, options.raw) {
-                    results.insert(String::from_utf8_lossy(&k_bytes).into_owned(), entry);
+                    results.insert(k, entry);
                 }
             }
         }
         Ok(results)
     }
 
-    fn write_multi_entries(&self, entries: Vec<(String, Entry)>, options: &MergedOptions) -> Result<bool> {
-        if entries.is_empty() {
-            return Ok(true);
-        }
-        if options.unless_exist {
-            let mut all_ok = true;
-            for (k, e) in entries {
-                if !self.write_entry(&k, e, options)? {
-                    all_ok = false;
-                }
-            }
-            return Ok(all_ok);
-        }
-
-        type EntryBatch = Vec<(Vec<u8>, Vec<u8>)>;
-        let ttl = memcache_ttl(options);
-        let mut grouped: HashMap<String, EntryBatch> = HashMap::new();
-        for (key, entry) in entries {
-            let payload = self.serialize(&entry, options)?;
-            let server = self.pool_for_key(&key)?.addr.clone();
-            grouped.entry(server).or_default().push((key.into_bytes(), payload));
-        }
-
-        let mut all_ok = true;
-        for (addr, batch) in grouped {
-            let pool = &self.pools[&addr];
-            let ok = failsafe_any("write_multi_entries", "false", false, self.error_handler(), || {
-                pool.with_conn(|c| c.set_multi(&batch, ttl))?;
-                Ok(true)
-            })?;
-            if !ok {
-                all_ok = false;
-            }
-        }
-        Ok(all_ok)
-    }
-
     fn delete_entry(&self, key: &str, _options: &MergedOptions) -> Result<bool> {
-        failsafe_any("delete_entry", "false", false, self.error_handler(), || {
-            let pool = self.pool_for_key(key)?;
-            pool.with_conn(|c| c.delete(key.as_bytes()))
-        })
-    }
-
-    fn delete_multi_entries(&self, keys: &[String], _options: &MergedOptions) -> Result<usize> {
-        if keys.is_empty() {
-            return Ok(0);
-        }
-        let mut grouped: HashMap<&str, Vec<&[u8]>> = HashMap::new();
-        for key in keys {
-            let server = self.pool_for_key(key)?.addr.as_str();
-            grouped.entry(server).or_default().push(key.as_bytes());
-        }
-
-        let mut total = 0;
-        for (addr, batch) in grouped {
-            let pool = &self.pools[addr];
-            let deleted = failsafe_any("delete_multi_entries", "0", 0, self.error_handler(), || pool.with_conn(|c| c.delete_multi(&batch)))?;
-            total += deleted;
-        }
-        Ok(total)
+        failsafe_any("delete_entry", "false", false, self.error_handler(), || self.node_for_key(key).run(|c| c.delete(key)))
     }
 
     fn increment_entry(&self, key: &str, amount: i64, _version: Option<&str>, options: &MergedOptions) -> Result<Option<i64>> {
@@ -411,8 +392,21 @@ impl CacheStore for MemCacheStore {
         let delta = amount as u64;
         let ttl = memcache_ttl_raw(options.expires_in);
         failsafe_any("increment", "None", None, self.error_handler(), || {
-            let pool = self.pool_for_key(key)?;
-            pool.with_conn(|c| c.incr(key.as_bytes(), delta, delta, ttl))
+            self.node_for_key(key).run(|c| {
+                // `memcache::Client::increment` initializes missing keys to 0 with TTL 0;
+                // `add` first matches Rails' `initial: amount, expires_in: ttl` atomically.
+                match c.add(key, delta.to_string().as_bytes(), ttl) {
+                    Ok(()) => Ok(Some(delta as i64)),
+                    Err(MemcacheError::CommandError(CommandError::KeyExists | CommandError::Unknown(STATUS_ITEM_NOT_STORED))) => {
+                        match c.increment(key, delta) {
+                            Ok(n) => Ok(Some(n as i64)),
+                            Err(MemcacheError::CommandError(CommandError::KeyNotFound | CommandError::Unknown(STATUS_INCR_DECR_NON_NUMERIC))) => Ok(None),
+                            Err(err) => Err(err),
+                        }
+                    }
+                    Err(err) => Err(err),
+                }
+            })
         })
     }
 
@@ -423,15 +417,21 @@ impl CacheStore for MemCacheStore {
         let delta = amount as u64;
         let ttl = memcache_ttl_raw(options.expires_in);
         failsafe_any("decrement", "None", None, self.error_handler(), || {
-            let pool = self.pool_for_key(key)?;
-            pool.with_conn(|c| c.decr(key.as_bytes(), delta, 0, ttl))
+            self.node_for_key(key).run(|c| match c.add(key, b"0".as_slice(), ttl) {
+                Ok(()) => Ok(Some(0)),
+                Err(MemcacheError::CommandError(CommandError::KeyExists | CommandError::Unknown(STATUS_ITEM_NOT_STORED))) => match c.decrement(key, delta) {
+                    Ok(n) => Ok(Some(n as i64)),
+                    Err(MemcacheError::CommandError(CommandError::KeyNotFound | CommandError::Unknown(STATUS_INCR_DECR_NON_NUMERIC))) => Ok(None),
+                    Err(err) => Err(err),
+                },
+                Err(err) => Err(err),
+            })
         })
     }
 
     fn clear_entries(&self, _options: &MergedOptions) -> Result<()> {
         for addr in &self.server_order {
-            let pool = &self.pools[addr];
-            failsafe_any("clear", "()", (), self.error_handler(), || pool.with_conn(BinaryConn::flush_all))?;
+            failsafe_any("clear", "()", (), self.error_handler(), || self.nodes[addr].run(Client::flush))?;
         }
         Ok(())
     }
@@ -479,326 +479,21 @@ fn memcache_ttl_raw(expires_in: Option<f64>) -> u32 {
     }
 }
 
-struct ServerPool {
-    addr: String,
-    connect_timeout: Duration,
-    read_timeout: Duration,
-    write_timeout: Duration,
-    username: Option<String>,
-    password: Option<String>,
-    pool: ConnPool<BinaryConn>,
-}
-
-impl ServerPool {
-    fn new(addr: String, cfg: &MemCacheConfig) -> Self {
-        let pool = ConnPool::new(addr.clone(), cfg.pool_size, cfg.pool_timeout, Some(cfg.down_retry_delay));
-        Self {
-            addr,
-            connect_timeout: cfg.connect_timeout,
-            read_timeout: cfg.read_timeout,
-            write_timeout: cfg.write_timeout,
-            username: cfg.username.clone(),
-            password: cfg.password.clone(),
-            pool,
-        }
-    }
-
-    fn is_marked_down(&self) -> bool {
-        self.pool.is_down()
-    }
-
-    fn with_conn<T>(&self, op: impl FnOnce(&mut BinaryConn) -> Result<T>) -> Result<T> {
-        self.pool.with_conn(
-            || BinaryConn::connect(&self.addr, self.connect_timeout, self.read_timeout, self.write_timeout, self.username.as_deref(), self.password.as_deref()),
-            op,
-            |err| matches!(err, Error::Cache(CacheError::Store(_))),
-        )
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Memcached Binary Protocol connection
-// ---------------------------------------------------------------------------
-
-struct BinaryConn {
-    stream: TcpStream,
-    opaque: u32,
-}
-
-struct BinaryResponse {
-    opcode: u8,
-    status: u16,
-    key: Vec<u8>,
-    value: Vec<u8>,
-}
-
-impl BinaryConn {
-    fn connect(
-        addr: &str,
-        connect_timeout: Duration,
-        read_timeout: Duration,
-        write_timeout: Duration,
-        username: Option<&str>,
-        password: Option<&str>,
-    ) -> Result<Self> {
-        let sock_addr = addr
-            .to_socket_addrs()
-            .map_err(|e| Error::Cache(CacheError::Store(format!("Memcached resolve {addr}: {e}"))))?
-            .next()
-            .ok_or_else(|| Error::Cache(CacheError::Store(format!("Memcached address {addr} resolved to nothing"))))?;
-
-        let stream =
-            TcpStream::connect_timeout(&sock_addr, connect_timeout).map_err(|e| Error::Cache(CacheError::Store(format!("Memcached connect {addr}: {e}"))))?;
-        let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(read_timeout));
-        let _ = stream.set_write_timeout(Some(write_timeout));
-
-        let mut conn = Self { stream, opaque: 0 };
-        if let (Some(user), Some(pass)) = (username, password) {
-            conn.sasl_plain_auth(user, pass)?;
-        }
-        Ok(conn)
-    }
-
-    fn next_opaque(&mut self) -> u32 {
-        self.opaque = self.opaque.wrapping_add(1);
-        self.opaque
-    }
-
-    fn write_frame(&mut self, opcode: u8, extras: &[u8], key: &[u8], value: &[u8]) -> Result<u32> {
-        let opaque = self.next_opaque();
-        let total_body = (extras.len() + key.len() + value.len()) as u32;
-        let mut header = [0u8; 24];
-        header[0] = REQ_MAGIC;
-        header[1] = opcode;
-        header[2..4].copy_from_slice(&(key.len() as u16).to_be_bytes());
-        header[4] = extras.len() as u8;
-        header[8..12].copy_from_slice(&total_body.to_be_bytes());
-        header[12..16].copy_from_slice(&opaque.to_be_bytes());
-
-        self.stream.write_all(&header).map_err(io_store_err)?;
-        if !extras.is_empty() {
-            self.stream.write_all(extras).map_err(io_store_err)?;
-        }
-        if !key.is_empty() {
-            self.stream.write_all(key).map_err(io_store_err)?;
-        }
-        if !value.is_empty() {
-            self.stream.write_all(value).map_err(io_store_err)?;
-        }
-        Ok(opaque)
-    }
-
-    fn read_response(&mut self) -> Result<BinaryResponse> {
-        let mut header = [0u8; 24];
-        self.stream.read_exact(&mut header).map_err(io_store_err)?;
-        if header[0] != RES_MAGIC {
-            return Err(Error::Cache(CacheError::Store(format!("invalid Memcached response magic 0x{:02x}", header[0]))));
-        }
-        let opcode = header[1];
-        let key_len = u16::from_be_bytes([header[2], header[3]]) as usize;
-        let extras_len = header[4] as usize;
-        let status = u16::from_be_bytes([header[6], header[7]]);
-        let total_body = u32::from_be_bytes([header[8], header[9], header[10], header[11]]) as usize;
-
-        let mut body = vec![0u8; total_body];
-        if total_body > 0 {
-            self.stream.read_exact(&mut body).map_err(io_store_err)?;
-        }
-        if extras_len + key_len > body.len() {
-            return Err(Error::Cache(CacheError::Store("truncated Memcached response body".into())));
-        }
-        let key = body[extras_len..extras_len + key_len].to_vec();
-        let value = body[extras_len + key_len..].to_vec();
-        Ok(BinaryResponse { opcode, status, key, value })
-    }
-
-    fn sasl_plain_auth(&mut self, username: &str, password: &str) -> Result<()> {
-        let mut payload = Vec::with_capacity(2 + username.len() + password.len());
-        payload.push(0);
-        payload.extend_from_slice(username.as_bytes());
-        payload.push(0);
-        payload.extend_from_slice(password.as_bytes());
-        self.write_frame(OP_SASL_AUTH, &[], b"PLAIN", &payload)?;
-        self.stream.flush().map_err(io_store_err)?;
-        let resp = self.read_response()?;
-        if resp.status != STATUS_OK {
-            return Err(Error::Cache(CacheError::Store(format!("Memcached SASL auth failed (status 0x{:04x})", resp.status))));
-        }
-        Ok(())
-    }
-
-    fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        self.write_frame(OP_GET, &[], key, &[])?;
-        self.stream.flush().map_err(io_store_err)?;
-        let resp = self.read_response()?;
-        match resp.status {
-            STATUS_OK => Ok(Some(resp.value)),
-            STATUS_KEY_NOT_FOUND => Ok(None),
-            other => Err(Error::Cache(CacheError::Store(format!("Memcached GET failed (status 0x{other:04x})")))),
-        }
-    }
-
-    fn get_multi(&mut self, keys: &[&[u8]]) -> Result<HashMap<Vec<u8>, Vec<u8>>> {
-        for key in keys {
-            self.write_frame(OP_GETKQ, &[], key, &[])?;
-        }
-        self.write_frame(OP_NOOP, &[], &[], &[])?;
-        self.stream.flush().map_err(io_store_err)?;
-
-        let mut results = HashMap::with_capacity(keys.len());
-        loop {
-            let resp = self.read_response()?;
-            if resp.opcode == OP_NOOP {
-                break;
-            }
-            if resp.status == STATUS_OK {
-                results.insert(resp.key, resp.value);
-            }
-        }
-        Ok(results)
-    }
-
-    fn set(&mut self, key: &[u8], value: &[u8], ttl: u32) -> Result<bool> {
-        let mut extras = [0u8; 8];
-        extras[4..8].copy_from_slice(&ttl.to_be_bytes());
-        self.write_frame(OP_SET, &extras, key, value)?;
-        self.stream.flush().map_err(io_store_err)?;
-        let resp = self.read_response()?;
-        match resp.status {
-            STATUS_OK => Ok(true),
-            STATUS_ITEM_NOT_STORED => Ok(false),
-            other => Err(Error::Cache(CacheError::Store(format!("Memcached SET failed (status 0x{other:04x})")))),
-        }
-    }
-
-    fn add(&mut self, key: &[u8], value: &[u8], ttl: u32) -> Result<bool> {
-        let mut extras = [0u8; 8];
-        extras[4..8].copy_from_slice(&ttl.to_be_bytes());
-        self.write_frame(OP_ADD, &extras, key, value)?;
-        self.stream.flush().map_err(io_store_err)?;
-        let resp = self.read_response()?;
-        match resp.status {
-            STATUS_OK => Ok(true),
-            STATUS_KEY_EXISTS | STATUS_ITEM_NOT_STORED => Ok(false),
-            other => Err(Error::Cache(CacheError::Store(format!("Memcached ADD failed (status 0x{other:04x})")))),
-        }
-    }
-
-    fn set_multi(&mut self, entries: &[(Vec<u8>, Vec<u8>)], ttl: u32) -> Result<()> {
-        let mut extras = [0u8; 8];
-        extras[4..8].copy_from_slice(&ttl.to_be_bytes());
-        for (key, value) in entries {
-            self.write_frame(OP_SETQ, &extras, key, value)?;
-        }
-        self.write_frame(OP_NOOP, &[], &[], &[])?;
-        self.stream.flush().map_err(io_store_err)?;
-        loop {
-            let resp = self.read_response()?;
-            if resp.opcode == OP_NOOP {
-                break;
-            }
-        }
-        Ok(())
-    }
-
-    fn delete(&mut self, key: &[u8]) -> Result<bool> {
-        self.write_frame(OP_DELETE, &[], key, &[])?;
-        self.stream.flush().map_err(io_store_err)?;
-        let resp = self.read_response()?;
-        match resp.status {
-            STATUS_OK => Ok(true),
-            STATUS_KEY_NOT_FOUND => Ok(false),
-            other => Err(Error::Cache(CacheError::Store(format!("Memcached DELETE failed (status 0x{other:04x})")))),
-        }
-    }
-
-    fn delete_multi(&mut self, keys: &[&[u8]]) -> Result<usize> {
-        for key in keys {
-            self.write_frame(OP_DELETE, &[], key, &[])?;
-        }
-        self.stream.flush().map_err(io_store_err)?;
-        let mut deleted = 0;
-        for _ in keys {
-            let resp = self.read_response()?;
-            if resp.status == STATUS_OK {
-                deleted += 1;
-            }
-        }
-        Ok(deleted)
-    }
-
-    fn incr(&mut self, key: &[u8], delta: u64, initial: u64, ttl: u32) -> Result<Option<i64>> {
-        self.counter_op(OP_INCREMENT, key, delta, initial, ttl)
-    }
-
-    fn decr(&mut self, key: &[u8], delta: u64, initial: u64, ttl: u32) -> Result<Option<i64>> {
-        self.counter_op(OP_DECREMENT, key, delta, initial, ttl)
-    }
-
-    fn counter_op(&mut self, opcode: u8, key: &[u8], delta: u64, initial: u64, ttl: u32) -> Result<Option<i64>> {
-        let mut extras = [0u8; 20];
-        extras[0..8].copy_from_slice(&delta.to_be_bytes());
-        extras[8..16].copy_from_slice(&initial.to_be_bytes());
-        extras[16..20].copy_from_slice(&ttl.to_be_bytes());
-        self.write_frame(opcode, &extras, key, &[])?;
-        self.stream.flush().map_err(io_store_err)?;
-        let resp = self.read_response()?;
-        match resp.status {
-            STATUS_OK if resp.value.len() == 8 => {
-                let n = u64::from_be_bytes(resp.value[..8].try_into().expect("8 bytes"));
-                Ok(Some(n as i64))
-            }
-            STATUS_KEY_NOT_FOUND | STATUS_INCR_DECR_NON_NUMERIC => Ok(None),
-            other => Err(Error::Cache(CacheError::Store(format!("Memcached counter op failed (status 0x{other:04x})")))),
-        }
-    }
-
-    fn flush_all(&mut self) -> Result<()> {
-        self.write_frame(OP_FLUSH, &[0u8; 4], &[], &[])?;
-        self.stream.flush().map_err(io_store_err)?;
-        let resp = self.read_response()?;
-        if resp.status != STATUS_OK {
-            return Err(Error::Cache(CacheError::Store(format!("Memcached FLUSH failed (status 0x{:04x})", resp.status))));
-        }
-        Ok(())
-    }
-
-    fn stats(&mut self) -> Result<BTreeMap<String, String>> {
-        self.write_frame(OP_STAT, &[], &[], &[])?;
-        self.stream.flush().map_err(io_store_err)?;
-        let mut out = BTreeMap::new();
-        loop {
-            let resp = self.read_response()?;
-            if resp.key.is_empty() && resp.value.is_empty() {
-                break;
-            }
-            out.insert(String::from_utf8_lossy(&resp.key).into_owned(), String::from_utf8_lossy(&resp.value).into_owned());
-        }
-        Ok(out)
-    }
-}
-
-fn io_store_err(err: std::io::Error) -> Error {
-    Error::Cache(CacheError::Store(format!("Memcached I/O error: {err}")))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn escapes_memcache_keys_matching_rails() {
-        assert_eq!(escape_memcache_key("hello world"), "hello%20world");
-        assert_eq!(escape_memcache_key("100%"), "100%25");
-        assert_eq!(escape_memcache_key("a\nb\x7f"), "a%0Ab%7F");
-        assert_eq!(escape_memcache_key("safe:key/1_2-3"), "safe:key/1_2-3");
+        assert_eq!(escape_memcache_key("simple/key:1"), "simple/key:1");
+        assert_eq!(escape_memcache_key("hello world%20\n\x00"), "hello%20world%2520%0A%00");
+        assert_eq!(escape_memcache_key("café"), "caf%C3%A9");
     }
 
     #[test]
     fn normalizes_server_addresses() {
         assert_eq!(normalize_server_addr("localhost"), "localhost:11211");
-        assert_eq!(normalize_server_addr("10.0.0.5:11212"), "10.0.0.5:11212");
-        assert_eq!(normalize_server_addr("memcached://cache.internal:11211"), "cache.internal:11211");
+        assert_eq!(normalize_server_addr("10.0.0.1:11212"), "10.0.0.1:11212");
+        assert_eq!(normalize_server_addr("memcache+unix:///tmp/mc.sock"), "memcache+unix:///tmp/mc.sock");
     }
 }

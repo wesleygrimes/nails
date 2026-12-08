@@ -188,7 +188,7 @@ mod live {
 
     use super::{RedisCacheConfig, SCAN_BATCH_SIZE};
     use crate::maglev_hash::MaglevHash;
-    use crate::pool::{ConnPool, ErrorHandler, failsafe_any};
+    use crate::pool::{ErrorHandler, build_r2d2_pool, failsafe_any};
 
     fn redis_err(err: redis::RedisError) -> Error {
         Error::Cache(CacheError::Store(format!("Redis error: {err}")))
@@ -555,37 +555,69 @@ mod live {
     }
 
     // -----------------------------------------------------------------------
-    // Pooled Redis connection per node (with Sentinel support)
+    // r2d2 pooled Redis connection per node (with Sentinel support)
     // -----------------------------------------------------------------------
 
-    struct RedisNodePool {
+    struct ManagedRedisConn {
+        conn: redis::Connection,
+        broken: bool,
+    }
+
+    struct RedisConnectionManager {
         url: String,
         sentinels: Vec<String>,
         sentinel_service_name: String,
         connect_timeout: Duration,
         read_timeout: Duration,
         write_timeout: Duration,
-        pool: ConnPool<redis::Connection>,
+    }
+
+    impl r2d2::ManageConnection for RedisConnectionManager {
+        type Connection = ManagedRedisConn;
+        type Error = Error;
+
+        fn connect(&self) -> Result<Self::Connection> {
+            Ok(ManagedRedisConn { conn: self.open_connection()?, broken: false })
+        }
+
+        fn is_valid(&self, conn: &mut Self::Connection) -> Result<()> {
+            let _: String = redis::cmd("PING").query(&mut conn.conn).map_err(redis_err)?;
+            Ok(())
+        }
+
+        fn has_broken(&self, conn: &mut Self::Connection) -> bool {
+            conn.broken
+        }
+    }
+
+    struct RedisNodePool {
+        pool: r2d2::Pool<RedisConnectionManager>,
     }
 
     impl RedisNodePool {
         fn new(url: String, cfg: &RedisCacheConfig) -> Self {
-            let pool = ConnPool::new(url.clone(), cfg.pool_size, cfg.pool_timeout, None);
-            Self {
+            let manager = RedisConnectionManager {
                 url,
                 sentinels: cfg.sentinels.clone(),
                 sentinel_service_name: cfg.effective_sentinel_service_name(),
                 connect_timeout: cfg.connect_timeout,
                 read_timeout: cfg.read_timeout,
                 write_timeout: cfg.write_timeout,
-                pool,
-            }
+            };
+            Self { pool: build_r2d2_pool(manager, cfg.pool_size, cfg.pool_timeout, false) }
         }
 
         fn with_conn<T>(&self, op: impl FnOnce(&mut redis::Connection) -> Result<T>) -> Result<T> {
-            self.pool.with_conn(|| self.open_connection(), op, |_| true)
+            let mut managed = self.pool.get().map_err(|e| Error::Cache(CacheError::Store(format!("Redis pool error: {e}"))))?;
+            let outcome = op(&mut managed.conn);
+            if outcome.is_err() {
+                managed.broken = true;
+            }
+            outcome
         }
+    }
 
+    impl RedisConnectionManager {
         fn open_connection(&self) -> Result<redis::Connection> {
             if !self.sentinels.is_empty() {
                 return self.open_sentinel_connection();

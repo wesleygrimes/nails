@@ -7,11 +7,13 @@
 use std::any::Any;
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+use percent_encoding::percent_decode_str;
 use regex::Regex;
+use tempfile::NamedTempFile;
 
 use crate::cache::entry::{Entry, EntryPayload};
 use crate::cache::key::{digest_hexdigest, truncate_key};
@@ -65,12 +67,12 @@ impl FileStore {
     /// Maps a normalized cache key to a filesystem path using Adler-32 directory
     /// sharding and 226-byte path segment chunking (`FileStore#normalize_key`).
     fn key_to_path(&self, key: &str) -> PathBuf {
-        let mut fname = encode_www_form_component(key);
+        let mut fname: String = form_urlencoded::byte_serialize(key.as_bytes()).collect();
         if fname.len() > FILEPATH_MAX_SIZE {
             fname = digest_hexdigest(key.as_bytes());
         }
 
-        let hash = adler32(fname.as_bytes());
+        let hash = adler2::adler32_slice(fname.as_bytes());
         let dir_1 = hash % 0x1000;
         let dir_2 = (hash / 0x1000) % 0x1000;
 
@@ -317,43 +319,8 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 fn atomic_write(root: &Path, target: &Path, bytes: &[u8]) -> Result<()> {
     let parent = target.parent().unwrap_or(root);
-    let mut nonce = [0u8; 8];
-    rand::fill(&mut nonce);
-    let tmp_name = format!(".nails_cache_tmp_{}_{:016x}", std::process::id(), u64::from_ne_bytes(nonce));
-    let tmp_path = parent.join(tmp_name);
-    fs::write(&tmp_path, bytes)?;
-    if let Err(err) = fs::rename(&tmp_path, target) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(Error::from(err));
-    }
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    tmp.write_all(bytes)?;
+    tmp.persist(target).map_err(|e| Error::from(e.error))?;
     Ok(())
-}
-
-/// `URI.encode_www_form_component`: leaves `[A-Za-z0-9*_.-]` unescaped, turns space into `+`.
-fn encode_www_form_component(s: &str) -> String {
-    const SAFE: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC.remove(b'*').remove(b'-').remove(b'.').remove(b'_').remove(b' ');
-    utf8_percent_encode(s, SAFE).to_string().replace(' ', "+")
-}
-
-/// Standard Adler-32 checksum (matching Ruby's `Zlib.adler32`).
-fn adler32(bytes: &[u8]) -> u32 {
-    const MOD_ADLER: u32 = 65_521;
-    let mut a: u32 = 1;
-    let mut b: u32 = 0;
-    for &byte in bytes {
-        a = (a + u32::from(byte)) % MOD_ADLER;
-        b = (b + a) % MOD_ADLER;
-    }
-    (b << 16) | a
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn adler32_matches_standard_test_vector() {
-        // RFC 1950 / Zlib.adler32("Wikipedia") == 0x11E60398
-        assert_eq!(adler32(b"Wikipedia"), 0x11E6_0398);
-    }
 }

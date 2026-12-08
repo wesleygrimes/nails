@@ -494,7 +494,7 @@ fn redis_failsafe_swallow_and_raising_handler() {
 
     // Default error handler swallows transient Redis failures.
     let tolerant = redis_store(vec![dead_url.clone()], |cfg| {
-        cfg.connect_timeout(Duration::from_millis(200));
+        cfg.pool_timeout(Duration::from_millis(200)).connect_timeout(Duration::from_millis(200));
     });
     assert_eq!(tolerant.read::<String>("k").unwrap(), None);
     assert!(!tolerant.write("k", &"v").unwrap());
@@ -502,7 +502,7 @@ fn redis_failsafe_swallow_and_raising_handler() {
 
     // Custom raising_error_handler re-raises Redis errors.
     let strict = redis_store(vec![dead_url], |cfg| {
-        cfg.connect_timeout(Duration::from_millis(200)).error_handler(Some(raising_error_handler()));
+        cfg.pool_timeout(Duration::from_millis(200)).connect_timeout(Duration::from_millis(200)).error_handler(Some(raising_error_handler()));
     });
     assert!(strict.read::<String>("k").is_err());
 }
