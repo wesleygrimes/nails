@@ -433,15 +433,26 @@ impl CacheStore for MemCacheStore {
         }
 
         let outcomes = self.run_per_server(grouped, |node, batch| {
-            failsafe_any("write_multi_entries", "false", false, self.error_handler(), || {
-                node.run(|c| {
-                    let mut all_written = true;
-                    for (key, payload) in batch {
-                        all_written &= write_one(c, key, payload, ttl, options.unless_exist)?;
+            let mut all_written = true;
+            for (key, payload) in batch {
+                let mut transport_err = false;
+                let ok = failsafe_any("write_multi_entries", "false", false, self.error_handler(), || {
+                    match node.run(|c| write_one(c, key, payload, ttl, options.unless_exist)) {
+                        Ok(written) => Ok(written),
+                        Err(err) => {
+                            if node.is_down() {
+                                transport_err = true;
+                            }
+                            Err(err)
+                        }
                     }
-                    Ok(all_written)
-                })
-            })
+                })?;
+                all_written &= ok;
+                if transport_err {
+                    break;
+                }
+            }
+            Ok(all_written)
         })?;
         Ok(outcomes.into_iter().all(|ok| ok))
     }

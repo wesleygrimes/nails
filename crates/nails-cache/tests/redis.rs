@@ -284,16 +284,20 @@ fn handle_redis_client(stream: TcpStream, state: Arc<MockRedisState>) {
                 map.insert(key.clone(), StoredValue { bytes: next.to_string().into_bytes(), expires_at });
                 write!(writer, ":{next}\r\n")
             }
-            "EXPIRE" => {
+            "EXPIRE" | "PEXPIRE" => {
                 let key = &args[1];
-                let secs: u64 = String::from_utf8_lossy(&args[2]).parse().unwrap_or(0);
+                let raw: u64 = String::from_utf8_lossy(&args[2]).parse().unwrap_or(0);
+                let dur = if cmd == "PEXPIRE" { Duration::from_millis(raw) } else { Duration::from_secs(raw) };
                 let nx = args.get(3).is_some_and(|a| String::from_utf8_lossy(a).eq_ignore_ascii_case("NX"));
                 let mut map = state.entries.lock().unwrap();
                 let applied = if let Some(entry) = map.get_mut(key) {
                     if nx && entry.expires_at.is_some() {
                         0
+                    } else if raw == 0 {
+                        map.remove(key);
+                        1
                     } else {
-                        entry.expires_at = Some(Instant::now() + Duration::from_secs(secs));
+                        entry.expires_at = Some(Instant::now() + dur);
                         1
                     }
                 } else {
@@ -301,13 +305,16 @@ fn handle_redis_client(stream: TcpStream, state: Arc<MockRedisState>) {
                 };
                 write!(writer, ":{applied}\r\n")
             }
-            "TTL" => {
+            "TTL" | "PTTL" => {
                 let map = state.entries.lock().unwrap();
                 let ttl: i64 = match map.get(&args[1]) {
                     None => -2,
                     Some(entry) => match entry.expires_at {
                         None => -1,
-                        Some(exp) => exp.saturating_duration_since(Instant::now()).as_secs() as i64,
+                        Some(exp) => {
+                            let rem = exp.saturating_duration_since(Instant::now());
+                            if cmd == "PTTL" { rem.as_millis() as i64 } else { rem.as_secs() as i64 }
+                        }
                     },
                 };
                 write!(writer, ":{ttl}\r\n")
@@ -638,6 +645,27 @@ fn redis_cluster_mode_slot_routing_multi_ops_counters_glob_stats_and_clear() {
 
     assert_eq!(store.increment_with("cl_cnt", 3, &CacheOptions::new().expires_in(Duration::from_secs(60))).unwrap(), Some(3));
     assert_eq!(store.decrement("cl_cnt", 1).unwrap(), Some(2));
+    // Sub-second counter TTL must use millisecond expiration rather than truncating to 0 and deleting the key.
+    assert_eq!(store.increment_with("cl_subsec", 1, &CacheOptions::new().expires_in(Duration::from_millis(500))).unwrap(), Some(1));
+    assert_eq!(store.read_counter("cl_subsec").unwrap(), Some(1));
+
+    // Nested `store_options: { cluster: true }` is honored, and `cluster: true` + `sentinels:` fails fast.
+    let yaml_nested = r#"
+production:
+  adapter: redis
+  nodes:
+    - redis://127.0.0.1:7000
+  store_options:
+    cluster: true
+"#;
+    let parsed_nested =
+        nails_cache::CacheEnvConfig::from_yaml_with_base(std::path::Path::new("."), yaml_nested, "production", nails_cache::SolidCacheConfig::default())
+            .unwrap()
+            .unwrap();
+    assert!(parsed_nested.redis.cluster);
+    let mut bad_cfg = RedisCacheConfig::new();
+    bad_cfg.url(n1.url()).cluster(true).sentinels(vec![n2.url()]);
+    assert!(RedisCacheStore::new(bad_cfg).is_err());
 
     // delete_multi across both cluster nodes.
     assert_eq!(store.delete_multi(&keys[..10]).unwrap(), 10);

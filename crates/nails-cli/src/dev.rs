@@ -14,6 +14,7 @@ use std::thread::{JoinHandle, sleep};
 use std::time::{Duration, Instant, SystemTime};
 
 const WATCHED: [&str; 4] = ["app", "config", "db", "src"];
+const RESTART_MARKERS: [&str; 2] = ["tmp/caching-dev.txt", "tmp/restart.txt"];
 
 pub fn server(root: &Path, args: &[String]) -> Result<(), String> {
     let port = flag(args, &["-p", "--port"]).or_else(|| std::env::var("PORT").ok()).unwrap_or_else(|| "3000".into());
@@ -23,34 +24,42 @@ pub fn server(root: &Path, args: &[String]) -> Result<(), String> {
 
     println!("=> Nails dev server: watching {} for changes (Ctrl-C to stop)", WATCHED.join("/, ") + "/");
     let mut snapshot = scan(root);
+    let mut markers = scan_restart_markers(root);
     let mut child: Option<Child> = None;
     let mut error_page: Option<ErrorPage> = None;
+    let mut needs_build = true;
 
     loop {
-        let started = Instant::now();
-        match build(root) {
-            Ok(()) => {
-                stop_child(&mut child);
-                if let Some(page) = error_page.take() {
-                    page.stop();
+        if needs_build {
+            let started = Instant::now();
+            match build(root) {
+                Ok(()) => {
+                    stop_child(&mut child);
+                    if let Some(page) = error_page.take() {
+                        page.stop();
+                    }
+                    println!("=> Compiled in {:.1}s", started.elapsed().as_secs_f64());
+                    let spawned = Command::new(&bin).args(args).current_dir(root).spawn().map_err(|e| format!("could not start {}: {e}", bin.display()))?;
+                    child = Some(spawned);
                 }
-                println!("=> Compiled in {:.1}s", started.elapsed().as_secs_f64());
-                let spawned = Command::new(&bin).args(args).current_dir(root).spawn().map_err(|e| format!("could not start {}: {e}", bin.display()))?;
-                child = Some(spawned);
-            }
-            Err(output) => {
-                eprintln!("{output}");
-                eprintln!("=> Build failed; serving the error at http://{addr} until it compiles.");
-                stop_child(&mut child);
-                if error_page.is_none() {
-                    error_page = ErrorPage::start(&addr, &output);
-                } else if let Some(page) = &error_page {
-                    page.update(&output);
+                Err(output) => {
+                    eprintln!("{output}");
+                    eprintln!("=> Build failed; serving the error at http://{addr} until it compiles.");
+                    stop_child(&mut child);
+                    if error_page.is_none() {
+                        error_page = ErrorPage::start(&addr, &output);
+                    } else if let Some(page) = &error_page {
+                        page.update(&output);
+                    }
                 }
             }
+        } else {
+            stop_child(&mut child);
+            let spawned = Command::new(&bin).args(args).current_dir(root).spawn().map_err(|e| format!("could not start {}: {e}", bin.display()))?;
+            child = Some(spawned);
         }
 
-        // Wait for a source change.
+        // Wait for a source or restart-marker change.
         loop {
             sleep(Duration::from_millis(400));
             if let Some(c) = child.as_mut()
@@ -71,10 +80,25 @@ pub fn server(root: &Path, args: &[String]) -> Result<(), String> {
                 snapshot = settled;
                 let what = changed.map_or_default(|p| p.strip_prefix(root).unwrap_or(&p).display().to_string());
                 println!("\n=> {what} changed; rebuilding...");
+                needs_build = true;
                 break;
+            }
+            let now_markers = scan_restart_markers(root);
+            if now_markers != markers {
+                let changed = RESTART_MARKERS.iter().find(|m| now_markers.get(**m) != markers.get(**m)).copied().unwrap_or("tmp/restart.txt");
+                markers = now_markers;
+                if error_page.is_none() {
+                    println!("\n=> {changed} changed; restarting...");
+                    needs_build = false;
+                    break;
+                }
             }
         }
     }
+}
+
+fn scan_restart_markers(root: &Path) -> BTreeMap<&'static str, Option<SystemTime>> {
+    RESTART_MARKERS.iter().map(|&rel| (rel, std::fs::metadata(root.join(rel)).and_then(|m| m.modified()).ok())).collect()
 }
 
 fn flag(args: &[String], names: &[&str]) -> Option<String> {

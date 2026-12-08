@@ -20,6 +20,17 @@ struct CachedPost {
 
 impl Validations for CachedPost {}
 
+#[nails::model]
+#[derive(Debug, Clone, Default)]
+struct CachedComment {
+    pub id: i64,
+    pub cached_post_id: i64,
+    pub body: String,
+    pub updated_at: DateTime,
+}
+
+impl Validations for CachedComment {}
+
 fn run_shared_store_suite(store: &Store) {
     // Basic read / write / exist / delete
     assert_eq!(store.read::<String>("missing").unwrap(), None);
@@ -397,6 +408,12 @@ fn relation_collection_cache_keys_sql_query_cache_and_top_level_shortcuts() {
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 title TEXT NOT NULL,
                 updated_at datetime(6) NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS cached_comments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                cached_post_id INTEGER NOT NULL,
+                body TEXT NOT NULL,
+                updated_at datetime(6) NOT NULL
             );",
         )
     })
@@ -419,6 +436,29 @@ fn relation_collection_cache_keys_sql_query_cache_and_top_level_shortcuts() {
     // Different filter produces a different query cache key.
     let filtered_key = CachedPost::where_eq("title", "Alpha").cache_key().unwrap();
     assert_ne!(filtered_key, all_key_1.cache_key());
+
+    // Long strings sharing a 50-byte prefix and equal-length blobs must not collide.
+    let prefix = "x".repeat(60);
+    let long_a = CachedPost::where_eq("title", format!("{prefix}-a")).cache_key().unwrap();
+    let long_b = CachedPost::where_eq("title", format!("{prefix}-b")).cache_key().unwrap();
+    assert_ne!(long_a, long_b);
+    let blob_a = CachedPost::query().where_("\"cached_posts\".\"title\" = ?", &[&vec![1_u8; 16]]).cache_key().unwrap();
+    let blob_b = CachedPost::query().where_("\"cached_posts\".\"title\" = ?", &[&vec![2_u8; 16]]).cache_key().unwrap();
+    assert_ne!(blob_a, blob_b);
+
+    // `distinct().cache_version()` counts distinct records even when timestamps tie.
+    nails::testing::freeze_time(|| {
+        let mut d1 = CachedPost { title: "Tie1".into(), ..CachedPost::default() };
+        d1.save().unwrap();
+        let mut d2 = CachedPost { title: "Tie2".into(), ..CachedPost::default() };
+        d2.save().unwrap();
+        let tied_v1 = CachedPost::query().where_("title LIKE 'Tie%'", &[]).distinct().cache_version().unwrap().unwrap();
+        assert!(tied_v1.starts_with("2-"), "expected 2 distinct records, got {tied_v1}");
+        d2.destroy().unwrap();
+        let tied_v2 = CachedPost::query().where_("title LIKE 'Tie%'", &[]).distinct().cache_version().unwrap().unwrap();
+        assert!(tied_v2.starts_with("1-"), "expected 1 distinct record after delete, got {tied_v2}");
+        d1.destroy().unwrap();
+    });
 
     // Limit subquery reflects the sliced count.
     let limited_ver = CachedPost::query().limit(1).cache_version().unwrap().unwrap();
@@ -491,7 +531,37 @@ fn relation_collection_cache_keys_sql_query_cache_and_top_level_shortcuts() {
     nails::record::cache(|| {
         let second: String = secondary_reader.query_row("SELECT val FROM items LIMIT 1", &[]).unwrap();
         assert_eq!(second, "v2");
+
+        // `BEGIN IMMEDIATE` clears pre-lock cached rows so write transactions observe concurrent updates.
+        secondary_writer.execute("UPDATE items SET val = 'v3'", &[]).unwrap();
+        secondary_reader.begin_immediate().unwrap();
+        let third: String = secondary_reader.query_row("SELECT val FROM items LIMIT 1", &[]).unwrap();
+        secondary_reader.commit().unwrap();
+        assert_eq!(third, "v3");
     });
+
+    // `reload()` and `.lock()` bypass the query cache inside `record::cache`.
+    nails::record::cache(|| {
+        let fetched = CachedPost::find(p1.id).unwrap();
+        let before_reload = nails::record::query_count();
+        let _cached_again = CachedPost::find(p1.id).unwrap();
+        assert_eq!(nails::record::query_count(), before_reload);
+        let _reloaded = fetched.reload().unwrap();
+        assert_eq!(nails::record::query_count(), before_reload + 1);
+        let _locked = CachedPost::query().where_eq("id", p1.id).lock().first().unwrap();
+        assert_eq!(nails::record::query_count(), before_reload + 2);
+    });
+
+    // Preloaded associations (`Loaded<M>`) serialize lazily so children retain `__nails_cache_key` / `__nails_cache_version`.
+    let mut cm = CachedComment { cached_post_id: p1.id, body: "First!".into(), ..CachedComment::default() };
+    cm.save().unwrap();
+    let comments_assoc =
+        Association::<CachedPost, CachedComment>::new("cached_comments", nails::assoc::AssociationKind::HasMany { foreign_key: "cached_post_id" });
+    let loaded = CachedPost::where_eq("id", p1.id).includes(comments_assoc).load_included().unwrap();
+    let view_val = minijinja::Value::from_serialize(&loaded[0]);
+    let child_val = view_val.get_attr("cached_comments").unwrap().get_item_by_index(0).unwrap();
+    assert_eq!(child_val.get_attr("__nails_cache_key").unwrap().as_str(), Some(cm.cache_key().as_str()));
+    assert_eq!(child_val.get_attr("__nails_cache_version").unwrap().as_str(), cm.cache_version().as_deref());
 
     // 3. Top-level `nails::cache::*_with`, `with_local_cache`, and `mute` shortcuts.
     nails::cache::install_store(MemoryStore::new());

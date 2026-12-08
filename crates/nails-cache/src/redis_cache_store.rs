@@ -276,6 +276,9 @@ mod live {
                 let _ = redis::Client::open(u.as_str())
                     .map_err(|e| Error::Cache(CacheError::Configuration(format!("invalid Redis URL {:?}: {e}", redact_url(u)))))?;
             }
+            if config.cluster && !config.sentinels.is_empty() {
+                return Err(Error::Cache(CacheError::Configuration("Redis Cluster mode cannot be combined with Redis Sentinel (`sentinels:`)".into())));
+            }
             for s in &config.sentinels {
                 let _ = redis::Client::open(s.as_str())
                     .map_err(|e| Error::Cache(CacheError::Configuration(format!("invalid Redis Sentinel URL {:?}: {e}", redact_url(s)))))?;
@@ -371,18 +374,18 @@ mod live {
         }
 
         fn change_counter(&self, key: &str, amount: i64, options: &MergedOptions) -> Result<i64> {
-            let Some(ttl_secs) = options.expires_in.filter(|&e| e > 0.0).map(|e| e as i64) else {
+            let Some(px_ms) = options.expires_in.filter(|&e| e > 0.0).map(|e| ((1000.0 * e).ceil() as u64).max(1)) else {
                 return self.query_key(key, redis::cmd("INCRBY").arg(key).arg(amount));
             };
             macro_rules! run_counter {
                 ($pipe:expr, $conn:expr, $supports_nx:expr) => {{
                     let (count, second): (i64, i64) = if $supports_nx {
-                        $pipe.cmd("INCRBY").arg(key).arg(amount).cmd("EXPIRE").arg(key).arg(ttl_secs).arg("NX").query($conn).map_err(redis_err)?
+                        $pipe.cmd("INCRBY").arg(key).arg(amount).cmd("PEXPIRE").arg(key).arg(px_ms).arg("NX").query($conn).map_err(redis_err)?
                     } else {
-                        $pipe.cmd("INCRBY").arg(key).arg(amount).cmd("TTL").arg(key).query($conn).map_err(redis_err)?
+                        $pipe.cmd("INCRBY").arg(key).arg(amount).cmd("PTTL").arg(key).query($conn).map_err(redis_err)?
                     };
                     if !$supports_nx && second < 0 {
-                        let _: () = redis::cmd("EXPIRE").arg(key).arg(ttl_secs).query($conn).map_err(redis_err)?;
+                        let _: () = redis::cmd("PEXPIRE").arg(key).arg(px_ms).query($conn).map_err(redis_err)?;
                     }
                     Ok(count)
                 }};

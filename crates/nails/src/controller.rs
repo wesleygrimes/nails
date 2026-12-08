@@ -754,6 +754,7 @@ impl Ctx {
         self.redirect_to(to)
     }
 
+    #[cfg(test)]
     pub(crate) fn csrf_token(&mut self) -> String {
         self.session.csrf_token()
     }

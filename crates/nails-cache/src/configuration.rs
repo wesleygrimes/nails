@@ -588,7 +588,8 @@ impl CacheEnvConfig {
             cfg.encrypt = enc;
         }
 
-        let redis_cluster = matches!(raw.top_store.cluster, Some(RawClusterOrBool::Bool(true)));
+        let redis_cluster = matches!(raw.top_store.cluster, Some(RawClusterOrBool::Bool(true)))
+            || matches!(raw.store_options.as_ref().and_then(|s| s.cluster.as_ref()), Some(RawClusterOrBool::Bool(true)));
         std::mem::take(&mut raw.top_store).apply_to(&mut cfg)?;
         if let Some(nested) = raw.store_options.take() {
             nested.apply_to(&mut cfg)?;

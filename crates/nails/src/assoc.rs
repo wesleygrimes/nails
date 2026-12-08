@@ -194,7 +194,7 @@ pub fn delete_restriction(name: &str, one: bool, raise: bool) -> Error {
     Error::RecordInvalid(errors)
 }
 
-type Slot = (Box<dyn Any + Send + Sync>, serde_json::Value);
+type Slot = (Box<dyn Any + Send + Sync>, fn(&dyn Any) -> serde_json::Value);
 
 /// Something `includes` can preload for a list of `O` records.
 pub trait Preload<O> {
@@ -315,7 +315,8 @@ impl<O: Model> Preload<O> for Polymorphic<O> {
 
     fn preload(&self, records: &[O]) -> Result<Vec<Slot>> {
         let pointers: Vec<(&str, i64)> = records.iter().map(self.pointer).collect();
-        let mut slots: Vec<Slot> = records.iter().map(|_| (Box::new(()) as Box<dyn Any + Send + Sync>, serde_json::Value::Null)).collect();
+        let mut slots: Vec<Slot> =
+            records.iter().map(|_| (Box::new(()) as Box<dyn Any + Send + Sync>, null_json as fn(&dyn Any) -> serde_json::Value)).collect();
         for (type_name, load) in &self.targets {
             let keys: Vec<Option<i64>> = pointers.iter().map(|(t, id)| (t == type_name).then_some(*id)).collect();
             for (slot, loaded) in slots.iter_mut().zip(load(&keys)?) {
@@ -328,14 +329,22 @@ impl<O: Model> Preload<O> for Polymorphic<O> {
     }
 }
 
+fn null_json(_: &dyn Any) -> serde_json::Value {
+    serde_json::Value::Null
+}
+
 fn many_slot<T: Serialize + Send + Sync + 'static>(records: Vec<T>) -> Slot {
-    let json = to_json(&records);
-    (Box::new(records), json)
+    fn serialize<T: Serialize + 'static>(value: &dyn Any) -> serde_json::Value {
+        to_json(value.downcast_ref::<Vec<T>>().expect("association slot type"))
+    }
+    (Box::new(records), serialize::<T>)
 }
 
 fn one_slot<T: Serialize + Send + Sync + 'static>(record: Option<T>) -> Slot {
-    let json = to_json(&record);
-    (Box::new(record), json)
+    fn serialize<T: Serialize + 'static>(value: &dyn Any) -> serde_json::Value {
+        to_json(value.downcast_ref::<Option<T>>().expect("association slot type"))
+    }
+    (Box::new(record), serialize::<T>)
 }
 
 /// A record with preloaded associations. Derefs to the record, and serializes
@@ -386,8 +395,8 @@ impl<M: Serialize> Serialize for Loaded<M> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         let mut value = serde_json::to_value(&self.record).map_err(serde::ser::Error::custom)?;
         if let serde_json::Value::Object(map) = &mut value {
-            for (name, (_, json)) in &self.associations {
-                map.insert(name.to_string(), json.clone());
+            for (name, (slot, serialize_slot)) in &self.associations {
+                map.insert(name.to_string(), serialize_slot(slot.as_ref()));
             }
         }
         value.serialize(serializer)

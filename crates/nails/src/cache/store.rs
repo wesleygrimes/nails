@@ -3,6 +3,7 @@
 //! `race_condition_ttl`, versioning, compression, and multi-key operations.
 
 use std::any::Any;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -128,6 +129,10 @@ type EventSubscriber = Arc<dyn Fn(&CacheEvent) + Send + Sync>;
 static EVENT_SUBSCRIBERS: RwLock<Vec<(u64, EventSubscriber)>> = RwLock::new(Vec::new());
 static NEXT_SUBSCRIBER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+thread_local! {
+    static LOCAL_MUTE_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
 /// Subscription guard returned by [`subscribe_events`]; unsubscribes on drop.
 pub struct EventSubscription {
     id: u64,
@@ -223,7 +228,7 @@ impl Store {
     }
 
     pub fn is_silenced(&self) -> bool {
-        self.silenced.load(Ordering::Relaxed)
+        self.silenced.load(Ordering::Relaxed) || LOCAL_MUTE_DEPTH.get() > 0
     }
 
     pub fn set_debug_logging(&self, enabled: bool) -> &Self {
@@ -232,14 +237,14 @@ impl Store {
     }
 
     pub fn mute<R>(&self, block: impl FnOnce() -> R) -> R {
-        let prev = self.silenced.swap(true, Ordering::Relaxed);
-        struct Restore<'a>(&'a AtomicBool, bool);
-        impl Drop for Restore<'_> {
+        LOCAL_MUTE_DEPTH.set(LOCAL_MUTE_DEPTH.get() + 1);
+        struct Guard;
+        impl Drop for Guard {
             fn drop(&mut self) {
-                self.0.store(self.1, Ordering::Relaxed);
+                LOCAL_MUTE_DEPTH.set(LOCAL_MUTE_DEPTH.get().saturating_sub(1));
             }
         }
-        let _guard = Restore(&self.silenced, prev);
+        let _guard = Guard;
         block()
     }
 

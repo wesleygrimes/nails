@@ -148,6 +148,19 @@ fn join_versions(parts: &[Option<String>]) -> Option<String> {
     (!versions.is_empty()).then(|| versions.join("/"))
 }
 
+pub(crate) fn join_cache_versions<S: AsRef<str>>(parts: &[S]) -> Option<String> {
+    let versions: Vec<&str> = parts.iter().map(AsRef::as_ref).filter(|v| !v.is_empty()).collect();
+    (!versions.is_empty()).then(|| versions.join("/"))
+}
+
+pub(crate) fn cache_id_from_env() -> Option<String> {
+    std::env::var("NAILS_CACHE_ID")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("RAILS_CACHE_ID").ok().filter(|s| !s.is_empty()))
+        .or_else(|| std::env::var("RAILS_APP_VERSION").ok().filter(|s| !s.is_empty()))
+}
+
 /// `ActiveSupport::Cache.expand_cache_key(key, namespace = nil)`.
 ///
 /// Prefixes optional `namespace` and `NAILS_CACHE_ID` / `RAILS_CACHE_ID` /
@@ -158,12 +171,7 @@ pub fn expand_cache_key<K: CacheKey + ?Sized>(key: &K, namespace: Option<&str>) 
         _ => String::new(),
     };
 
-    if let Some(prefix) = std::env::var("NAILS_CACHE_ID")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var("RAILS_CACHE_ID").ok().filter(|s| !s.is_empty()))
-        .or_else(|| std::env::var("RAILS_APP_VERSION").ok().filter(|s| !s.is_empty()))
-    {
+    if let Some(prefix) = cache_id_from_env() {
         expanded.push_str(&prefix);
         expanded.push('/');
     }
@@ -230,16 +238,47 @@ pub fn normalize_version<K: CacheKey + ?Sized>(key: &K, override_version: Option
     if let Some(v) = override_version { Some(v.to_string()) } else { key.cache_version() }
 }
 
+/// Splits `source` on unescaped top-level `|` alternations (ignoring `|` inside
+/// `(...)` groups or `[...]` character classes).
+fn split_top_level_alternation(source: &str) -> Vec<&str> {
+    let bytes = source.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut depth = 0usize;
+    let mut in_class = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 1,
+            b'[' if !in_class => in_class = true,
+            b']' if in_class => in_class = false,
+            b'(' if !in_class => depth += 1,
+            b')' if !in_class => depth = depth.saturating_sub(1),
+            b'|' if !in_class && depth == 0 => {
+                parts.push(&source[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    parts.push(&source[start..]);
+    parts
+}
+
 /// Adds the active namespace prefix to a regex pattern for `delete_matched`
 /// (`ActiveSupport::Cache::Store#key_matcher`).
 pub fn key_matcher(pattern: &Regex, namespace: Option<&str>) -> Result<Regex> {
     let Some(prefix) = namespace.filter(|s| !s.is_empty()) else {
         return Ok(pattern.clone());
     };
-    let source = pattern.as_str();
-    let body = if let Some(stripped) = source.strip_prefix('^') { stripped.to_string() } else { format!(".*{source}") };
     let escaped = regex::escape(prefix);
-    Regex::new(&format!("^{escaped}:{body}")).map_err(|e| Error::Cache(CacheError::InvalidArgument(format!("invalid cache key matcher regex: {e}"))))
+    let branches: Vec<String> = split_top_level_alternation(pattern.as_str())
+        .into_iter()
+        .map(|branch| if let Some(stripped) = branch.strip_prefix('^') { format!("(?:{stripped})") } else { format!(".*(?:{branch})") })
+        .collect();
+    let combined = if branches.len() == 1 { format!("^{escaped}:{}", branches[0]) } else { format!("^{escaped}:(?:{})", branches.join("|")) };
+    Regex::new(&combined).map_err(|e| Error::Cache(CacheError::InvalidArgument(format!("invalid cache key matcher regex: {e}"))))
 }
 
 #[cfg(test)]
@@ -278,5 +317,18 @@ mod tests {
         let scoped2 = key_matcher(&unanchored, Some("ns")).unwrap();
         assert!(scoped2.is_match("ns:bar_foo_baz"));
         assert!(!scoped2.is_match("other:bar_foo_baz"));
+
+        // Top-level alternation must not escape namespace scoping.
+        let alt = Regex::new("posts|comments").unwrap();
+        let scoped_alt = key_matcher(&alt, Some("app_a")).unwrap();
+        assert!(scoped_alt.is_match("app_a:views/posts/1"));
+        assert!(scoped_alt.is_match("app_a:views/comments/1"));
+        assert!(!scoped_alt.is_match("app_b:views/comments/1"));
+
+        let anchored_alt = Regex::new("^posts|comments").unwrap();
+        let scoped_aalt = key_matcher(&anchored_alt, Some("app_a")).unwrap();
+        assert!(scoped_aalt.is_match("app_a:posts/1"));
+        assert!(scoped_aalt.is_match("app_a:views/comments/1"));
+        assert!(!scoped_aalt.is_match("app_b:views/comments/1"));
     }
 }

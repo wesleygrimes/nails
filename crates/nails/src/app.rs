@@ -942,8 +942,10 @@ fn process(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
         Ok(mut r) => {
             if (200..300).contains(&r.status) || r.status == 304 {
                 r.headers.extend(std::mem::take(&mut ctx.validators));
-                if let Some(cc) = ctx.cache_control.take()
-                    && !r.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cache-control"))
+            }
+            if let Some(cc) = ctx.cache_control.take() {
+                let restrictive = cc == "no-cache" || cc == "no-store";
+                if (restrictive || (200..300).contains(&r.status) || r.status == 304) && !r.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cache-control"))
                 {
                     r.headers.push(("cache-control".into(), cc));
                 }
@@ -1467,6 +1469,14 @@ pub(crate) mod tests {
             c.expires_now();
             Ok(Response::text(200, "fresh"))
         });
+        routes.get("/now_422", |c: &mut Ctx| {
+            c.expires_now();
+            Ok(Response::text(422, "invalid"))
+        });
+        routes.get("/no_store_302", |c: &mut Ctx| {
+            c.expires_in(Duration::from_secs(60), crate::CacheControl::NoStore);
+            c.redirect_to("/now")
+        });
         routes.get("/forever", |c: &mut Ctx| {
             c.http_cache_forever(true);
             Ok(Response::text(200, "immutable"))
@@ -1484,6 +1494,10 @@ pub(crate) mod tests {
         );
         let now_resp = call(&app, "GET", "/now", &[], "");
         assert_eq!(header(&now_resp, "cache-control"), Some("no-cache"));
+        let now_422 = call(&app, "GET", "/now_422", &[], "");
+        assert_eq!(header(&now_422, "cache-control"), Some("no-cache"));
+        let no_store_302 = call(&app, "GET", "/no_store_302", &[], "");
+        assert_eq!(header(&no_store_302, "cache-control"), Some("no-store"));
         let forever_resp = call(&app, "GET", "/forever", &[], "");
         assert_eq!(header(&forever_resp, "cache-control"), Some("max-age=3155695200, public, immutable"));
 

@@ -6,7 +6,7 @@
 //! its own parameter types and its rows back into [`Row`]s.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -141,7 +141,12 @@ impl Hash for HashValue {
     }
 }
 
-type QueryCacheMap = HashMap<(String, Vec<HashValue>), Vec<Row>>;
+type QueryCacheKey = (String, Vec<HashValue>);
+type QueryCacheMap = HashMap<QueryCacheKey, Vec<Row>>;
+
+/// Maximum distinct `SELECT` result sets memoized per connection during a query-cache scope
+/// (matches Rails' `ActiveRecord::ConnectionAdapters::QueryCache::DEFAULT_SIZE`).
+const MAX_QUERY_CACHE_ENTRIES: usize = 100;
 
 #[derive(Default)]
 enum ConnectionQueryCache {
@@ -150,7 +155,44 @@ enum ConnectionQueryCache {
     Active {
         epoch: u64,
         entries: QueryCacheMap,
+        order: VecDeque<QueryCacheKey>,
     },
+}
+
+impl ConnectionQueryCache {
+    fn get(&mut self, epoch: u64, key: &QueryCacheKey) -> Option<Vec<Row>> {
+        match self {
+            Self::Active { epoch: stored, entries, .. } if *stored == epoch => entries.get(key).cloned(),
+            Self::Active { .. } => {
+                *self = Self::Empty;
+                None
+            }
+            Self::Empty => None,
+        }
+    }
+
+    fn insert(&mut self, epoch: u64, key: QueryCacheKey, rows: Vec<Row>) {
+        match self {
+            Self::Active { epoch: stored, entries, order } if *stored == epoch => {
+                if !entries.contains_key(&key) {
+                    if entries.len() >= MAX_QUERY_CACHE_ENTRIES
+                        && let Some(oldest) = order.pop_front()
+                    {
+                        entries.remove(&oldest);
+                    }
+                    order.push_back(key.clone());
+                }
+                entries.insert(key, rows);
+            }
+            _ => {
+                let mut entries = HashMap::new();
+                let mut order = VecDeque::new();
+                order.push_back(key.clone());
+                entries.insert(key, rows);
+                *self = Self::Active { epoch, entries, order };
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,20 +218,26 @@ fn is_cacheable_select(sql: &str) -> bool {
     if trimmed.contains(';') {
         return false;
     }
-    let Some(prefix) = trimmed.get(..7) else {
-        return false;
-    };
-    if !prefix[..6].eq_ignore_ascii_case("SELECT") || !prefix.as_bytes()[6].is_ascii_whitespace() {
+    let normalized = trimmed.split_ascii_whitespace().collect::<Vec<_>>().join(" ").to_ascii_uppercase();
+    if !normalized.starts_with("SELECT ") {
         return false;
     }
-    let upper = trimmed.to_ascii_uppercase();
-    !upper.contains(" FOR UPDATE") && !upper.contains(" FOR SHARE") && !upper.contains("PG_ADVISORY_") && !upper.contains(" RETURNING ")
+    !normalized.contains(" FOR UPDATE")
+        && !normalized.contains(" FOR NO KEY UPDATE")
+        && !normalized.contains(" FOR SHARE")
+        && !normalized.contains(" FOR KEY SHARE")
+        && !normalized.contains("PG_ADVISORY_")
+        && !normalized.contains(" RETURNING ")
 }
 
 fn preserves_query_cache(batch_sql: &str) -> bool {
     let trimmed = batch_sql.trim();
+    if trimmed.contains(';') {
+        return false;
+    }
+    // `BEGIN IMMEDIATE` is intentionally excluded: acquiring SQLite's write lock may wait
+    // on another writer's commit, invalidating any pre-lock cached rows.
     trimmed.eq_ignore_ascii_case("BEGIN")
-        || trimmed.eq_ignore_ascii_case("BEGIN IMMEDIATE")
         || trimmed.eq_ignore_ascii_case("COMMIT")
         || trimmed.starts_with("SAVEPOINT ")
         || trimmed.starts_with("RELEASE SAVEPOINT ")
@@ -661,32 +709,11 @@ impl Connection {
             && cacheable_sql
         {
             let key = (sql.to_string(), params.iter().cloned().map(HashValue).collect::<Vec<_>>());
-            {
-                let mut cache = self.query_cache.borrow_mut();
-                match &*cache {
-                    ConnectionQueryCache::Active { epoch: stored, entries } if *stored == epoch => {
-                        if let Some(hit) = entries.get(&key) {
-                            return Ok((hit.clone(), true));
-                        }
-                    }
-                    ConnectionQueryCache::Active { .. } => {
-                        *cache = ConnectionQueryCache::Empty;
-                    }
-                    ConnectionQueryCache::Empty => {}
-                }
+            if let Some(hit) = self.query_cache.borrow_mut().get(epoch, &key) {
+                return Ok((hit, true));
             }
             let rows = self.query_uncached(sql, params)?;
-            let mut cache = self.query_cache.borrow_mut();
-            match &mut *cache {
-                ConnectionQueryCache::Active { epoch: stored, entries } if *stored == epoch => {
-                    entries.insert(key, rows.clone());
-                }
-                _ => {
-                    let mut entries = HashMap::new();
-                    entries.insert(key, rows.clone());
-                    *cache = ConnectionQueryCache::Active { epoch, entries };
-                }
-            }
+            self.query_cache.borrow_mut().insert(epoch, key, rows.clone());
             return Ok((rows, false));
         }
 

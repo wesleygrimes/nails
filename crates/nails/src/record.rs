@@ -253,6 +253,36 @@ fn log_sql_with_cache(name: &str, sql: &str, binds: &[(String, Value)], started:
     crate::log(format!("  \x1b[1;36m{label} ({ms:.1}ms)\x1b[0m  \x1b[1;{color}m{sql}\x1b[0m{binds}"));
 }
 
+fn hash_bind_value(hasher: &mut sha2::Sha256, v: &Value) {
+    use sha2::Digest;
+
+    let write_bytes = |h: &mut sha2::Sha256, tag: u8, bytes: &[u8]| {
+        h.update([tag]);
+        h.update((bytes.len() as u64).to_le_bytes());
+        h.update(bytes);
+    };
+    match v {
+        Value::Null => hasher.update([0]),
+        Value::Integer(n) => {
+            hasher.update([1]);
+            hasher.update(n.to_le_bytes());
+        }
+        Value::Real(f) => {
+            hasher.update([2]);
+            hasher.update(f.to_bits().to_le_bytes());
+        }
+        Value::Decimal(d) => {
+            hasher.update([3]);
+            hasher.update(d.serialize());
+        }
+        Value::Text(s) => write_bytes(hasher, 4, s.as_bytes()),
+        Value::Blob(b) => write_bytes(hasher, 5, b),
+        Value::Bool(b) => hasher.update([6, u8::from(*b)]),
+        Value::DateTime(t) => write_bytes(hasher, 7, crate::db::format_datetime(t).as_bytes()),
+        Value::Date(d) => write_bytes(hasher, 8, d.format("%F").to_string().as_bytes()),
+    }
+}
+
 fn show_value(v: &Value) -> String {
     match v {
         Value::Null => "nil".into(),
@@ -876,7 +906,8 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks +
     }
 
     fn reload(&self) -> Result<Self> {
-        Self::find(self.id())
+        clear_query_cache();
+        uncached(|| Self::find(self.id()))
     }
 
     /// `post.with_lock { }`: reloads the record with `SELECT ... FOR UPDATE`
@@ -1321,16 +1352,21 @@ impl<M: Model> Relation<M> {
     /// `Post.where(...).cache_key`: stable query key (`"posts/query-<digest>"`)
     /// without hitting the database, matching Rails' `collection_cache_versioning`.
     pub fn cache_key(&self) -> Result<String> {
+        use sha2::{Digest, Sha256};
+
         self.check()?;
-        let mut signature = self.to_sql();
+        let mut hasher = Sha256::new();
+        let sql = self.to_sql();
+        hasher.update((sql.len() as u64).to_le_bytes());
+        hasher.update(sql.as_bytes());
+        hasher.update((self.binds.len() as u64).to_le_bytes());
         for (col, val) in &self.binds {
-            signature.push('\0');
-            signature.push_str(col);
-            signature.push('=');
-            signature.push_str(&show_value(val));
+            hasher.update((col.len() as u64).to_le_bytes());
+            hasher.update(col.as_bytes());
+            hash_bind_value(&mut hasher, val);
         }
-        let digest = crate::cache::digest_hexdigest(signature.as_bytes());
-        Ok(format!("{}/query-{}", M::TABLE, &digest[..32]))
+        let digest = hex::encode(&hasher.finalize()[..16]);
+        Ok(format!("{}/query-{digest}", M::TABLE))
     }
 
     /// `Post.where(...).cache_version`: computes `"<count>-<max_updated_at>"`
@@ -1347,8 +1383,23 @@ impl<M: Model> Relation<M> {
             let select = if has_updated_at { format!("COUNT(*), MAX({table}.\"updated_at\")") } else { "COUNT(*)".to_string() };
             format!("SELECT {select}{}", self.sql_from())
         } else {
-            let (select, inner_col) = if has_updated_at { ("COUNT(*), MAX(\"__nails_sub\".\"updated_at\")", "updated_at") } else { ("COUNT(*)", "id") };
-            let inner = self.select_sql(&format!("{table}.\"{inner_col}\""));
+            let select = if has_updated_at { "COUNT(*), MAX(\"__nails_sub\".\"updated_at\")" } else { "COUNT(*)" };
+            // Select full row columns under `DISTINCT` so tied timestamps do not collapse
+            // distinct records and PostgreSQL `ORDER BY` stays valid. Drop `ORDER BY` when
+            // unpaginated, matching `Relation::count`.
+            let inner_select = if self.distinct {
+                format!("{table}.*")
+            } else if has_updated_at {
+                format!("{table}.\"updated_at\"")
+            } else {
+                "1 AS one".to_string()
+            };
+            let inner = if self.limit.is_none() && self.offset.is_none() {
+                let distinct = if self.distinct { "DISTINCT " } else { "" };
+                format!("SELECT {distinct}{inner_select}{}", self.sql_from())
+            } else {
+                self.select_sql(&inner_select)
+            };
             format!("SELECT {select} FROM ({inner}) AS \"__nails_sub\"")
         };
         let (rows, cached) = with_connection(|c| c.query_with_status(&sql, &values))?;
@@ -1414,7 +1465,7 @@ impl<M: Model> Relation<M> {
             if self.lock && c.dialect() == Dialect::Postgres {
                 sql.push_str(" FOR UPDATE");
             }
-            let (raw, cached) = c.query_with_status(&sql, &values)?;
+            let (raw, cached) = if self.lock { uncached(|| c.query_with_status(&sql, &values))? } else { c.query_with_status(&sql, &values)? };
             let records = raw.iter().map(|row| self.record(row)).collect::<Result<Vec<M>>>()?;
             Ok((records, cached))
         })?;
@@ -1553,7 +1604,7 @@ impl<M: Model> Relation<M> {
             if let Some(after) = after {
                 rel = rel.where_(&format!("{column} > ?"), &[&after]);
             }
-            let batch = load(rel)?;
+            let batch = uncached(|| load(rel))?;
             let Some(last) = batch.last() else { return Ok(()) };
             after = Some(id(last));
             let done = (batch.len() as i64) < size;
