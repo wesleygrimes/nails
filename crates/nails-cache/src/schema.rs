@@ -26,24 +26,28 @@ fn db_key(db: Option<&DbConfig>) -> String {
 /// Executes `f` against either a dedicated cache shard database or Nails'
 /// primary thread-local database connection (`nails::record::with_connection`).
 pub fn with_cache_connection<T>(db: Option<&DbConfig>, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-    let Some(cfg) = db else {
-        return with_connection(f);
-    };
+    // Bypass Active Record's per-request SQL query cache so Solid Cache reads always
+    // observe external writes and expirations even when sharing the primary DB.
+    nails::record::uncached(|| {
+        let Some(cfg) = db else {
+            return with_connection(f);
+        };
 
-    let key = db_key(Some(cfg));
-    let conn = DEDICATED_CONNS.with(|cell| -> Result<Rc<Connection>> {
-        let mut map = cell.borrow_mut();
-        if let Some(existing) = map.get(&key)
-            && (existing.transaction_depth() > 0 || !existing.is_closed())
-        {
-            return Ok(existing.clone());
-        }
-        let fresh = Rc::new(Connection::open(cfg)?);
-        map.insert(key, fresh.clone());
-        Ok(fresh)
-    })?;
+        let key = db_key(Some(cfg));
+        let conn = DEDICATED_CONNS.with(|cell| -> Result<Rc<Connection>> {
+            let mut map = cell.borrow_mut();
+            if let Some(existing) = map.get(&key)
+                && (existing.transaction_depth() > 0 || !existing.is_closed())
+            {
+                return Ok(existing.clone());
+            }
+            let fresh = Rc::new(Connection::open(cfg)?);
+            map.insert(key, fresh.clone());
+            Ok(fresh)
+        })?;
 
-    f(&conn)
+        f(&conn)
+    })
 }
 
 /// Ensures `solid_cache_entries` and its three Solid Cache indexes exist.

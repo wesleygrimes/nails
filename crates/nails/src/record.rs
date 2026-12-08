@@ -196,6 +196,47 @@ thread_local! {
     static QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Clears any memoized SQL query results on this thread's database connection.
+pub fn clear_query_cache() {
+    CONNECTION.with(|cell| {
+        if let Some(conn) = cell.borrow().as_ref() {
+            conn.clear_query_cache();
+        }
+    });
+}
+
+/// Runs `f` with the Active Record SQL query cache enabled (`ActiveRecord::Base.cache`).
+///
+/// Identical `SELECT` queries run inside the block reuse memoized rows until any
+/// write, rollback, or the end of the outermost `cache` block clears them.
+pub fn cache<T>(f: impl FnOnce() -> T) -> T {
+    crate::db::enter_query_cache();
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if crate::db::exit_query_cache() == 0 {
+                clear_query_cache();
+            }
+        }
+    }
+    let _guard = Guard;
+    f()
+}
+
+/// Runs `f` bypassing the SQL query cache (`ActiveRecord::Base.uncached`),
+/// without discarding entries cached by an outer [`cache`] block.
+pub fn uncached<T>(f: impl FnOnce() -> T) -> T {
+    crate::db::enter_uncached();
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            crate::db::exit_uncached();
+        }
+    }
+    let _guard = Guard;
+    f()
+}
+
 /// SQL queries run on this thread so far (transactions excluded). Backs
 /// `assert_queries_count` in tests.
 pub fn query_count() -> usize {
@@ -203,9 +244,11 @@ pub fn query_count() -> usize {
 }
 
 pub(crate) fn log_sql(name: &str, sql: &str, binds: &[(String, Value)], started: Instant) {
-    if name != "TRANSACTION" {
+    let cached = crate::db::take_last_query_cached();
+    if name != "TRANSACTION" && !cached {
         QUERIES.set(QUERIES.get() + 1);
     }
+    let label = if cached { format!("CACHE {name}") } else { name.to_string() };
     let ms = started.elapsed().as_secs_f64() * 1000.0;
     let color = match sql.split_whitespace().next().unwrap_or("") {
         "SELECT" => "34",
@@ -221,7 +264,7 @@ pub(crate) fn log_sql(name: &str, sql: &str, binds: &[(String, Value)], started:
             binds.iter().map(|(k, v)| format!("[{k:?}, {}]", if crate::params::is_filtered(k) { "[FILTERED]".into() } else { show_value(v) })).collect();
         format!("  [{}]", shown.join(", "))
     };
-    crate::log(format!("  \x1b[1;36m{name} ({ms:.1}ms)\x1b[0m  \x1b[1;{color}m{sql}\x1b[0m{binds}"));
+    crate::log(format!("  \x1b[1;36m{label} ({ms:.1}ms)\x1b[0m  \x1b[1;{color}m{sql}\x1b[0m{binds}"));
 }
 
 fn show_value(v: &Value) -> String {
@@ -304,6 +347,24 @@ pub trait Callbacks {
 /// Anything that can stand in a URL segment: `post_path(@post)`.
 pub trait ToParam {
     fn to_param(&self) -> String;
+}
+
+/// Recyclable cache key and version computed for an [`Relation`] query
+/// (`ActiveRecord::Relation#cache_key` / `#cache_version`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CollectionCacheKey {
+    key: String,
+    version: Option<String>,
+}
+
+impl crate::cache::CacheKey for CollectionCacheKey {
+    fn cache_key(&self) -> String {
+        self.key.clone()
+    }
+
+    fn cache_version(&self) -> Option<String> {
+        self.version.clone()
+    }
 }
 
 /// Default `CacheKey::cache_key` for `#[nails::model]` types (`"posts/42"` or `"posts/new"`).
@@ -1269,6 +1330,80 @@ impl<M: Model> Relation<M> {
             Some(columns) => self.select_sql(&columns.iter().map(|c| format!("{table}.{}", quote_ident(c))).collect::<Vec<_>>().join(", ")),
             None => self.select_sql(&format!("{table}.*")),
         }
+    }
+
+    /// `Post.where(...).cache_key`: stable query key (`"posts/query-<digest>"`)
+    /// without hitting the database, matching Rails' `collection_cache_versioning`.
+    pub fn cache_key(&self) -> Result<String> {
+        self.check()?;
+        let mut signature = self.to_sql();
+        for (col, val) in &self.binds {
+            signature.push('\0');
+            signature.push_str(col);
+            signature.push('=');
+            signature.push_str(&show_value(val));
+        }
+        let digest = crate::cache::digest_hexdigest(signature.as_bytes());
+        Ok(format!("{}/query-{}", M::TABLE, &digest[..32]))
+    }
+
+    /// `Post.where(...).cache_version`: computes `"<count>-<max_updated_at>"`
+    /// (or `"<count>"` when empty or the model has no `updated_at` column) in one
+    /// aggregate query without loading rows.
+    pub fn cache_version(&self) -> Result<Option<String>> {
+        self.check()?;
+        let has_updated_at = M::COLUMNS.contains(&"updated_at");
+        let table = quote_ident(M::TABLE);
+        let values = bind_values(&self.binds);
+        let started = Instant::now();
+
+        if has_updated_at {
+            let sql = if self.limit.is_none() && self.offset.is_none() && !self.distinct {
+                format!("SELECT COUNT(*), MAX({table}.\"updated_at\"){}", self.sql_from())
+            } else {
+                let inner = self.select_sql(&format!("{table}.\"updated_at\""));
+                format!("SELECT COUNT(*), MAX(\"__nails_sub\".\"updated_at\") FROM ({inner}) AS \"__nails_sub\"")
+            };
+            let rows = with_connection(|c| c.query(&sql, &values))?;
+            log_sql(&format!("{} Cache Version", M::MODEL_NAME), &sql, &self.binds, started);
+            let Some(row) = rows.first() else {
+                return Ok(Some("0".to_string()));
+            };
+            let count: i64 = row.get_index(0)?;
+            if count == 0 {
+                return Ok(Some("0".to_string()));
+            }
+            let max_updated: Option<DateTime> = row.get_index(1)?;
+            Ok(Some(match max_updated {
+                Some(dt) => format!("{count}-{}", dt.format("%Y%m%d%H%M%S%6f")),
+                None => count.to_string(),
+            }))
+        } else {
+            let sql = if self.limit.is_none() && self.offset.is_none() && !self.distinct {
+                format!("SELECT COUNT(*){}", self.sql_from())
+            } else {
+                let inner = self.select_sql(&format!("{table}.\"id\""));
+                format!("SELECT COUNT(*) FROM ({inner}) AS \"__nails_sub\"")
+            };
+            let count: i64 = with_connection(|c| c.query_row(&sql, &values))?;
+            log_sql(&format!("{} Cache Version", M::MODEL_NAME), &sql, &self.binds, started);
+            Ok(Some(count.to_string()))
+        }
+    }
+
+    /// `Post.where(...).cache_key_with_version`: `"<table>/query-<digest>-<version>"`.
+    pub fn cache_key_with_version(&self) -> Result<String> {
+        let key = self.cache_key()?;
+        Ok(match self.cache_version()? {
+            Some(version) => format!("{key}-{version}"),
+            None => key,
+        })
+    }
+
+    /// Computes a recyclable [`CollectionCacheKey`] (implementing [`crate::CacheKey`])
+    /// that can be passed directly to `nails::cache::fetch(&key, ...)`.
+    pub fn to_cache_key(&self) -> Result<CollectionCacheKey> {
+        Ok(CollectionCacheKey { key: self.cache_key()?, version: self.cache_version()? })
     }
 
     fn select_sql(&self, select: &str) -> String {

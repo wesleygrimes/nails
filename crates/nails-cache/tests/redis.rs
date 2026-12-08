@@ -23,6 +23,8 @@ struct MockRedisState {
     stopped: AtomicBool,
     clients: Mutex<Vec<TcpStream>>,
     flushdb_calls: Mutex<usize>,
+    /// Optional `CLUSTER SLOTS` topology: `(start_slot, end_slot, host, port)` entries.
+    cluster_slots: Mutex<Vec<(u16, u16, String, u16)>>,
 }
 
 struct MockRedisCacheServer {
@@ -39,6 +41,7 @@ impl MockRedisCacheServer {
             stopped: AtomicBool::new(false),
             clients: Mutex::new(Vec::new()),
             flushdb_calls: Mutex::new(0),
+            cluster_slots: Mutex::new(Vec::new()),
         });
 
         let st = state.clone();
@@ -69,6 +72,10 @@ impl MockRedisCacheServer {
 
     fn flushdb_calls(&self) -> usize {
         *self.state.flushdb_calls.lock().unwrap()
+    }
+
+    fn set_cluster_slots(&self, slots: Vec<(u16, u16, String, u16)>) {
+        *self.state.cluster_slots.lock().unwrap() = slots;
     }
 }
 
@@ -313,6 +320,15 @@ fn handle_redis_client(stream: TcpStream, state: Arc<MockRedisState>) {
             "INFO" => {
                 let info = b"# Server\r\nredis_version:7.2.mock\r\nrole:master\r\n";
                 write_bulk(&mut writer, info)
+            }
+            "CLUSTER" => {
+                let slots = state.cluster_slots.lock().unwrap().clone();
+                write!(writer, "*{}\r\n", slots.len()).and_then(|()| {
+                    for (start, end, host, port) in slots {
+                        write!(writer, "*3\r\n:{start}\r\n:{end}\r\n*2\r\n${}\r\n{host}\r\n:{port}\r\n", host.len())?;
+                    }
+                    Ok(())
+                })
             }
             _ => writer.write_all(b"-ERR unknown command\r\n"),
         };
@@ -578,4 +594,65 @@ fn redis_single_connection_pool_counter_credential_redaction_and_cli_dispatch() 
         backend.run_command("cache:expire", &["cache:expire".into()], dir.path(), "production").unwrap(),
         Err(Error::Cache(CacheError::NotSupported(_)))
     ));
+}
+
+#[test]
+fn redis_cluster_mode_slot_routing_multi_ops_counters_glob_stats_and_clear() {
+    let n1 = MockRedisCacheServer::start();
+    let n2 = MockRedisCacheServer::start();
+
+    let topology = vec![(0_u16, 8191_u16, "127.0.0.1".to_string(), n1.addr.port()), (8192_u16, 16383_u16, "127.0.0.1".to_string(), n2.addr.port())];
+    n1.set_cluster_slots(topology.clone());
+    n2.set_cluster_slots(topology);
+
+    // YAML `cluster: true` + `nodes:` parses into RedisCacheConfig::cluster = true.
+    let yaml = format!("production:\n  adapter: redis\n  cluster: true\n  nodes:\n    - {}\n    - {}\n", n1.url(), n2.url());
+    let parsed = nails_cache::CacheEnvConfig::from_yaml(std::path::Path::new("/tmp"), &yaml, "production").unwrap().unwrap();
+    assert!(parsed.redis.cluster);
+    assert_eq!(parsed.redis.urls.len(), 2);
+
+    let store = redis_store(vec![n1.url(), n2.url()], |cfg| {
+        cfg.cluster(true).error_handler(Some(raising_error_handler()));
+    });
+
+    // Multi-key writes and reads span both slot halves without CROSSSLOT errors.
+    let items: Vec<(String, i64)> = (0..40).map(|i| (format!("cl_key_{i}"), i)).collect();
+    assert!(store.write_multi(&items).unwrap());
+    assert!(n1.entry_count() > 0, "expected keys routed to first slot range");
+    assert!(n2.entry_count() > 0, "expected keys routed to second slot range");
+    assert_eq!(n1.entry_count() + n2.entry_count(), 40);
+
+    let keys: Vec<String> = items.iter().map(|(k, _)| k.clone()).collect();
+    let read = store.read_multi::<i64, _>(&keys).unwrap();
+    assert_eq!(read.len(), 40);
+    for i in 0..40 {
+        assert_eq!(read[&format!("cl_key_{i}")], i);
+    }
+
+    // Single-key CRUD, GETDEL, unless_exist, counters.
+    assert!(store.write_with("cl_once", &"first", &CacheOptions::new().unless_exist(true)).unwrap());
+    assert!(!store.write_with("cl_once", &"second", &CacheOptions::new().unless_exist(true)).unwrap());
+    let taken: Option<String> = store.read_with("cl_once", &CacheOptions::new().delete(true)).unwrap();
+    assert_eq!(taken.as_deref(), Some("first"));
+    assert_eq!(store.read::<String>("cl_once").unwrap(), None);
+
+    assert_eq!(store.increment_with("cl_cnt", 3, &CacheOptions::new().expires_in(Duration::from_secs(60))).unwrap(), Some(3));
+    assert_eq!(store.decrement("cl_cnt", 1).unwrap(), Some(2));
+
+    // delete_multi across both cluster nodes.
+    assert_eq!(store.delete_multi(&keys[..10]).unwrap(), 10);
+    assert_eq!(store.read_multi::<i64, _>(&keys).unwrap().len(), 30);
+
+    // delete_matched_glob scans and unlinks across both primaries.
+    store.delete_matched_glob("cl_key_*").unwrap();
+    assert_eq!(store.read_multi::<i64, _>(&keys).unwrap().len(), 0);
+
+    // stats() collects INFO from both primaries.
+    let stats = store.downcast_ref::<RedisCacheStore>().unwrap().stats().unwrap();
+    assert_eq!(stats.len(), 2);
+
+    // clear() runs FLUSHDB across all primaries.
+    store.clear().unwrap();
+    assert_eq!(n1.flushdb_calls(), 1);
+    assert_eq!(n2.flushdb_calls(), 1);
 }

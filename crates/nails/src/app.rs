@@ -758,28 +758,31 @@ fn is_digested(path: &str) -> bool {
 
 /// The full request lifecycle, run on a blocking worker thread.
 ///
-/// Wraps each request in `Rails.cache.with_local_cache` (matching Rails'
-/// `ActiveSupport::Cache::Strategy::LocalCache::Middleware`).
+/// Wraps each request in `Rails.cache.with_local_cache` and
+/// `ActiveRecord::Base.cache` (matching Rails' `LocalCache::Middleware` and
+/// `ActiveRecord::QueryCache`).
 pub(crate) fn dispatch(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
     let cache = crate::cache::store();
     cache.with_local_cache(|| {
-        if !app.force_ssl {
-            return process(app, request, body);
-        }
-        if !request.is_ssl() {
-            if is_health_check(&app, &request) {
+        crate::record::cache(|| {
+            if !app.force_ssl {
                 return process(app, request, body);
             }
-            return redirect_to_https(&app, &request);
-        }
-        let mut response = process(app, request, body);
-        response.headers.push(("strict-transport-security".into(), "max-age=63072000; includeSubDomains".into()));
-        for (name, value) in &mut response.headers {
-            if name == "set-cookie" && !value.split(';').any(|attr| attr.trim().eq_ignore_ascii_case("secure")) {
-                value.push_str("; secure");
+            if !request.is_ssl() {
+                if is_health_check(&app, &request) {
+                    return process(app, request, body);
+                }
+                return redirect_to_https(&app, &request);
             }
-        }
-        response
+            let mut response = process(app, request, body);
+            response.headers.push(("strict-transport-security".into(), "max-age=63072000; includeSubDomains".into()));
+            for (name, value) in &mut response.headers {
+                if name == "set-cookie" && !value.split(';').any(|attr| attr.trim().eq_ignore_ascii_case("secure")) {
+                    value.push_str("; secure");
+                }
+            }
+            response
+        })
     })
 }
 
@@ -915,6 +918,8 @@ fn process(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
         log_lines: vec![],
         current: HashMap::new(),
         validators: vec![],
+        cache_control: None,
+        fragment_cache_keys: vec![],
     };
 
     // protect_from_forgery with: :exception
@@ -937,6 +942,11 @@ fn process(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
         Ok(mut r) => {
             if (200..300).contains(&r.status) || r.status == 304 {
                 r.headers.extend(std::mem::take(&mut ctx.validators));
+                if let Some(cc) = ctx.cache_control.take()
+                    && !r.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cache-control"))
+                {
+                    r.headers.push(("cache-control".into(), cc));
+                }
             }
             r
         }
@@ -1437,6 +1447,73 @@ pub(crate) mod tests {
         assert_eq!(call(&app, "GET", "/posts/1", &[("if-modified-since", "Thu, 01 Jan 2026 00:00:00 GMT")], "").status, 200);
         assert_eq!(call(&app, "GET", "/posts/1", &[("if-none-match", "W/\"other\"")], "").status, 200);
         assert_eq!(call(&app, "PATCH", "/posts/1", &[("if-none-match", &etag)], "").status, 200);
+    }
+
+    #[test]
+    fn http_cache_control_helpers_set_expected_headers() {
+        let mut routes = Routes::new();
+        routes.get("/public", |c: &mut Ctx| {
+            c.expires_in(
+                Duration::from_secs(300),
+                crate::CacheControl::public()
+                    .s_maxage(Duration::from_secs(600))
+                    .must_revalidate(true)
+                    .stale_while_revalidate(Duration::from_secs(60))
+                    .stale_if_error(Duration::from_secs(3600)),
+            );
+            Ok(Response::text(200, "public"))
+        });
+        routes.get("/now", |c: &mut Ctx| {
+            c.expires_now();
+            Ok(Response::text(200, "fresh"))
+        });
+        routes.get("/forever", |c: &mut Ctx| {
+            c.http_cache_forever(true);
+            Ok(Response::text(200, "immutable"))
+        });
+        routes.get("/combined", |c: &mut Ctx| {
+            c.expires_in_public(Duration::from_secs(120));
+            Ok(c.fresh_when(Some("combined/v1"), None).unwrap_or_else(|| Response::text(200, "body")))
+        });
+
+        let app = Arc::new(app("test", routes));
+        let pub_resp = call(&app, "GET", "/public", &[], "");
+        assert_eq!(
+            header(&pub_resp, "cache-control"),
+            Some("max-age=300, public, s-maxage=600, must-revalidate, stale-while-revalidate=60, stale-if-error=3600")
+        );
+        let now_resp = call(&app, "GET", "/now", &[], "");
+        assert_eq!(header(&now_resp, "cache-control"), Some("no-cache"));
+        let forever_resp = call(&app, "GET", "/forever", &[], "");
+        assert_eq!(header(&forever_resp, "cache-control"), Some("max-age=3155695200, public, immutable"));
+
+        let first = call(&app, "GET", "/combined", &[], "");
+        let etag = header(&first, "etag").unwrap().to_string();
+        assert_eq!(header(&first, "cache-control"), Some("max-age=120, public"));
+        let not_modified = call(&app, "GET", "/combined", &[("if-none-match", &etag)], "");
+        assert_eq!(not_modified.status, 304);
+        assert_eq!(header(&not_modified, "cache-control"), Some("max-age=120, public"));
+
+        // Controller fragment helpers (`fragment_cache_key`, `write_fragment`, `read_fragment`, `fragment_exist`, `expire_fragment`).
+        let _guard = CABLE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev = crate::cache::store();
+        crate::cache::install_store(crate::cache::MemoryStore::new());
+        let mut frag_routes = Routes::new();
+        frag_routes.get("/frag", |c: &mut Ctx| {
+            c.fragment_cache_key("v1");
+            assert_eq!(c.combined_fragment_cache_key("sidebar"), "views/v1/sidebar");
+            assert!(!c.fragment_exist("sidebar")?);
+            c.write_fragment("sidebar", "<aside>nav</aside>")?;
+            assert!(c.fragment_exist("sidebar")?);
+            let hit = c.read_fragment("sidebar")?.unwrap();
+            assert!(c.expire_fragment("sidebar")?);
+            assert!(!c.fragment_exist("sidebar")?);
+            Ok(Response::html(200, hit))
+        });
+        let frag_app = Arc::new(self::app("test", frag_routes));
+        let frag_resp = call(&frag_app, "GET", "/frag", &[], "");
+        assert_eq!((frag_resp.status, body(&frag_resp)), (200, "<aside>nav</aside>".into()));
+        crate::cache::install_store(prev);
     }
 
     #[test]

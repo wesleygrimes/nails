@@ -37,8 +37,9 @@ Inside an application:
   nails jobs:status | jobs:work_off          Show queue counts / run due jobs once
   nails jobs:clear                           Delete finished jobs older than a day
   nails cable:status | cable:trim            Show Solid Cable counts / trim expired messages
+  nails dev:cache                            Toggle development caching (tmp/caching-dev.txt)
   nails cache:status | cache:clear | cache:expire
-                                             Show Solid Cache stats / clear / expire entries
+                                             Show cache stats / clear cache / expire Solid Cache entries
   nails test                                 Run the test suite (except system tests)
   nails test:system                          Run the system tests in test/system (headless Chrome)
   nails version (-v)                         Show the Nails version";
@@ -79,6 +80,7 @@ fn main() {
         }),
         "credentials:edit" => app_root().and_then(|root| credentials::edit(&root, rest)),
         "credentials:show" => app_root().and_then(|root| credentials::show(&root, rest)),
+        "dev:cache" => app_root().and_then(|root| toggle_dev_cache(&root)),
         "console" | "c" => app_root().and_then(|root| runner::console(&root)),
         "runner" | "r" => app_root().and_then(|root| runner::runner(&root, rest)),
         "dbconsole" | "db" => app_root().and_then(|root| runner::dbconsole(&root)),
@@ -92,6 +94,21 @@ fn main() {
         eprintln!("{e}");
         exit(1);
     }
+}
+
+/// `bin/rails dev:cache`: toggles `tmp/caching-dev.txt` to enable or disable caching in development.
+fn toggle_dev_cache(root: &Path) -> Result<(), String> {
+    let marker = root.join("tmp/caching-dev.txt");
+    if marker.exists() {
+        std::fs::remove_file(&marker).map_err(|e| format!("Could not remove {}: {e}", marker.display()))?;
+        println!("Development mode is no longer being cached.");
+    } else {
+        let tmp_dir = root.join("tmp");
+        std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("Could not create {}: {e}", tmp_dir.display()))?;
+        std::fs::write(&marker, "").map_err(|e| format!("Could not create {}: {e}", marker.display()))?;
+        println!("Development mode is now being cached.");
+    }
+    Ok(())
 }
 
 /// Walks up from the current directory to the app root (has `config/routes.rs`).

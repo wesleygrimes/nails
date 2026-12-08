@@ -283,6 +283,7 @@ impl SolidCacheConfig {
 #[derive(Clone, Debug)]
 pub struct CacheEnvConfig {
     pub adapter: String,
+    pub dev_cache: bool,
     pub file_path: Option<String>,
     pub memory_size: Option<usize>,
     pub max_prune_time: Option<Duration>,
@@ -300,6 +301,7 @@ pub struct CacheEnvConfig {
 struct RawCacheEnv {
     #[serde(alias = "store")]
     adapter: Option<String>,
+    dev_cache: Option<bool>,
     path: Option<String>,
     size: Option<ScalarVal>,
     max_prune_time: Option<ScalarVal>,
@@ -312,7 +314,7 @@ struct RawCacheEnv {
     top_store: RawStoreOptions,
     store_options: Option<RawStoreOptions>,
     // Network store fields (Redis / Memcached)
-    #[serde(alias = "url")]
+    #[serde(alias = "url", alias = "nodes")]
     urls: Option<OneOrMany>,
     #[serde(alias = "addresses")]
     servers: Option<OneOrMany>,
@@ -351,8 +353,15 @@ struct RawStoreOptions {
     max_key_bytesize: Option<ScalarVal>,
     active_record_instrumentation: Option<bool>,
     shards: Nullable<Vec<String>>,
-    cluster: Option<RawCluster>,
+    cluster: Option<RawClusterOrBool>,
     clusters: Option<Vec<RawCluster>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawClusterOrBool {
+    Bool(bool),
+    Shards(RawCluster),
 }
 
 #[derive(Deserialize, Default)]
@@ -579,6 +588,7 @@ impl CacheEnvConfig {
             cfg.encrypt = enc;
         }
 
+        let redis_cluster = matches!(raw.top_store.cluster, Some(RawClusterOrBool::Bool(true)));
         std::mem::take(&mut raw.top_store).apply_to(&mut cfg)?;
         if let Some(nested) = raw.store_options.take() {
             nested.apply_to(&mut cfg)?;
@@ -590,7 +600,10 @@ impl CacheEnvConfig {
         }
 
         let pool_cfg = raw.pool.to_pool_config()?;
-        let redis = build_redis_config(&raw, net_store_opts.clone(), &pool_cfg)?;
+        let mut redis = build_redis_config(&raw, net_store_opts.clone(), &pool_cfg)?;
+        if redis_cluster {
+            redis.cluster = true;
+        }
         let memcache = build_memcache_config(&raw, net_store_opts, &pool_cfg)?;
 
         let memory_size = match raw.size {
@@ -602,7 +615,16 @@ impl CacheEnvConfig {
             None => None,
         };
 
-        Ok(Some(Self { adapter, file_path: raw.path, memory_size, max_prune_time, solid_cache: cfg.normalized(), redis, memcache }))
+        Ok(Some(Self {
+            adapter,
+            dev_cache: raw.dev_cache.unwrap_or(false),
+            file_path: raw.path,
+            memory_size,
+            max_prune_time,
+            solid_cache: cfg.normalized(),
+            redis,
+            memcache,
+        }))
     }
 }
 
@@ -675,7 +697,7 @@ impl RawStoreOptions {
             Nullable::Null => cfg.shards = None,
             Nullable::Set(s) => cfg.shards = Some(s),
             Nullable::Unset => {
-                if let Some(cluster) = self.cluster {
+                if let Some(RawClusterOrBool::Shards(cluster)) = self.cluster {
                     if let Some(s) = cluster.shards {
                         cfg.shards = Some(s);
                     }

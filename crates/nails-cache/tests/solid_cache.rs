@@ -553,4 +553,23 @@ fn backend_cli_dispatch_test_null_store_and_auto_registered_expiry_job() {
     let performed = perform_enqueued_jobs();
     assert!(performed >= 2, "expected auto-registered ExpiryJob to perform, got {performed}");
     nails::cache::shutdown();
+
+    // 4. `dev_cache: true` toggles development store via `tmp/caching-dev.txt` (`nails dev:cache`).
+    let dev_dir = TempDir::new().unwrap();
+    std::fs::create_dir_all(dev_dir.path().join("config")).unwrap();
+    std::fs::write(dev_dir.path().join("config/cache.yml"), "development:\n  adapter: memory_store\n  dev_cache: true\n").unwrap();
+
+    let dev_backend_off = nails_cache::SolidCacheBackend::new(SolidCacheConfig::default());
+    let dev_store_off = dev_backend_off.resolve_store(dev_dir.path(), "development", false).unwrap().unwrap();
+    assert_eq!(dev_backend_off.active_adapter(), "null_store");
+    dev_store_off.write("dev_k", &"v").unwrap();
+    assert_eq!(dev_store_off.read::<String>("dev_k").unwrap(), None);
+
+    std::fs::create_dir_all(dev_dir.path().join("tmp")).unwrap();
+    std::fs::write(dev_dir.path().join("tmp/caching-dev.txt"), "").unwrap();
+    let dev_backend_on = nails_cache::SolidCacheBackend::new(SolidCacheConfig::default());
+    let dev_store_on = dev_backend_on.resolve_store(dev_dir.path(), "development", false).unwrap().unwrap();
+    assert_eq!(dev_backend_on.active_adapter(), "memory_store");
+    dev_store_on.write("dev_k", &"v").unwrap();
+    assert_eq!(dev_store_on.read::<String>("dev_k").unwrap().as_deref(), Some("v"));
 }

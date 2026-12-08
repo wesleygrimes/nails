@@ -151,6 +151,20 @@ impl CacheBackend for SolidCacheBackend {
     fn resolve_store(&self, root: &Path, env: &str, for_test: bool) -> Result<Option<Store>> {
         if let Some(env_cfg) = CacheEnvConfig::load_file_with_base(root, env, self.base_config.clone())? {
             *self.resolved_config.write().unwrap_or_else(std::sync::PoisonError::into_inner) = env_cfg.solid_cache.clone();
+
+            // `nails dev:cache` toggles `tmp/caching-dev.txt` in development (matching
+            // Rails' `bin/rails dev:cache`): without the marker file, use `NullStore`.
+            if env == "development" && env_cfg.dev_cache && !root.join("tmp/caching-dev.txt").exists() {
+                let mut opts = env_cfg.solid_cache.store_options;
+                if opts.max_key_size.is_none() {
+                    opts.max_key_size = Some(nails::cache::MAX_KEY_SIZE);
+                }
+                let store = NullStore::with_options(opts).into_store();
+                *self.resolved_adapter.write().unwrap_or_else(std::sync::PoisonError::into_inner) = "null_store".into();
+                *self.resolved_store.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(store.clone());
+                return Ok(Some(store));
+            }
+
             self.resolved_adapter.write().unwrap_or_else(std::sync::PoisonError::into_inner).clone_from(&env_cfg.adapter);
 
             let store = match env_cfg.adapter.as_str() {

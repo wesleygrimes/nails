@@ -2,14 +2,17 @@
 //! `layouts/application.html.jinja` via `{{ yield }}`, and get Rails' core
 //! helpers (`link_to`, `button_to`, `form_with`, route `*_path` helpers ...).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use minijinja::value::ValueKind;
 use minijinja::value::{Kwargs, Object, Rest};
 use minijinja::{AutoEscape, Environment, Error as TemplateError, ErrorKind, State, Value};
 
 use crate::app::AppState;
+use crate::cache::{CacheKey, CacheOptions};
 use crate::controller::Ctx;
 use crate::error::Result;
 
@@ -107,6 +110,7 @@ fn color_value(v: &str) -> String {
 struct ViewState {
     content_for: BTreeMap<String, String>,
     form: Option<(String, Value)>,
+    caching_depth: usize,
 }
 
 /// The request-specific data helpers need. It travels in the render context
@@ -115,6 +119,7 @@ struct ViewState {
 struct ViewRequest {
     host: String,
     token: String,
+    fragment_cache_keys: Vec<String>,
     state: Mutex<ViewState>,
 }
 
@@ -124,7 +129,11 @@ const VIEW_REQUEST: &str = "__nails_view_request";
 
 impl ViewRequest {
     fn value(host: String, token: String) -> Value {
-        Value::from_object(Self { host, token, state: Mutex::default() })
+        Self::value_with_fragment_keys(host, token, Vec::new())
+    }
+
+    fn value_with_fragment_keys(host: String, token: String, fragment_cache_keys: Vec<String>) -> Value {
+        Value::from_object(Self { host, token, fragment_cache_keys, state: Mutex::default() })
     }
 
     fn from_state(state: &State) -> std::result::Result<Arc<Self>, TemplateError> {
@@ -547,7 +556,445 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
         if s.chars().count() <= length { s } else { format!("{}...", s.chars().take(length.saturating_sub(3)).collect::<String>()) }
     });
 
+    // Action View fragment caching (`{% call cache(post) %}...{% endcall %}`),
+    // conditional helpers (`cache_if`, `cache_unless`), and cached partial collections
+    // (`render_collection("posts/post", posts, cached=true)`).
+    let cache_app = app.clone();
+    env.add_function("cache", move |state: &State, name: Value, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
+        render_cached_fragment(&cache_app, state, true, &name, &kwargs)
+    });
+
+    let cache_if_app = app.clone();
+    env.add_function("cache_if", move |state: &State, condition: Value, name: Value, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
+        render_cached_fragment(&cache_if_app, state, condition.is_true(), &name, &kwargs)
+    });
+
+    let cache_unless_app = app.clone();
+    env.add_function("cache_unless", move |state: &State, condition: Value, name: Value, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
+        render_cached_fragment(&cache_unless_app, state, !condition.is_true(), &name, &kwargs)
+    });
+
+    let coll_app = app.clone();
+    env.add_function(
+        "render_collection",
+        move |state: &State, partial: String, collection: Value, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
+            render_cached_collection(&coll_app, state, &partial, &collection, &kwargs)
+        },
+    );
+
+    // `caching?` and `uncacheable!` (`ActionView::Helpers::CacheHelper::CachingRegistry`).
+    env.add_function("caching", |state: &State| -> std::result::Result<bool, TemplateError> {
+        Ok(ViewRequest::from_state(state).is_ok_and(|req| req.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).caching_depth > 0))
+    });
+
+    env.add_function("uncacheable", |state: &State| -> std::result::Result<Value, TemplateError> {
+        if ViewRequest::from_state(state).is_ok_and(|req| req.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).caching_depth > 0) {
+            return Err(TemplateError::new(
+                ErrorKind::InvalidOperation,
+                "ActionView::Helpers::CacheHelper::UncacheableFragmentError: can't be fragment cached",
+            ));
+        }
+        Ok(Value::from(""))
+    });
+
     env
+}
+
+/// Builds a Rails-compatible fragment cache key (`AbstractController::Caching::Fragments#combined_fragment_cache_key`):
+/// `views[/RAILS_CACHE_ID|RAILS_APP_VERSION][/fragment_cache_keys...]/<tail>`.
+pub(crate) fn combined_fragment_cache_key(fragment_cache_keys: &[String], tail: &str) -> String {
+    let mut parts: Vec<&str> = vec!["views"];
+    let env_version =
+        std::env::var("RAILS_CACHE_ID").ok().filter(|s| !s.is_empty()).or_else(|| std::env::var("RAILS_APP_VERSION").ok().filter(|s| !s.is_empty()));
+    if let Some(ref v) = env_version {
+        parts.push(v.as_str());
+    }
+    for k in fragment_cache_keys {
+        if !k.is_empty() {
+            parts.push(k.as_str());
+        }
+    }
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts.join("/")
+}
+
+/// Strips template format/engine extensions (`posts/show.html.jinja` -> `posts/show`,
+/// `posts/_post.html.jinja` -> `posts/_post`), matching Rails' `template.virtual_path`.
+fn virtual_path_for(template_name: &str) -> &str {
+    for suffix in [".html.jinja", ".json.jinja", ".text.jinja", ".jinja"] {
+        if let Some(stripped) = template_name.strip_suffix(suffix) {
+            return stripped;
+        }
+    }
+    template_name
+}
+
+struct CachingDepthGuard(Arc<ViewRequest>);
+
+impl CachingDepthGuard {
+    fn enter(req: Arc<ViewRequest>) -> Self {
+        req.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).caching_depth += 1;
+        Self(req)
+    }
+}
+
+impl Drop for CachingDepthGuard {
+    fn drop(&mut self) {
+        let mut guard = self.0.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.caching_depth = guard.caching_depth.saturating_sub(1);
+    }
+}
+
+#[derive(Clone, Debug)]
+struct FragmentKey {
+    key: String,
+    version: Option<String>,
+}
+
+impl CacheKey for FragmentKey {
+    fn cache_key(&self) -> String {
+        self.key.clone()
+    }
+
+    fn cache_version(&self) -> Option<String> {
+        self.version.clone()
+    }
+}
+
+fn extract_value_cache_key(val: &Value) -> (String, Option<String>) {
+    if let Ok(k) = val.get_attr("__nails_cache_key")
+        && let Some(key_str) = k.as_str()
+    {
+        let version = val.get_attr("__nails_cache_version").ok().and_then(|v| v.as_str().map(str::to_string));
+        return (key_str.to_string(), version);
+    }
+    match val.kind() {
+        ValueKind::Seq => {
+            let mut keys = Vec::new();
+            let mut versions = Vec::new();
+            if let Ok(iter) = val.try_iter() {
+                for item in iter {
+                    let (k, v) = extract_value_cache_key(&item);
+                    keys.push(k);
+                    if let Some(ver) = v {
+                        versions.push(ver);
+                    }
+                }
+            }
+            let version = (!versions.is_empty()).then(|| versions.join("-"));
+            (keys.join("/"), version)
+        }
+        ValueKind::Map => {
+            if let Ok(model) = val.get_attr("__nails_model")
+                && let Some(param_key) = model.as_str()
+            {
+                let table = cruet::to_plural(param_key);
+                let id_part = match val.get_attr("id") {
+                    Ok(id) if present(&id) => id.to_string(),
+                    _ => "new".to_string(),
+                };
+                let version = val.get_attr("updated_at").ok().filter(present).map(|v| v.to_string());
+                return (format!("{table}/{id_part}"), version);
+            }
+            let mut pairs = Vec::new();
+            if let Ok(iter) = val.try_iter() {
+                for k in iter {
+                    let key_str = k.to_string();
+                    if key_str.starts_with("__nails_") {
+                        continue;
+                    }
+                    let v = val.get_item(&k).unwrap_or(Value::UNDEFINED);
+                    let (vk, _) = extract_value_cache_key(&v);
+                    pairs.push((key_str, vk));
+                }
+            }
+            pairs.sort_by(|a, b| a.0.cmp(&b.0));
+            let joined = pairs.into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("/");
+            (joined, None)
+        }
+        _ => (val.to_string(), None),
+    }
+}
+
+fn parse_optional_duration(kwargs: &Kwargs, name: &str) -> std::result::Result<Option<Duration>, TemplateError> {
+    let raw: Option<Value> = kwargs.get(name)?;
+    let Some(val) = raw.filter(present) else {
+        return Ok(None);
+    };
+    if let Ok(secs) = f64::try_from(val.clone())
+        && secs.is_finite()
+        && secs >= 0.0
+    {
+        return Ok(Some(Duration::from_secs_f64(secs)));
+    }
+    Err(TemplateError::new(ErrorKind::InvalidOperation, format!("`{name}` must be a non-negative number of seconds")))
+}
+
+fn build_fragment_key(app: &AppState, state: &State, template_name: &str, name: &Value, skip_digest: bool, version_override: Option<String>) -> FragmentKey {
+    let (item_key, item_version) = extract_value_cache_key(name);
+    let prefix_keys = ViewRequest::from_state(state).map_or_default(|r| r.fragment_cache_keys.clone());
+    let vpath = virtual_path_for(template_name);
+    let tail = if skip_digest {
+        item_key
+    } else if let Some(digest) = template_digest(app, template_name) {
+        format!("{vpath}:{digest}/{item_key}")
+    } else {
+        format!("{vpath}/{item_key}")
+    };
+    FragmentKey { key: combined_fragment_cache_key(&prefix_keys, &tail), version: version_override.or(item_version) }
+}
+
+fn render_cached_fragment(app: &AppState, state: &State, enabled: bool, name: &Value, kwargs: &Kwargs) -> std::result::Result<Value, TemplateError> {
+    let caller: Value = kwargs
+        .get::<Option<Value>>("caller")?
+        .ok_or_else(|| TemplateError::new(ErrorKind::InvalidOperation, "cache must be called with a {% call cache(...) %}...{% endcall %} block"))?;
+
+    if !enabled {
+        let rendered = caller.call(state, &[])?;
+        return Ok(if state.auto_escape() == AutoEscape::Html { safe(rendered.to_string()) } else { rendered });
+    }
+
+    let skip_digest = kwargs.get::<Option<bool>>("skip_digest")?.unwrap_or(false);
+    let force = kwargs.get::<Option<bool>>("force")?.unwrap_or(false);
+    let version_override: Option<String> = kwargs.get("version")?;
+    let expires_in = parse_optional_duration(kwargs, "expires_in")?;
+    let race_condition_ttl = parse_optional_duration(kwargs, "race_condition_ttl")?;
+
+    let mut opts = CacheOptions::new();
+    if let Some(d) = expires_in {
+        opts = opts.expires_in(d);
+    }
+    if let Some(d) = race_condition_ttl {
+        opts = opts.race_condition_ttl(d);
+    }
+    if force {
+        opts = opts.force(true);
+    }
+
+    let _caching_guard = ViewRequest::from_state(state).ok().map(CachingDepthGuard::enter);
+    let fragment_key = build_fragment_key(app, state, state.name(), name, skip_digest, version_override);
+    let mut tmpl_err: Option<TemplateError> = None;
+    let store = crate::cache::store();
+    let fetched = store.fetch_with::<String, _>(&fragment_key, &opts, |_, _| match caller.call(state, &[]) {
+        Ok(rendered) => Ok(rendered.to_string()),
+        Err(err) => {
+            tmpl_err = Some(err);
+            Err(crate::Error::Other("template render error".into()))
+        }
+    });
+
+    if let Some(err) = tmpl_err {
+        return Err(err);
+    }
+    let html = fetched.map_err(|e| TemplateError::new(ErrorKind::InvalidOperation, format!("cache error: {e}")))?;
+    Ok(if state.auto_escape() == AutoEscape::Html { safe(html) } else { Value::from(html) })
+}
+
+fn render_cached_collection(app: &AppState, state: &State, partial: &str, collection: &Value, kwargs: &Kwargs) -> std::result::Result<Value, TemplateError> {
+    let views_root = app.root.join("app/views");
+    let template_name = resolve_partial_name(&views_root, partial, Some(state.name()));
+    let as_name = kwargs.get::<Option<String>>("as")?.unwrap_or_else(|| {
+        let base = partial.rsplit('/').next().unwrap_or(partial);
+        base.trim_start_matches('_').split('.').next().unwrap_or("item").to_string()
+    });
+    let cached = kwargs.get::<Option<bool>>("cached")?.unwrap_or(false);
+    let skip_digest = kwargs.get::<Option<bool>>("skip_digest")?.unwrap_or(false);
+    let expires_in = parse_optional_duration(kwargs, "expires_in")?;
+    let race_condition_ttl = parse_optional_duration(kwargs, "race_condition_ttl")?;
+
+    let items: Vec<Value> = collection.try_iter()?.collect();
+    if items.is_empty() {
+        return Ok(safe(String::new()));
+    }
+
+    let tmpl = state.env().get_template(&template_name)?;
+    let mut base_vars: BTreeMap<String, Value> = BTreeMap::new();
+    if let Some(req) = state.lookup(VIEW_REQUEST) {
+        base_vars.insert(VIEW_REQUEST.into(), req);
+    }
+    for k in kwargs.args() {
+        if matches!(k, "as" | "cached" | "skip_digest" | "expires_in" | "race_condition_ttl") {
+            continue;
+        }
+        base_vars.insert(k.to_string(), kwargs.get::<Value>(k)?);
+    }
+
+    if !cached {
+        let mut out = String::new();
+        for item in items {
+            let mut vars = base_vars.clone();
+            vars.insert(as_name.clone(), item);
+            out.push_str(&tmpl.render(&vars)?);
+        }
+        return Ok(if state.auto_escape() == AutoEscape::Html { safe(out) } else { Value::from(out) });
+    }
+
+    let mut opts = CacheOptions::new();
+    if let Some(d) = expires_in {
+        opts = opts.expires_in(d);
+    }
+    if let Some(d) = race_condition_ttl {
+        opts = opts.race_condition_ttl(d);
+    }
+
+    // Deduplicate identical keys in the collection before rendering misses (matching
+    // `ActionView::CollectionCaching#collection_by_cache_keys`).
+    let keys: Vec<FragmentKey> = items.iter().map(|item| build_fragment_key(app, state, &template_name, item, skip_digest, None)).collect();
+    let store = crate::cache::store();
+    let mut rendered_by_key =
+        store.read_multi_with::<String, _>(&keys, &opts).map_err(|e| TemplateError::new(ErrorKind::InvalidOperation, format!("cache error: {e}")))?;
+
+    let mut misses: Vec<(FragmentKey, String)> = Vec::new();
+    for (item, key) in items.into_iter().zip(&keys) {
+        if rendered_by_key.contains_key(&key.key) {
+            continue;
+        }
+        let mut vars = base_vars.clone();
+        vars.insert(as_name.clone(), item);
+        let rendered = tmpl.render(&vars)?;
+        rendered_by_key.insert(key.key.clone(), rendered.clone());
+        misses.push((key.clone(), rendered));
+    }
+    if !misses.is_empty() {
+        store.write_multi_with(&misses, &opts).map_err(|e| TemplateError::new(ErrorKind::InvalidOperation, format!("cache error: {e}")))?;
+    }
+
+    let mut out = String::new();
+    for key in &keys {
+        if let Some(rendered) = rendered_by_key.get(&key.key) {
+            out.push_str(rendered);
+        }
+    }
+    Ok(if state.auto_escape() == AutoEscape::Html { safe(out) } else { Value::from(out) })
+}
+
+fn resolve_partial_name(views_root: &Path, partial: &str, current_template: Option<&str>) -> String {
+    let qualified = if !partial.contains('/')
+        && let Some(curr) = current_template
+        && let Some((dir, _)) = curr.rsplit_once('/')
+    {
+        format!("{dir}/{partial}")
+    } else {
+        partial.to_string()
+    };
+
+    if qualified.ends_with(".jinja") {
+        if views_root.join(&qualified).exists() {
+            return qualified;
+        }
+        return partial.to_string();
+    }
+    let underscored = match qualified.rsplit_once('/') {
+        Some((dir, name)) if !name.starts_with('_') => format!("{dir}/_{name}.{EXTENSION}"),
+        Some(_) => format!("{qualified}.{EXTENSION}"),
+        None if !qualified.starts_with('_') => format!("_{qualified}.{EXTENSION}"),
+        None => format!("{qualified}.{EXTENSION}"),
+    };
+    if views_root.join(&underscored).exists() {
+        return underscored;
+    }
+    let plain = format!("{qualified}.{EXTENSION}");
+    if views_root.join(&plain).exists() {
+        return plain;
+    }
+    if qualified != partial {
+        return resolve_partial_name(views_root, partial, None);
+    }
+    plain
+}
+
+/// Computes a content digest for `template_name` and its dependency tree (`ActionView::Digestor`).
+/// Cached in memory outside development so edits bust fragment keys immediately in dev.
+fn template_digest(app: &AppState, template_name: &str) -> Option<String> {
+    static DIGESTS: OnceLock<Mutex<HashMap<(PathBuf, String), String>>> = OnceLock::new();
+    let views_root = app.root.join("app/views");
+    let cache_key = (views_root.clone(), template_name.to_string());
+    if app.env != "development"
+        && let Some(cached) = DIGESTS.get_or_init(Mutex::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&cache_key).cloned()
+    {
+        return Some(cached);
+    }
+
+    let mut stack = Vec::new();
+    let digest = compute_template_digest(&views_root, template_name, &mut stack)?;
+    if app.env != "development" {
+        DIGESTS.get_or_init(Mutex::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(cache_key, digest.clone());
+    }
+    Some(digest)
+}
+
+/// Computes `hexdigest("{source}-{dep_digests_joined_by_dash}")` matching `ActionView::Digestor::Node#digest`,
+/// using a recursion stack for cycle detection so diamond dependencies are digested consistently.
+fn compute_template_digest(views_root: &Path, template_name: &str, stack: &mut Vec<String>) -> Option<String> {
+    if stack.iter().any(|s| s == template_name) {
+        return None;
+    }
+    let path = views_root.join(template_name);
+    let source = std::fs::read_to_string(&path).ok()?;
+    let mut deps = extract_template_dependencies(views_root, template_name, &source);
+    deps.sort();
+    deps.dedup();
+
+    stack.push(template_name.to_string());
+    let mut dep_digests = Vec::with_capacity(deps.len());
+    for dep in deps {
+        match compute_template_digest(views_root, &dep, stack) {
+            Some(d) => dep_digests.push(d),
+            None => dep_digests.push("false".to_string()),
+        }
+    }
+    stack.pop();
+
+    let combined = format!("{source}-{}", dep_digests.join("-"));
+    let hex = crate::cache::digest_hexdigest(combined.as_bytes());
+    Some(hex[..32].to_string())
+}
+
+/// Extracts implicit (`include`, `render_collection`, `render_partial`) and explicit
+/// (`# Template Dependency: path` including `dir/*` wildcards) dependencies, matching
+/// `ActionView::DependencyTracker::ERBTracker`.
+fn extract_template_dependencies(views_root: &Path, template_name: &str, source: &str) -> Vec<String> {
+    static RENDER_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static EXPLICIT_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let render_re = RENDER_RE
+        .get_or_init(|| regex::Regex::new(r#"(?:include\s+|render_collection\(\s*|render_partial\(\s*)["']([^"']+)["']"#).expect("valid dependency regex"));
+    let explicit_re = EXPLICIT_RE.get_or_init(|| regex::Regex::new(r"#\s*Template Dependency:\s*(\S+)").expect("valid explicit dependency regex"));
+
+    let mut out = Vec::new();
+    for cap in render_re.captures_iter(source) {
+        if let Some(m) = cap.get(1) {
+            push_dependency_or_wildcard(views_root, template_name, m.as_str(), &mut out);
+        }
+    }
+    for cap in explicit_re.captures_iter(source) {
+        if let Some(m) = cap.get(1) {
+            push_dependency_or_wildcard(views_root, template_name, m.as_str(), &mut out);
+        }
+    }
+    out
+}
+
+fn push_dependency_or_wildcard(views_root: &Path, template_name: &str, raw: &str, out: &mut Vec<String>) {
+    if let Some(prefix) = raw.strip_suffix("/*") {
+        let dir = views_root.join(prefix);
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file()
+                    && let Ok(rel) = path.strip_prefix(views_root)
+                {
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    if rel_str.ends_with(".jinja") {
+                        out.push(rel_str);
+                    }
+                }
+            }
+        }
+    } else {
+        out.push(resolve_partial_name(views_root, raw, Some(template_name)));
+    }
 }
 
 /// Renders a template inside the application layout.
@@ -557,7 +1004,7 @@ pub(crate) fn render_page(ctx: &mut Ctx, template: &str, locals: Value) -> Resul
     let env = environment(&ctx.app);
 
     let mut vars: BTreeMap<String, Value> = BTreeMap::new();
-    vars.insert(VIEW_REQUEST.into(), ViewRequest::value(host, token));
+    vars.insert(VIEW_REQUEST.into(), ViewRequest::value_with_fragment_keys(host, token, ctx.fragment_cache_keys.clone()));
     vars.insert("flash".into(), Value::from_serialize(&ctx.flash_now));
     for key in ["notice", "alert"] {
         if let Some(message) = ctx.flash_now.get(key) {
@@ -619,17 +1066,7 @@ pub(crate) fn render_mail(template: &str, format: &str, locals: &Value) -> Resul
 pub fn render_partial(partial: &str, locals: Value) -> Result<String> {
     let app = crate::app::current().ok_or_else(|| crate::Error::Other("Rendering partials needs a booted Nails application".into()))?.clone();
     let views_root = app.root.join("app/views");
-    let template_name = if partial.ends_with(".jinja") {
-        partial.to_string()
-    } else {
-        let underscored = match partial.rsplit_once('/') {
-            Some((dir, name)) if !name.starts_with('_') => format!("{dir}/_{name}.{EXTENSION}"),
-            Some(_) => format!("{partial}.{EXTENSION}"),
-            None if !partial.starts_with('_') => format!("_{partial}.{EXTENSION}"),
-            None => format!("{partial}.{EXTENSION}"),
-        };
-        if views_root.join(&underscored).exists() { underscored } else { format!("{partial}.{EXTENSION}") }
-    };
+    let template_name = resolve_partial_name(&views_root, partial, None);
     let host = format!("{}://{}", app.default_protocol, app.default_host);
     let env = environment(&app);
     let mut vars: BTreeMap<String, Value> = BTreeMap::new();
@@ -789,5 +1226,175 @@ mod tests {
     fn color_value_keeps_hex_colors_only() {
         assert_eq!(color_value("#ABCdef"), "#abcdef");
         assert_eq!(color_value("red"), "#000000");
+    }
+
+    #[test]
+    fn fragment_russian_doll_digest_and_collection_caching() {
+        let _guard = crate::app::tests::CABLE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev_store = crate::cache::store();
+        crate::cache::install_store(crate::cache::MemoryStore::new());
+
+        let dir = tempfile::tempdir().unwrap();
+        let views = dir.path().join("app/views/posts");
+        std::fs::create_dir_all(&views).unwrap();
+
+        // 1. Fragment cache + Russian doll nesting + template digest auto-invalidation.
+        let show_path = views.join("show.html.jinja");
+        std::fs::write(&show_path, "{% call cache(post) %}[outer:{{ outer_ver }}:{% call cache(comment) %}inner:{{ inner_ver }}{% endcall %}]{% endcall %}")
+            .unwrap();
+
+        let make_app = |env_name: &str| {
+            let mut a = crate::app::tests::app(env_name, Routes::new());
+            a.root = dir.path().to_path_buf();
+            Arc::new(a)
+        };
+
+        let app_dev = make_app("development");
+        let env = build_environment(app_dev.clone());
+        let post_v1 = minijinja::context! { __nails_cache_key => "posts/1", __nails_cache_version => "v1" };
+        let post_v2 = minijinja::context! { __nails_cache_key => "posts/1", __nails_cache_version => "v2" };
+        let comment_v1 = minijinja::context! { __nails_cache_key => "comments/7", __nails_cache_version => "c1" };
+
+        let render_show = |env: &Environment<'_>, post: Value, comment: Value, outer_ver: &str, inner_ver: &str| {
+            let ctx = minijinja::context! {
+                __nails_view_request => ViewRequest::value(String::new(), String::new()),
+                post, comment, outer_ver, inner_ver
+            };
+            env.get_template("posts/show.html.jinja").unwrap().render(ctx).unwrap()
+        };
+
+        // First render misses both outer and inner.
+        assert_eq!(render_show(&env, post_v1.clone(), comment_v1.clone(), "O1", "I1"), "[outer:O1:inner:I1]");
+        // Same keys hit outer cache completely (new outer_ver/inner_ver ignored).
+        assert_eq!(render_show(&env, post_v1.clone(), comment_v1.clone(), "O2", "I2"), "[outer:O1:inner:I1]");
+        // Russian doll: post version bumps (outer misses), comment unchanged (inner still hits I1!).
+        assert_eq!(render_show(&env, post_v2.clone(), comment_v1.clone(), "O2", "I2"), "[outer:O2:inner:I1]");
+
+        // Editing the template on disk changes its digest and automatically busts cached fragments.
+        std::fs::write(
+            &show_path,
+            "{% call cache(post) %}[v2-template:{{ outer_ver }}:{% call cache(comment) %}inner:{{ inner_ver }}{% endcall %}]{% endcall %}",
+        )
+        .unwrap();
+        let env_reloaded = build_environment(app_dev.clone());
+        assert_eq!(render_show(&env_reloaded, post_v2, comment_v1, "O3", "I3"), "[v2-template:O3:inner:I3]");
+
+        // 2. cache_if and cache_unless skip caching when condition is false / true.
+        let cond_ctx = minijinja::context! { __nails_view_request => ViewRequest::value(String::new(), String::new()), v => "first" };
+        assert_eq!(env.render_named_str("cond.html.jinja", "{% call cache_if(false, 'k_if') %}{{ v }}{% endcall %}", cond_ctx).unwrap(), "first");
+        let cond_ctx2 = minijinja::context! { __nails_view_request => ViewRequest::value(String::new(), String::new()), v => "second" };
+        assert_eq!(env.render_named_str("cond.html.jinja", "{% call cache_if(false, 'k_if') %}{{ v }}{% endcall %}", cond_ctx2).unwrap(), "second");
+        let unless_ctx1 = minijinja::context! { __nails_view_request => ViewRequest::value(String::new(), String::new()), v => "a" };
+        assert_eq!(env.render_named_str("cond.html.jinja", "{% call cache_unless(false, 'k_unless') %}{{ v }}{% endcall %}", unless_ctx1).unwrap(), "a");
+        let unless_ctx2 = minijinja::context! { __nails_view_request => ViewRequest::value(String::new(), String::new()), v => "b" };
+        assert_eq!(env.render_named_str("cond.html.jinja", "{% call cache_unless(false, 'k_unless') %}{{ v }}{% endcall %}", unless_ctx2).unwrap(), "a");
+
+        // 3. Cached collection partial rendering uses read_multi/write_multi with per-item versions.
+        std::fs::write(views.join("_post.html.jinja"), "<li>{{ post.title }}:{{ tag }}</li>").unwrap();
+        let env_coll = build_environment(app_dev.clone());
+        let p1 = minijinja::context! { title => "One", __nails_cache_key => "posts/10", __nails_cache_version => "v1" };
+        let p2 = minijinja::context! { title => "Two", __nails_cache_key => "posts/20", __nails_cache_version => "v1" };
+        let p2_updated = minijinja::context! { title => "Two-Edited", __nails_cache_key => "posts/20", __nails_cache_version => "v2" };
+
+        let first_list = env_coll
+            .render_named_str(
+                "index.html.jinja",
+                "{{ render_collection('posts/post', posts, as='post', cached=true, tag=tag) }}",
+                minijinja::context! { __nails_view_request => ViewRequest::value(String::new(), String::new()), posts => vec![p1.clone(), p2], tag => "t1" },
+            )
+            .unwrap();
+        assert_eq!(first_list, "<li>One:t1</li><li>Two:t1</li>");
+
+        // Second render with updated tag and updated p2: p1 stays cached ("One:t1"), p2 re-renders ("Two-Edited:t2").
+        let second_list = env_coll
+            .render_named_str(
+                "index.html.jinja",
+                "{{ render_collection('posts/post', posts, as='post', cached=true, tag=tag) }}",
+                minijinja::context! { __nails_view_request => ViewRequest::value(String::new(), String::new()), posts => vec![p1.clone(), p2_updated], tag => "t2" },
+            )
+            .unwrap();
+        assert_eq!(second_list, "<li>One:t1</li><li>Two-Edited:t2</li>");
+
+        // 4. Rails `caching?` and `uncacheable!` (`CachingRegistry`).
+        assert_eq!(
+            env_coll
+                .render_named_str(
+                    "check_caching.html.jinja",
+                    "{{ caching() }}:{% call cache('k_track') %}{{ caching() }}{% endcall %}:{{ caching() }}",
+                    minijinja::context! { __nails_view_request => ViewRequest::value(String::new(), String::new()) },
+                )
+                .unwrap(),
+            "False:True:False"
+        );
+        assert!(
+            env_coll
+                .render_named_str(
+                    "check_uncacheable.html.jinja",
+                    "{% call cache('k_bad') %}{{ uncacheable() }}{% endcall %}",
+                    minijinja::context! { __nails_view_request => ViewRequest::value(String::new(), String::new()) },
+                )
+                .is_err()
+        );
+        // Outside a cache block, `uncacheable()` is a no-op.
+        assert_eq!(
+            env_coll
+                .render_named_str(
+                    "check_ok.html.jinja",
+                    "{{ uncacheable() }}ok",
+                    minijinja::context! { __nails_view_request => ViewRequest::value(String::new(), String::new()) },
+                )
+                .unwrap(),
+            "ok"
+        );
+
+        // 5. Explicit `# Template Dependency:` and `dir/*` wildcards bust the outer template's digest.
+        let events_dir = dir.path().join("app/views/events");
+        std::fs::create_dir_all(&events_dir).unwrap();
+        std::fs::write(events_dir.join("_alert.html.jinja"), "v1").unwrap();
+        std::fs::write(views.join("with_dep.html.jinja"), "{# Template Dependency: events/* #}{% call cache('dep_item') %}{{ label }}{% endcall %}").unwrap();
+        let dep_env1 = build_environment(app_dev.clone());
+        let dep_r1 = dep_env1
+            .get_template("posts/with_dep.html.jinja")
+            .unwrap()
+            .render(minijinja::context! { __nails_view_request => ViewRequest::value(String::new(), String::new()), label => "before" })
+            .unwrap();
+        assert_eq!(dep_r1, "before");
+        // Modify dependency under events/* without editing with_dep.html.jinja -> digest changes -> cache busts!
+        std::fs::write(events_dir.join("_alert.html.jinja"), "v2").unwrap();
+        let dep_env2 = build_environment(app_dev.clone());
+        let dep_r2 = dep_env2
+            .get_template("posts/with_dep.html.jinja")
+            .unwrap()
+            .render(minijinja::context! { __nails_view_request => ViewRequest::value(String::new(), String::new()), label => "after" })
+            .unwrap();
+        assert_eq!(dep_r2, "after");
+
+        // 6. Single-partial `{% call cache(post) %}` shares exact cache key with `render_collection(..., cached=true)`.
+        std::fs::write(views.join("_shared.html.jinja"), "{% call cache(post) %}<p>{{ post.title }}:{{ gen }}</p>{% endcall %}").unwrap();
+        let shared_env = build_environment(app_dev);
+        let shared_post = minijinja::context! { title => "Shared", __nails_cache_key => "posts/99", __nails_cache_version => "s1" };
+        let single_out = shared_env
+            .get_template("posts/_shared.html.jinja")
+            .unwrap()
+            .render(minijinja::context! {
+                __nails_view_request => ViewRequest::value(String::new(), String::new()),
+                post => shared_post.clone(),
+                gen => "from-single"
+            })
+            .unwrap();
+        assert_eq!(single_out, "<p>Shared:from-single</p>");
+        let coll_out = shared_env
+            .render_named_str(
+                "list.html.jinja",
+                "{{ render_collection('posts/shared', posts, as='post', cached=true, gen='from-collection') }}",
+                minijinja::context! {
+                    __nails_view_request => ViewRequest::value(String::new(), String::new()),
+                    posts => vec![shared_post]
+                },
+            )
+            .unwrap();
+        assert_eq!(coll_out, "<p>Shared:from-single</p>", "render_collection(cached=true) should hit fragment written by single partial cache");
+
+        crate::cache::install_store(prev_store);
     }
 }

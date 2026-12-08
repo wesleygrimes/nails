@@ -5,12 +5,104 @@
 //! SQL is written with `?` placeholders. Each backend turns [`Value`]s into
 //! its own parameter types and its rows back into [`Row`]s.
 
-use std::rc::Rc;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use chrono::{NaiveDate, NaiveDateTime};
 use rust_decimal::Decimal;
 
 use crate::error::{Error, Result};
+
+thread_local! {
+    static QUERY_CACHE_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static QUERY_UNCACHED_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static LAST_QUERY_CACHED: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn query_cache_active() -> bool {
+    QUERY_CACHE_DEPTH.get() > 0 && QUERY_UNCACHED_DEPTH.get() == 0
+}
+
+pub(crate) fn take_last_query_cached() -> bool {
+    LAST_QUERY_CACHED.replace(false)
+}
+
+pub(crate) fn enter_query_cache() -> usize {
+    let next = QUERY_CACHE_DEPTH.get() + 1;
+    QUERY_CACHE_DEPTH.set(next);
+    next
+}
+
+pub(crate) fn exit_query_cache() -> usize {
+    let next = QUERY_CACHE_DEPTH.get().saturating_sub(1);
+    QUERY_CACHE_DEPTH.set(next);
+    next
+}
+
+pub(crate) fn enter_uncached() {
+    QUERY_UNCACHED_DEPTH.set(QUERY_UNCACHED_DEPTH.get() + 1);
+}
+
+pub(crate) fn exit_uncached() {
+    QUERY_UNCACHED_DEPTH.set(QUERY_UNCACHED_DEPTH.get().saturating_sub(1));
+}
+
+/// Hashable representation of [`Value`] used as part of the SQL query cache key.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum QueryKeyVal {
+    Null,
+    Integer(i64),
+    Real(u64),
+    Decimal(Decimal),
+    Text(String),
+    Blob(Vec<u8>),
+    Bool(bool),
+    DateTime(NaiveDateTime),
+    Date(NaiveDate),
+}
+
+impl From<&Value> for QueryKeyVal {
+    fn from(v: &Value) -> Self {
+        match v {
+            Value::Null => Self::Null,
+            Value::Integer(n) => Self::Integer(*n),
+            Value::Real(f) => Self::Real(f.to_bits()),
+            Value::Decimal(d) => Self::Decimal(*d),
+            Value::Text(s) => Self::Text(s.clone()),
+            Value::Blob(b) => Self::Blob(b.clone()),
+            Value::Bool(b) => Self::Bool(*b),
+            Value::DateTime(dt) => Self::DateTime(*dt),
+            Value::Date(d) => Self::Date(*d),
+        }
+    }
+}
+
+type QueryCacheMap = HashMap<(String, Vec<QueryKeyVal>), Vec<Row>>;
+
+fn is_cacheable_select(sql: &str) -> bool {
+    let trimmed = sql.trim();
+    if trimmed.contains(';') {
+        return false;
+    }
+    let Some(prefix) = trimmed.get(..7) else {
+        return false;
+    };
+    if !prefix[..6].eq_ignore_ascii_case("SELECT") || !prefix.as_bytes()[6].is_ascii_whitespace() {
+        return false;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    !upper.contains(" FOR UPDATE") && !upper.contains(" FOR SHARE") && !upper.contains("PG_ADVISORY_") && !upper.contains(" RETURNING ")
+}
+
+fn preserves_query_cache(batch_sql: &str) -> bool {
+    let trimmed = batch_sql.trim();
+    trimmed.eq_ignore_ascii_case("BEGIN")
+        || trimmed.eq_ignore_ascii_case("BEGIN IMMEDIATE")
+        || trimmed.eq_ignore_ascii_case("COMMIT")
+        || trimmed.starts_with("SAVEPOINT ")
+        || trimmed.starts_with("RELEASE SAVEPOINT ")
+}
 
 mod config;
 #[cfg(feature = "postgres")]
@@ -275,7 +367,7 @@ impl<T: FromValue> FromValue for Option<T> {
 /// One result row. Columns are read by name (`row.get("title")`) or position.
 #[derive(Clone, Debug)]
 pub struct Row {
-    columns: Rc<[String]>,
+    columns: Arc<[String]>,
     values: Vec<Value>,
 }
 
@@ -346,10 +438,13 @@ pub struct Connection {
     backend: Backend,
     /// Open transactions: the outermost is `BEGIN` on Postgres (or `BEGIN IMMEDIATE`
     /// on SQLite when opened via `begin_immediate`), and nested ones are savepoints.
-    depth: std::cell::Cell<usize>,
+    depth: Cell<usize>,
     /// True when the outermost SQLite transaction was opened with `BEGIN IMMEDIATE`
     /// so `commit()`/`rollback()` close it with `COMMIT`/`ROLLBACK`.
-    immediate_root: std::cell::Cell<bool>,
+    immediate_root: Cell<bool>,
+    /// Per-connection SQL query cache (`ActiveRecord::QueryCache`), populated while
+    /// `record::cache` is active and cleared on writes or rollbacks.
+    query_cache: RefCell<QueryCacheMap>,
 }
 
 enum Backend {
@@ -401,8 +496,9 @@ impl Connection {
             #[cfg(feature = "postgres")]
             Config::Postgres(conninfo) => Ok(Self {
                 backend: Backend::Postgres(Box::new(postgres::Postgres::connect(conninfo)?)),
-                depth: std::cell::Cell::default(),
-                immediate_root: std::cell::Cell::default(),
+                depth: Cell::default(),
+                immediate_root: Cell::default(),
+                query_cache: RefCell::new(HashMap::new()),
             }),
             #[cfg(not(feature = "postgres"))]
             Config::Postgres(_) => Err(Error::Other(
@@ -425,7 +521,12 @@ impl Connection {
             conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;").map_err(sqlite_error)?;
             conn
         };
-        Ok(Self { backend: Backend::Sqlite(conn), depth: std::cell::Cell::default(), immediate_root: std::cell::Cell::default() })
+        Ok(Self { backend: Backend::Sqlite(conn), depth: Cell::default(), immediate_root: Cell::default(), query_cache: RefCell::new(HashMap::new()) })
+    }
+
+    /// Clears any memoized `SELECT` results held on this connection.
+    pub fn clear_query_cache(&self) {
+        self.query_cache.borrow_mut().clear();
     }
 
     pub fn dialect(&self) -> Dialect {
@@ -438,6 +539,7 @@ impl Connection {
 
     /// Runs one statement and returns the number of rows it changed.
     pub fn execute(&self, sql: &str, params: &[Value]) -> Result<usize> {
+        self.clear_query_cache();
         match &self.backend {
             Backend::Sqlite(c) => {
                 let mut stmt = c.prepare_cached(sql).map_err(sqlite_error)?;
@@ -450,6 +552,9 @@ impl Connection {
 
     /// Runs several `;`-separated statements without parameters.
     pub fn execute_batch(&self, sql: &str) -> Result<()> {
+        if !preserves_query_cache(sql) {
+            self.clear_query_cache();
+        }
         match &self.backend {
             Backend::Sqlite(c) => c.execute_batch(sql).map_err(sqlite_error),
             #[cfg(feature = "postgres")]
@@ -459,10 +564,30 @@ impl Connection {
 
     /// Runs a query and returns every row.
     pub fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<Row>> {
+        let cacheable = query_cache_active() && is_cacheable_select(sql);
+        if cacheable {
+            let key = (sql.to_string(), params.iter().map(QueryKeyVal::from).collect::<Vec<_>>());
+            if let Some(hit) = self.query_cache.borrow().get(&key) {
+                LAST_QUERY_CACHED.set(true);
+                return Ok(hit.clone());
+            }
+            LAST_QUERY_CACHED.set(false);
+            let rows = self.query_uncached(sql, params)?;
+            self.query_cache.borrow_mut().insert(key, rows.clone());
+            return Ok(rows);
+        }
+        LAST_QUERY_CACHED.set(false);
+        if !is_cacheable_select(sql) {
+            self.clear_query_cache();
+        }
+        self.query_uncached(sql, params)
+    }
+
+    fn query_uncached(&self, sql: &str, params: &[Value]) -> Result<Vec<Row>> {
         match &self.backend {
             Backend::Sqlite(c) => {
                 let mut stmt = c.prepare_cached(sql).map_err(sqlite_error)?;
-                let columns: Rc<[String]> = stmt.column_names().map(ToString::to_string).collect();
+                let columns: Arc<[String]> = stmt.column_names().map(ToString::to_string).collect();
                 let width = columns.len();
                 let mut rows = stmt.query(rusqlite::params_from_iter(params.iter().map(to_sqlite))).map_err(sqlite_error)?;
                 let mut out = vec![];

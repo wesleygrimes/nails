@@ -396,6 +396,14 @@ fn memcache_maglev_clustering_and_dead_server_failover() {
     let got = store.read_multi::<i64, _>(&keys).unwrap();
     assert_eq!(got.len(), 60);
 
+    // Batched multi-server write_multi_with(unless_exist) and delete_multi.
+    let nx_ok = store.write_multi_with(&[("cluster_key_0", 999_i64), ("cluster_brand_new", 777_i64)], &CacheOptions::new().unless_exist(true)).unwrap();
+    assert!(!nx_ok);
+    assert_eq!(store.read::<i64>("cluster_key_0").unwrap(), Some(0));
+    assert_eq!(store.read::<i64>("cluster_brand_new").unwrap(), Some(777));
+    assert_eq!(store.delete_multi(&["cluster_key_0", "cluster_brand_new", "cluster_missing"]).unwrap(), 2);
+    assert_eq!(store.read::<i64>("cluster_brand_new").unwrap(), None);
+
     // Stop server 2; subsequent writes fail over to live servers instead of dying.
     s2.stop();
     let _ = store.write("after_failover", &"ok").unwrap();

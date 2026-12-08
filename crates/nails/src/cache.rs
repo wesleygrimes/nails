@@ -205,8 +205,16 @@ pub fn read_multi<T: DeserializeOwned, K: CacheKey>(names: &[K]) -> Result<HashM
     store().read_multi(names)
 }
 
+pub fn read_multi_with<T: DeserializeOwned, K: CacheKey>(names: &[K], options: &CacheOptions) -> Result<HashMap<String, T>> {
+    store().read_multi_with(names, options)
+}
+
 pub fn write_multi<K: CacheKey, T: Serialize>(items: &[(K, T)]) -> Result<bool> {
     store().write_multi(items)
+}
+
+pub fn write_multi_with<K: CacheKey, T: Serialize>(items: &[(K, T)], options: &CacheOptions) -> Result<bool> {
+    store().write_multi_with(items, options)
 }
 
 pub fn fetch_multi<T, K, F>(names: &[K], generate: F) -> Result<HashMap<String, T>>
@@ -218,12 +226,29 @@ where
     store().fetch_multi(names, generate)
 }
 
+pub fn fetch_multi_with<T, K, F>(names: &[K], options: &CacheOptions, generate: F) -> Result<HashMap<String, T>>
+where
+    T: Serialize + DeserializeOwned,
+    K: CacheKey,
+    F: FnMut(&K) -> Result<T>,
+{
+    store().fetch_multi_with(names, options, generate)
+}
+
 pub fn delete(name: &(impl CacheKey + ?Sized)) -> Result<bool> {
     store().delete(name)
 }
 
+pub fn delete_with(name: &(impl CacheKey + ?Sized), options: &CacheOptions) -> Result<bool> {
+    store().delete_with(name, options)
+}
+
 pub fn delete_multi<K: CacheKey>(names: &[K]) -> Result<usize> {
     store().delete_multi(names)
+}
+
+pub fn delete_multi_with<K: CacheKey>(names: &[K], options: &CacheOptions) -> Result<usize> {
+    store().delete_multi_with(names, options)
 }
 
 pub fn delete_matched(matcher: &Regex) -> Result<()> {
@@ -238,20 +263,52 @@ pub fn exist(name: &(impl CacheKey + ?Sized)) -> Result<bool> {
     store().exist(name)
 }
 
+pub fn exist_with(name: &(impl CacheKey + ?Sized), options: &CacheOptions) -> Result<bool> {
+    store().exist_with(name, options)
+}
+
 pub fn increment(name: &(impl CacheKey + ?Sized), amount: i64) -> Result<Option<i64>> {
     store().increment(name, amount)
+}
+
+pub fn increment_with(name: &(impl CacheKey + ?Sized), amount: i64, options: &CacheOptions) -> Result<Option<i64>> {
+    store().increment_with(name, amount, options)
 }
 
 pub fn decrement(name: &(impl CacheKey + ?Sized), amount: i64) -> Result<Option<i64>> {
     store().decrement(name, amount)
 }
 
+pub fn decrement_with(name: &(impl CacheKey + ?Sized), amount: i64, options: &CacheOptions) -> Result<Option<i64>> {
+    store().decrement_with(name, amount, options)
+}
+
 pub fn read_counter(name: &(impl CacheKey + ?Sized)) -> Result<Option<i64>> {
     store().read_counter(name)
 }
 
+pub fn read_counter_with(name: &(impl CacheKey + ?Sized), options: &CacheOptions) -> Result<Option<i64>> {
+    store().read_counter_with(name, options)
+}
+
 pub fn write_counter(name: &(impl CacheKey + ?Sized), value: i64) -> Result<bool> {
     store().write_counter(name, value)
+}
+
+pub fn write_counter_with(name: &(impl CacheKey + ?Sized), value: i64, options: &CacheOptions) -> Result<bool> {
+    store().write_counter_with(name, value, options)
+}
+
+pub fn with_local_cache<R>(block: impl FnOnce() -> R) -> R {
+    store().with_local_cache(block)
+}
+
+pub fn mute<R>(block: impl FnOnce() -> R) -> R {
+    store().mute(block)
+}
+
+pub fn cleanup() -> Result<()> {
+    store().cleanup()
 }
 
 pub fn clear() -> Result<()> {

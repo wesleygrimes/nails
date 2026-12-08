@@ -297,6 +297,90 @@ pub struct Ctx {
     pub(crate) current: HashMap<TypeId, Box<dyn Any>>,
     /// Validators from `fresh_when`, added to a successful response.
     pub(crate) validators: Vec<(String, String)>,
+    /// `Cache-Control` directive set by `expires_in`, `expires_now`, or `http_cache_forever`.
+    pub(crate) cache_control: Option<String>,
+    /// Controller-wide fragment cache key prefixes (`AbstractController::Caching::Fragments.fragment_cache_key`).
+    pub(crate) fragment_cache_keys: Vec<String>,
+}
+
+/// Options for [`Ctx::expires_in`] (`ActionController::ConditionalGet#expires_in`).
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CacheControl {
+    pub public: bool,
+    pub must_revalidate: bool,
+    pub immutable: bool,
+    pub no_store: bool,
+    pub stale_while_revalidate: Option<Duration>,
+    pub stale_if_error: Option<Duration>,
+    pub s_maxage: Option<Duration>,
+}
+
+impl CacheControl {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn public() -> Self {
+        Self { public: true, ..Self::default() }
+    }
+
+    pub fn private() -> Self {
+        Self { public: false, ..Self::default() }
+    }
+
+    pub fn must_revalidate(mut self, enabled: bool) -> Self {
+        self.must_revalidate = enabled;
+        self
+    }
+
+    pub fn immutable(mut self, enabled: bool) -> Self {
+        self.immutable = enabled;
+        self
+    }
+
+    pub fn no_store(mut self, enabled: bool) -> Self {
+        self.no_store = enabled;
+        self
+    }
+
+    pub fn stale_while_revalidate(mut self, duration: Duration) -> Self {
+        self.stale_while_revalidate = Some(duration);
+        self
+    }
+
+    pub fn stale_if_error(mut self, duration: Duration) -> Self {
+        self.stale_if_error = Some(duration);
+        self
+    }
+
+    pub fn s_maxage(mut self, duration: Duration) -> Self {
+        self.s_maxage = Some(duration);
+        self
+    }
+
+    fn header_value(&self, max_age: Duration) -> String {
+        if self.no_store {
+            return "no-store".to_string();
+        }
+        let mut parts = vec![format!("max-age={}", max_age.as_secs()), if self.public { "public".to_string() } else { "private".to_string() }];
+        if let Some(s_maxage) = self.s_maxage {
+            parts.push(format!("s-maxage={}", s_maxage.as_secs()));
+        }
+        if self.must_revalidate {
+            parts.push("must-revalidate".to_string());
+        }
+        if let Some(swr) = self.stale_while_revalidate {
+            parts.push(format!("stale-while-revalidate={}", swr.as_secs()));
+        }
+        if let Some(sie) = self.stale_if_error {
+            parts.push(format!("stale-if-error={}", sie.as_secs()));
+        }
+        if self.immutable {
+            parts.push("immutable".to_string());
+        }
+        parts.join(", ")
+    }
 }
 
 /// Shared read access to per-request / per-connection typed `Current` values
@@ -489,6 +573,112 @@ impl Ctx {
     /// respond with `c.head(304)`.
     pub fn is_stale(&mut self, etag: Option<&str>, last_modified: Option<crate::DateTime>) -> bool {
         self.fresh_when(etag, last_modified).is_none()
+    }
+
+    /// `expires_in 5.minutes, public: true`: sets the `Cache-Control` response header
+    /// for HTTP caching (applied to 2xx and 304 responses).
+    pub fn expires_in(&mut self, duration: Duration, options: CacheControl) {
+        self.cache_control = Some(options.header_value(duration));
+    }
+
+    /// Shorthand for `c.expires_in(duration, CacheControl::public())`.
+    pub fn expires_in_public(&mut self, duration: Duration) {
+        self.expires_in(duration, CacheControl::public());
+    }
+
+    /// `expires_now`: sets `Cache-Control: no-cache` so proxies and browsers revalidate.
+    pub fn expires_now(&mut self) {
+        self.cache_control = Some("no-cache".to_string());
+    }
+
+    /// `http_cache_forever(public: ...)`: marks the response immutable for 100 years.
+    pub fn http_cache_forever(&mut self, public: bool) {
+        // 100.years in Rails (`100 * 365.2425 * 24` hours = `3_155_695_200` seconds).
+        let hundred_years = Duration::from_hours(876_582);
+        let opts = if public { CacheControl::public() } else { CacheControl::private() }.immutable(true);
+        self.expires_in(hundred_years, opts);
+    }
+
+    /// Appends a controller-wide fragment cache key prefix (`fragment_cache_key "v1"`).
+    /// Included in all `read_fragment` / `write_fragment` / `expire_fragment` and
+    /// template `{% call cache(...) %}` keys for this request.
+    pub fn fragment_cache_key(&mut self, key: impl Into<String>) {
+        let key = key.into();
+        if !key.is_empty() {
+            self.fragment_cache_keys.push(key);
+        }
+    }
+
+    /// Computes the full fragment cache key (`combined_fragment_cache_key`):
+    /// `views[/RAILS_CACHE_ID|RAILS_APP_VERSION][/fragment_cache_keys...]/<key>`.
+    pub fn combined_fragment_cache_key(&self, key: &(impl crate::cache::CacheKey + ?Sized)) -> String {
+        crate::view::combined_fragment_cache_key(&self.fragment_cache_keys, &key.cache_key())
+    }
+
+    /// `read_fragment(key)` (`AbstractController::Caching::Fragments#read_fragment`).
+    pub fn read_fragment(&self, key: &(impl crate::cache::CacheKey + ?Sized)) -> Result<Option<String>> {
+        self.read_fragment_with(key, &crate::cache::CacheOptions::default())
+    }
+
+    pub fn read_fragment_with(&self, key: &(impl crate::cache::CacheKey + ?Sized), options: &crate::cache::CacheOptions) -> Result<Option<String>> {
+        let full = self.combined_fragment_cache_key(key);
+        let opts = if options.version.is_none()
+            && let Some(v) = key.cache_version()
+        {
+            options.clone().version(v)
+        } else {
+            options.clone()
+        };
+        crate::cache::store().read_with(&full, &opts)
+    }
+
+    /// `write_fragment(key, content)` (`AbstractController::Caching::Fragments#write_fragment`).
+    pub fn write_fragment(&self, key: &(impl crate::cache::CacheKey + ?Sized), content: &str) -> Result<bool> {
+        self.write_fragment_with(key, content, &crate::cache::CacheOptions::default())
+    }
+
+    pub fn write_fragment_with(&self, key: &(impl crate::cache::CacheKey + ?Sized), content: &str, options: &crate::cache::CacheOptions) -> Result<bool> {
+        let full = self.combined_fragment_cache_key(key);
+        let opts = if options.version.is_none()
+            && let Some(v) = key.cache_version()
+        {
+            options.clone().version(v)
+        } else {
+            options.clone()
+        };
+        crate::cache::store().write_with(&full, &content, &opts)
+    }
+
+    /// `fragment_exist?(key)` (`AbstractController::Caching::Fragments#fragment_exist?`).
+    pub fn fragment_exist(&self, key: &(impl crate::cache::CacheKey + ?Sized)) -> Result<bool> {
+        self.fragment_exist_with(key, &crate::cache::CacheOptions::default())
+    }
+
+    pub fn fragment_exist_with(&self, key: &(impl crate::cache::CacheKey + ?Sized), options: &crate::cache::CacheOptions) -> Result<bool> {
+        let full = self.combined_fragment_cache_key(key);
+        let opts = if options.version.is_none()
+            && let Some(v) = key.cache_version()
+        {
+            options.clone().version(v)
+        } else {
+            options.clone()
+        };
+        crate::cache::store().exist_with(&full, &opts)
+    }
+
+    /// `expire_fragment(key)` (`AbstractController::Caching::Fragments#expire_fragment`).
+    pub fn expire_fragment(&self, key: &(impl crate::cache::CacheKey + ?Sized)) -> Result<bool> {
+        self.expire_fragment_with(key, &crate::cache::CacheOptions::default())
+    }
+
+    pub fn expire_fragment_with(&self, key: &(impl crate::cache::CacheKey + ?Sized), options: &crate::cache::CacheOptions) -> Result<bool> {
+        let full = self.combined_fragment_cache_key(key);
+        crate::cache::store().delete_with(&full, options)
+    }
+
+    /// `expire_fragment(/pattern/)` (`AbstractController::Caching::Fragments#expire_fragment`).
+    pub fn expire_fragment_matched(&self, matcher: &regex::Regex) -> Result<()> {
+        crate::cache::store().delete_matched(matcher)
     }
 
     /// `redirect_to posts_path` (302 Found).

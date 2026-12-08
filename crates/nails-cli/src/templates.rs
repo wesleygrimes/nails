@@ -242,6 +242,8 @@ production:
 
 development:
   adapter: memory_store
+  # Toggle development caching on/off with `nails dev:cache` (creates tmp/caching-dev.txt).
+  dev_cache: true
 
 test:
   adapter: null_store
@@ -259,6 +261,8 @@ production:
 
     pub const CACHE_YML_REDIS: &str = r##"development:
   adapter: memory_store
+  # Toggle development caching on/off with `nails dev:cache` (creates tmp/caching-dev.txt).
+  dev_cache: true
 
 test:
   adapter: null_store
@@ -271,6 +275,8 @@ production:
 
     pub const CACHE_YML_MEMCACHE: &str = r##"development:
   adapter: memory_store
+  # Toggle development caching on/off with `nails dev:cache` (creates tmp/caching-dev.txt).
+  dev_cache: true
 
 test:
   adapter: null_store

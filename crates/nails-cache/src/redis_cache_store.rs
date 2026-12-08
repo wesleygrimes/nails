@@ -1,11 +1,12 @@
 //! Redis cache store (`ActiveSupport::Cache::RedisCacheStore`).
 //!
 //! Direct port of `activesupport/lib/active_support/cache/redis_cache_store.rb`.
-//! Supports single-node and multi-node consistent-hash rings, TLS (`rediss://`),
-//! Unix sockets (`redis+unix://`), Redis Sentinel, connection pooling,
-//! pipelined `write_multi`, `MGET`, `UNLINK`, `GETDEL` (`read(..., delete: true)`),
-//! `SCAN` + `UNLINK` (`delete_matched_glob`), atomic `INCRBY` + `EXPIRE NX`
-//! (with `TTL` fallback on Redis < 7.0), `LocalCache`, and failsafe error handling.
+//! Supports single-node, multi-node consistent-hash rings, Redis Cluster
+//! (`MOVED`/`ASK` slot routing), TLS (`rediss://`), Unix sockets (`redis+unix://`),
+//! Redis Sentinel, connection pooling, pipelined `write_multi`, `MGET`, `UNLINK`,
+//! `GETDEL` (`read(..., delete: true)`), `SCAN` + `UNLINK` (`delete_matched_glob`),
+//! atomic `INCRBY` + `EXPIRE NX` (with `TTL` fallback on Redis < 7.0), `LocalCache`,
+//! and failsafe error handling.
 
 use std::fmt;
 use std::time::Duration;
@@ -25,9 +26,13 @@ pub const SCAN_BATCH_SIZE: usize = 1000;
 #[derive(Clone)]
 pub struct RedisCacheConfig {
     /// One or more Redis URLs (`redis://`, `rediss://`, `redis+unix://`).
-    /// Multiple URLs form a consistent-hash ring (`RedisClient::HashRing` equivalent).
+    /// Multiple URLs form a consistent-hash ring (`RedisClient::HashRing` equivalent)
+    /// unless [`Self::cluster`] is `true`, in which case they act as Redis Cluster
+    /// seed nodes (`CLUSTER SLOTS` + `MOVED`/`ASK` routing).
     /// When empty, falls back to `REDIS_URL` or [`DEFAULT_REDIS_URL`].
     pub urls: Vec<String>,
+    /// Connects in Redis Cluster mode (`CLUSTER SLOTS`, `MOVED`/`ASK` redirects).
+    pub cluster: bool,
     /// Optional Redis Sentinel node URLs (`sentinels:`).
     pub sentinels: Vec<String>,
     /// Redis Sentinel service/master name (defaults to host in first URL or `"mymaster"`).
@@ -54,6 +59,7 @@ impl fmt::Debug for RedisCacheConfig {
         let sentinels: Vec<String> = self.sentinels.iter().map(|s| redact_url(s)).collect();
         f.debug_struct("RedisCacheConfig")
             .field("urls", &urls)
+            .field("cluster", &self.cluster)
             .field("sentinels", &sentinels)
             .field("sentinel_service_name", &self.sentinel_service_name)
             .field("pool_size", &self.pool_size)
@@ -70,6 +76,7 @@ impl Default for RedisCacheConfig {
     fn default() -> Self {
         Self {
             urls: Vec::new(),
+            cluster: false,
             sentinels: Vec::new(),
             sentinel_service_name: None,
             pool_size: DEFAULT_POOL_SIZE,
@@ -95,6 +102,11 @@ impl RedisCacheConfig {
 
     pub fn urls(&mut self, urls: impl IntoIterator<Item = impl Into<String>>) -> &mut Self {
         self.urls = urls.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn cluster(&mut self, enabled: bool) -> &mut Self {
+        self.cluster = enabled;
         self
     }
 
@@ -189,6 +201,8 @@ mod live {
     use nails::cache::backend::{CacheStore, deserialize_entry, next_local_cache_id, padded_ttl_secs, serialize_entry};
     use nails::cache::{CacheError, Entry, MergedOptions, Store, StoreOptions};
     use nails::error::{Error, Result};
+    use redis::cluster::{ClusterClient, ClusterClientBuilder, ClusterConnection, cluster_pipe};
+    use redis::cluster_routing::{MultipleNodeRoutingInfo, ResponsePolicy, RoutingInfo, SingleNodeRoutingInfo};
     use redis::{ConnectionAddr, IntoConnectionInfo, TlsMode};
 
     use super::{RedisCacheConfig, SCAN_BATCH_SIZE};
@@ -203,12 +217,15 @@ mod live {
         Error::Cache(CacheError::Store(format!("Redis error: {err}")))
     }
 
+    enum RedisBackend {
+        Ring { ring: MaglevHash, nodes: HashMap<String, Arc<RedisNodePool>>, node_order: Vec<String> },
+        Cluster(Arc<RedisClusterPool>),
+    }
+
     /// Redis cache store (`ActiveSupport::Cache::RedisCacheStore`).
     pub struct RedisCacheStore {
         config: RedisCacheConfig,
-        ring: MaglevHash,
-        nodes: HashMap<String, Arc<RedisNodePool>>,
-        node_order: Vec<String>,
+        backend: RedisBackend,
         local_cache_id: u64,
     }
 
@@ -225,12 +242,17 @@ mod live {
                     .map_err(|e| Error::Cache(CacheError::Configuration(format!("invalid Redis Sentinel URL {:?}: {e}", redact_url(s)))))?;
             }
 
-            let ring = MaglevHash::new(urls.iter().cloned())?;
-            let mut nodes = HashMap::with_capacity(urls.len());
-            for url in &urls {
-                nodes.insert(url.clone(), Arc::new(RedisNodePool::new(url.clone(), &config)));
-            }
-            Ok(Self { config, ring, nodes, node_order: urls, local_cache_id: next_local_cache_id() })
+            let backend = if config.cluster {
+                RedisBackend::Cluster(Arc::new(RedisClusterPool::new(urls, &config)?))
+            } else {
+                let ring = MaglevHash::new(urls.iter().cloned())?;
+                let mut nodes = HashMap::with_capacity(urls.len());
+                for url in &urls {
+                    nodes.insert(url.clone(), Arc::new(RedisNodePool::new(url.clone(), &config)));
+                }
+                RedisBackend::Ring { ring, nodes, node_order: urls }
+            };
+            Ok(Self { config, backend, local_cache_id: next_local_cache_id() })
         }
 
         /// Convenience constructor for a single Redis URL.
@@ -252,22 +274,36 @@ mod live {
         /// keyed by credential-redacted URL.
         pub fn stats(&self) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
             let mut out = BTreeMap::new();
-            for url in &self.node_order {
-                let pool = &self.nodes[url];
-                let raw_info: String = pool.with_conn(|c| redis::cmd("INFO").query(c).map_err(redis_err))?;
-                let key = unique_redacted_key(&out, url);
-                out.insert(key, parse_redis_info(&raw_info));
+            match &self.backend {
+                RedisBackend::Ring { nodes, node_order, .. } => {
+                    for url in node_order {
+                        let pool = &nodes[url];
+                        let raw_info: String = pool.with_conn(|c| redis::cmd("INFO").query(c).map_err(redis_err))?;
+                        let key = unique_redacted_key(&out, url);
+                        out.insert(key, parse_redis_info(&raw_info));
+                    }
+                }
+                RedisBackend::Cluster(cluster) => {
+                    cluster.with_conn(|c| {
+                        let val =
+                            c.route_command(&redis::cmd("INFO"), RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllMasters, None))).map_err(redis_err)?;
+                        if let redis::Value::Map(entries) = val {
+                            for (addr_val, info_val) in entries {
+                                let addr = redis_value_to_string(&addr_val).unwrap_or_else(|| "cluster".to_string());
+                                let info = redis_value_to_string(&info_val).unwrap_or_default();
+                                let key = unique_redacted_key(&out, &addr);
+                                out.insert(key, parse_redis_info(&info));
+                            }
+                        }
+                        Ok(())
+                    })?;
+                }
             }
             Ok(out)
         }
 
         fn error_handler(&self) -> Option<&ErrorHandler> {
             self.config.error_handler.as_ref()
-        }
-
-        fn node_for(&self, key: &str) -> &Arc<RedisNodePool> {
-            let url = self.ring.node_str(key);
-            &self.nodes[url]
         }
 
         fn serialize(&self, entry: &Entry, options: &MergedOptions) -> Result<Vec<u8>> {
@@ -279,51 +315,114 @@ mod live {
         }
 
         fn change_counter(&self, key: &str, amount: i64, options: &MergedOptions) -> Result<i64> {
-            let node = self.node_for(key);
-            node.with_conn(|c| {
-                if let Some(expires_in) = options.expires_in
-                    && expires_in > 0.0
-                {
-                    let ttl_secs = expires_in as i64;
-                    if node.supports_expire_nx_on(c) {
-                        let (count, _): (i64, i64) =
-                            redis::pipe().cmd("INCRBY").arg(key).arg(amount).cmd("EXPIRE").arg(key).arg(ttl_secs).arg("NX").query(c).map_err(redis_err)?;
+            match &self.backend {
+                RedisBackend::Ring { ring, nodes, .. } => {
+                    let node = &nodes[ring.node_str(key)];
+                    node.with_conn(|c| {
+                        if let Some(expires_in) = options.expires_in
+                            && expires_in > 0.0
+                        {
+                            let ttl_secs = expires_in as i64;
+                            if node.supports_expire_nx_on(c) {
+                                let (count, _): (i64, i64) = redis::pipe()
+                                    .cmd("INCRBY")
+                                    .arg(key)
+                                    .arg(amount)
+                                    .cmd("EXPIRE")
+                                    .arg(key)
+                                    .arg(ttl_secs)
+                                    .arg("NX")
+                                    .query(c)
+                                    .map_err(redis_err)?;
+                                return Ok(count);
+                            }
+                            let (count, ttl): (i64, i64) = redis::pipe().cmd("INCRBY").arg(key).arg(amount).cmd("TTL").arg(key).query(c).map_err(redis_err)?;
+                            if ttl < 0 {
+                                let _: () = redis::cmd("EXPIRE").arg(key).arg(ttl_secs).query(c).map_err(redis_err)?;
+                            }
+                            return Ok(count);
+                        }
+                        redis::cmd("INCRBY").arg(key).arg(amount).query(c).map_err(redis_err)
+                    })
+                }
+                RedisBackend::Cluster(cluster) => cluster.with_conn(|c| {
+                    if let Some(expires_in) = options.expires_in
+                        && expires_in > 0.0
+                    {
+                        let ttl_secs = expires_in as i64;
+                        if cluster.supports_expire_nx_on(c) {
+                            let (count, _): (i64, i64) =
+                                cluster_pipe().cmd("INCRBY").arg(key).arg(amount).cmd("EXPIRE").arg(key).arg(ttl_secs).arg("NX").query(c).map_err(redis_err)?;
+                            return Ok(count);
+                        }
+                        let (count, ttl): (i64, i64) = cluster_pipe().cmd("INCRBY").arg(key).arg(amount).cmd("TTL").arg(key).query(c).map_err(redis_err)?;
+                        if ttl < 0 {
+                            let _: () = redis::cmd("EXPIRE").arg(key).arg(ttl_secs).query(c).map_err(redis_err)?;
+                        }
                         return Ok(count);
                     }
-                    let (count, ttl): (i64, i64) = redis::pipe().cmd("INCRBY").arg(key).arg(amount).cmd("TTL").arg(key).query(c).map_err(redis_err)?;
-                    if ttl < 0 {
-                        let _: () = redis::cmd("EXPIRE").arg(key).arg(ttl_secs).query(c).map_err(redis_err)?;
-                    }
-                    return Ok(count);
-                }
-                redis::cmd("INCRBY").arg(key).arg(amount).query(c).map_err(redis_err)
-            })
+                    redis::cmd("INCRBY").arg(key).arg(amount).query(c).map_err(redis_err)
+                }),
+            }
         }
 
         fn scan_and_unlink(&self, pattern: &str) -> Result<()> {
-            for url in &self.node_order {
-                let pool = &self.nodes[url];
-                pool.with_conn(|c| {
-                    let mut cursor: u64 = 0;
-                    loop {
-                        let (next_cursor, keys): (u64, Vec<Vec<u8>>) =
-                            redis::cmd("SCAN").arg(cursor).arg("MATCH").arg(pattern).arg("COUNT").arg(SCAN_BATCH_SIZE).query(c).map_err(redis_err)?;
-                        for chunk in keys.chunks(SCAN_BATCH_SIZE) {
-                            if !chunk.is_empty() {
-                                let mut cmd = redis::cmd("UNLINK");
-                                for k in chunk {
-                                    cmd.arg(k.as_slice());
+            match &self.backend {
+                RedisBackend::Ring { nodes, node_order, .. } => {
+                    for url in node_order {
+                        let pool = &nodes[url];
+                        pool.with_conn(|c| {
+                            let mut cursor: u64 = 0;
+                            loop {
+                                let (next_cursor, keys): (u64, Vec<Vec<u8>>) =
+                                    redis::cmd("SCAN").arg(cursor).arg("MATCH").arg(pattern).arg("COUNT").arg(SCAN_BATCH_SIZE).query(c).map_err(redis_err)?;
+                                for chunk in keys.chunks(SCAN_BATCH_SIZE) {
+                                    if !chunk.is_empty() {
+                                        let mut cmd = redis::cmd("UNLINK");
+                                        for k in chunk {
+                                            cmd.arg(k.as_slice());
+                                        }
+                                        let _: usize = cmd.query(c).map_err(redis_err)?;
+                                    }
                                 }
-                                let _: usize = cmd.query(c).map_err(redis_err)?;
+                                cursor = next_cursor;
+                                if cursor == 0 {
+                                    break;
+                                }
+                            }
+                            Ok(())
+                        })?;
+                    }
+                }
+                RedisBackend::Cluster(cluster) => {
+                    cluster.with_conn(|c| {
+                        let primaries = cluster_primary_addresses(c)?;
+                        for (host, port) in primaries {
+                            let mut cursor: u64 = 0;
+                            loop {
+                                let routing = RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress { host: host.clone(), port });
+                                let scan_cmd = redis::cmd("SCAN").arg(cursor).arg("MATCH").arg(pattern).arg("COUNT").arg(SCAN_BATCH_SIZE).clone();
+                                let reply = c.route_command(&scan_cmd, routing).map_err(redis_err)?;
+                                let (next_cursor, keys): (u64, Vec<Vec<u8>>) =
+                                    redis::from_redis_value(reply).map_err(|e| Error::Cache(CacheError::Store(format!("Redis parse error: {e}"))))?;
+                                for chunk in keys.chunks(SCAN_BATCH_SIZE) {
+                                    if !chunk.is_empty() {
+                                        let mut pipe = cluster_pipe();
+                                        for k in chunk {
+                                            pipe.cmd("UNLINK").arg(k.as_slice());
+                                        }
+                                        let _: Vec<usize> = pipe.query(c).map_err(redis_err)?;
+                                    }
+                                }
+                                cursor = next_cursor;
+                                if cursor == 0 {
+                                    break;
+                                }
                             }
                         }
-                        cursor = next_cursor;
-                        if cursor == 0 {
-                            break;
-                        }
-                    }
-                    Ok(())
-                })?;
+                        Ok(())
+                    })?;
+                }
             }
             Ok(())
         }
@@ -345,7 +444,12 @@ mod live {
         fn read_entry(&self, key: &str, options: &MergedOptions) -> Result<Option<Entry>> {
             let raw = failsafe_any("read_entry", "None", None, self.error_handler(), || {
                 let cmd_name = if options.delete { "GETDEL" } else { "GET" };
-                self.node_for(key).with_conn(|c| redis::cmd(cmd_name).arg(key).query::<Option<Vec<u8>>>(c).map_err(redis_err))
+                match &self.backend {
+                    RedisBackend::Ring { ring, nodes, .. } => {
+                        nodes[ring.node_str(key)].with_conn(|c| redis::cmd(cmd_name).arg(key).query::<Option<Vec<u8>>>(c).map_err(redis_err))
+                    }
+                    RedisBackend::Cluster(cluster) => cluster.with_conn(|c| redis::cmd(cmd_name).arg(key).query::<Option<Vec<u8>>>(c).map_err(redis_err)),
+                }
             })?;
             Ok(raw.and_then(|bytes| self.deserialize(&bytes, options.raw)))
         }
@@ -354,29 +458,50 @@ mod live {
             if keys.is_empty() {
                 return Ok(HashMap::new());
             }
-            let mut grouped: HashMap<&str, Vec<&str>> = HashMap::new();
-            for key in keys {
-                grouped.entry(self.ring.node_str(key)).or_default().push(key.as_str());
-            }
-
             let mut results = HashMap::with_capacity(keys.len());
-            for (url, subset) in grouped {
-                let pool = &self.nodes[url];
-                let values: Vec<Option<Vec<u8>>> = failsafe_any("read_multi_entries", "{}", Vec::new(), self.error_handler(), || {
-                    pool.with_conn(|c| {
-                        let mut cmd = redis::cmd("MGET");
-                        for k in &subset {
-                            cmd.arg(*k);
-                        }
-                        cmd.query(c).map_err(redis_err)
-                    })
-                })?;
+            match &self.backend {
+                RedisBackend::Ring { ring, nodes, .. } => {
+                    let mut grouped: HashMap<&str, Vec<&str>> = HashMap::new();
+                    for key in keys {
+                        grouped.entry(ring.node_str(key)).or_default().push(key.as_str());
+                    }
+                    for (url, subset) in grouped {
+                        let pool = &nodes[url];
+                        let values: Vec<Option<Vec<u8>>> = failsafe_any("read_multi_entries", "{}", Vec::new(), self.error_handler(), || {
+                            pool.with_conn(|c| {
+                                let mut cmd = redis::cmd("MGET");
+                                for k in &subset {
+                                    cmd.arg(*k);
+                                }
+                                cmd.query(c).map_err(redis_err)
+                            })
+                        })?;
 
-                for (k, maybe_bytes) in subset.iter().zip(values) {
-                    if let Some(bytes) = maybe_bytes
-                        && let Some(entry) = self.deserialize(&bytes, options.raw)
-                    {
-                        results.insert((*k).to_string(), entry);
+                        for (k, maybe_bytes) in subset.iter().zip(values) {
+                            if let Some(bytes) = maybe_bytes
+                                && let Some(entry) = self.deserialize(&bytes, options.raw)
+                            {
+                                results.insert((*k).to_string(), entry);
+                            }
+                        }
+                    }
+                }
+                RedisBackend::Cluster(cluster) => {
+                    let values: Vec<Option<Vec<u8>>> = failsafe_any("read_multi_entries", "{}", Vec::new(), self.error_handler(), || {
+                        cluster.with_conn(|c| {
+                            let mut pipe = cluster_pipe();
+                            for k in keys {
+                                pipe.cmd("GET").arg(k.as_str());
+                            }
+                            pipe.query(c).map_err(redis_err)
+                        })
+                    })?;
+                    for (k, maybe_bytes) in keys.iter().zip(values) {
+                        if let Some(bytes) = maybe_bytes
+                            && let Some(entry) = self.deserialize(&bytes, options.raw)
+                        {
+                            results.insert(k.clone(), entry);
+                        }
                     }
                 }
             }
@@ -387,18 +512,19 @@ mod live {
             let payload = self.serialize(&entry, options)?;
             let px_ms = compute_px_ms(options);
             failsafe_any("write_entry", "false", false, self.error_handler(), || {
-                self.node_for(key).with_conn(|c| {
-                    let mut cmd = redis::cmd("SET");
-                    cmd.arg(key).arg(payload.as_slice());
-                    if options.unless_exist {
-                        cmd.arg("NX");
-                    }
-                    if let Some(ms) = px_ms {
-                        cmd.arg("PX").arg(ms);
-                    }
-                    let resp: Option<String> = cmd.query(c).map_err(redis_err)?;
-                    Ok(resp.as_deref() == Some("OK"))
-                })
+                let mut cmd = redis::cmd("SET");
+                cmd.arg(key).arg(payload.as_slice());
+                if options.unless_exist {
+                    cmd.arg("NX");
+                }
+                if let Some(ms) = px_ms {
+                    cmd.arg("PX").arg(ms);
+                }
+                let resp: Option<String> = match &self.backend {
+                    RedisBackend::Ring { ring, nodes, .. } => nodes[ring.node_str(key)].with_conn(|c| cmd.query(c).map_err(redis_err))?,
+                    RedisBackend::Cluster(cluster) => cluster.with_conn(|c| cmd.query(c).map_err(redis_err))?,
+                };
+                Ok(resp.as_deref() == Some("OK"))
             })
         }
 
@@ -407,45 +533,74 @@ mod live {
                 return Ok(true);
             }
             let px_ms = compute_px_ms(options);
-            let mut grouped: HashMap<String, Vec<(String, Vec<u8>)>> = HashMap::new();
-            for (key, entry) in entries {
-                let payload = self.serialize(&entry, options)?;
-                let url = self.ring.node_str(&key).to_string();
-                grouped.entry(url).or_default().push((key, payload));
-            }
+            match &self.backend {
+                RedisBackend::Ring { ring, nodes, .. } => {
+                    let mut grouped: HashMap<String, Vec<(String, Vec<u8>)>> = HashMap::new();
+                    for (key, entry) in entries {
+                        let payload = self.serialize(&entry, options)?;
+                        let url = ring.node_str(&key).to_string();
+                        grouped.entry(url).or_default().push((key, payload));
+                    }
 
-            let mut all_ok = true;
-            for (url, batch) in grouped {
-                let pool = &self.nodes[&url];
-                let ok = failsafe_any("write_multi_entries", "false", false, self.error_handler(), || {
-                    pool.with_conn(|c| {
-                        let mut pipe = redis::pipe();
-                        for (key, payload) in &batch {
-                            let cmd = pipe.cmd("SET").arg(key.as_str()).arg(payload.as_slice());
-                            if options.unless_exist {
-                                cmd.arg("NX");
-                            }
-                            if let Some(ms) = px_ms {
-                                cmd.arg("PX").arg(ms);
-                            }
+                    let mut all_ok = true;
+                    for (url, batch) in grouped {
+                        let pool = &nodes[&url];
+                        let ok = failsafe_any("write_multi_entries", "false", false, self.error_handler(), || {
+                            pool.with_conn(|c| {
+                                let mut pipe = redis::pipe();
+                                for (key, payload) in &batch {
+                                    let cmd = pipe.cmd("SET").arg(key.as_str()).arg(payload.as_slice());
+                                    if options.unless_exist {
+                                        cmd.arg("NX");
+                                    }
+                                    if let Some(ms) = px_ms {
+                                        cmd.arg("PX").arg(ms);
+                                    }
+                                }
+                                let replies: Vec<Option<String>> = pipe.query(c).map_err(redis_err)?;
+                                Ok(replies.iter().all(|r| r.as_deref() == Some("OK")))
+                            })
+                        })?;
+                        if !ok {
+                            all_ok = false;
                         }
-                        let _: Vec<Option<String>> = pipe.query(c).map_err(redis_err)?;
-                        Ok(true)
+                    }
+                    Ok(all_ok)
+                }
+                RedisBackend::Cluster(cluster) => {
+                    let mut serialized = Vec::with_capacity(entries.len());
+                    for (key, entry) in entries {
+                        serialized.push((key, self.serialize(&entry, options)?));
+                    }
+                    failsafe_any("write_multi_entries", "false", false, self.error_handler(), || {
+                        cluster.with_conn(|c| {
+                            let mut pipe = cluster_pipe();
+                            for (key, payload) in &serialized {
+                                let cmd = pipe.cmd("SET").arg(key.as_str()).arg(payload.as_slice());
+                                if options.unless_exist {
+                                    cmd.arg("NX");
+                                }
+                                if let Some(ms) = px_ms {
+                                    cmd.arg("PX").arg(ms);
+                                }
+                            }
+                            let replies: Vec<Option<String>> = pipe.query(c).map_err(redis_err)?;
+                            Ok(replies.iter().all(|r| r.as_deref() == Some("OK")))
+                        })
                     })
-                })?;
-                if !ok {
-                    all_ok = false;
                 }
             }
-            Ok(all_ok)
         }
 
         fn delete_entry(&self, key: &str, _options: &MergedOptions) -> Result<bool> {
             failsafe_any("delete_entry", "false", false, self.error_handler(), || {
-                self.node_for(key).with_conn(|c| {
-                    let count: usize = redis::cmd("UNLINK").arg(key).query(c).map_err(redis_err)?;
-                    Ok(count == 1)
-                })
+                let count: usize = match &self.backend {
+                    RedisBackend::Ring { ring, nodes, .. } => {
+                        nodes[ring.node_str(key)].with_conn(|c| redis::cmd("UNLINK").arg(key).query(c).map_err(redis_err))?
+                    }
+                    RedisBackend::Cluster(cluster) => cluster.with_conn(|c| redis::cmd("UNLINK").arg(key).query(c).map_err(redis_err))?,
+                };
+                Ok(count == 1)
             })
         }
 
@@ -453,26 +608,40 @@ mod live {
             if keys.is_empty() {
                 return Ok(0);
             }
-            let mut grouped: HashMap<&str, Vec<&str>> = HashMap::new();
-            for key in keys {
-                grouped.entry(self.ring.node_str(key)).or_default().push(key.as_str());
-            }
+            match &self.backend {
+                RedisBackend::Ring { ring, nodes, .. } => {
+                    let mut grouped: HashMap<&str, Vec<&str>> = HashMap::new();
+                    for key in keys {
+                        grouped.entry(ring.node_str(key)).or_default().push(key.as_str());
+                    }
 
-            let mut total = 0;
-            for (url, subset) in grouped {
-                let pool = &self.nodes[url];
-                let deleted = failsafe_any("delete_multi_entries", "0", 0, self.error_handler(), || {
-                    pool.with_conn(|c| {
-                        let mut cmd = redis::cmd("UNLINK");
-                        for k in &subset {
-                            cmd.arg(*k);
+                    let mut total = 0;
+                    for (url, subset) in grouped {
+                        let pool = &nodes[url];
+                        let deleted = failsafe_any("delete_multi_entries", "0", 0, self.error_handler(), || {
+                            pool.with_conn(|c| {
+                                let mut cmd = redis::cmd("UNLINK");
+                                for k in &subset {
+                                    cmd.arg(*k);
+                                }
+                                cmd.query::<usize>(c).map_err(redis_err)
+                            })
+                        })?;
+                        total += deleted;
+                    }
+                    Ok(total)
+                }
+                RedisBackend::Cluster(cluster) => failsafe_any("delete_multi_entries", "0", 0, self.error_handler(), || {
+                    cluster.with_conn(|c| {
+                        let mut pipe = cluster_pipe();
+                        for k in keys {
+                            pipe.cmd("UNLINK").arg(k.as_str());
                         }
-                        cmd.query::<usize>(c).map_err(redis_err)
+                        let counts: Vec<usize> = pipe.query(c).map_err(redis_err)?;
+                        Ok(counts.into_iter().sum())
                     })
-                })?;
-                total += deleted;
+                }),
             }
-            Ok(total)
         }
 
         /// Failsafe: raises errors, matching `RedisCacheStore#delete_matched`.
@@ -504,8 +673,23 @@ mod live {
                 {
                     return self.scan_and_unlink(&format!("{ns}:*"));
                 }
-                for url in &self.node_order {
-                    self.nodes[url].with_conn(|c| redis::cmd("FLUSHDB").query::<()>(c).map_err(redis_err))?;
+                match &self.backend {
+                    RedisBackend::Ring { nodes, node_order, .. } => {
+                        for url in node_order {
+                            nodes[url].with_conn(|c| redis::cmd("FLUSHDB").query::<()>(c).map_err(redis_err))?;
+                        }
+                    }
+                    RedisBackend::Cluster(cluster) => {
+                        cluster.with_conn(|c| {
+                            let _ = c
+                                .route_command(
+                                    &redis::cmd("FLUSHDB"),
+                                    RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllMasters, Some(ResponsePolicy::AllSucceeded))),
+                                )
+                                .map_err(redis_err)?;
+                            Ok(())
+                        })?;
+                    }
                 }
                 Ok(())
             })
@@ -514,6 +698,37 @@ mod live {
         fn as_any(&self) -> &dyn Any {
             self
         }
+    }
+
+    fn redis_value_to_string(val: &redis::Value) -> Option<String> {
+        match val {
+            redis::Value::SimpleString(s) => Some(s.clone()),
+            redis::Value::BulkString(b) => Some(String::from_utf8_lossy(b).into_owned()),
+            _ => None,
+        }
+    }
+
+    fn parse_host_port(addr: &str) -> Option<(String, u16)> {
+        let trimmed = addr.trim();
+        let (host, port_str) = trimmed.rsplit_once(':')?;
+        let port = port_str.parse::<u16>().ok()?;
+        let host = host.trim_start_matches('[').trim_end_matches(']').to_string();
+        Some((host, port))
+    }
+
+    fn cluster_primary_addresses(conn: &mut ClusterConnection) -> Result<Vec<(String, u16)>> {
+        let val = conn.route_command(&redis::cmd("PING"), RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllMasters, None))).map_err(redis_err)?;
+        let mut addrs = Vec::new();
+        if let redis::Value::Map(entries) = val {
+            for (addr_val, _) in entries {
+                if let Some(s) = redis_value_to_string(&addr_val)
+                    && let Some(hp) = parse_host_port(&s)
+                {
+                    addrs.push(hp);
+                }
+            }
+        }
+        Ok(addrs)
     }
 
     impl From<RedisCacheStore> for Store {
@@ -551,6 +766,85 @@ mod live {
             }
         }
         None
+    }
+
+    // -----------------------------------------------------------------------
+    // r2d2 pooled Redis Cluster connection (`CLUSTER SLOTS` + `MOVED`/`ASK`)
+    // -----------------------------------------------------------------------
+
+    struct ManagedClusterConn {
+        conn: ClusterConnection,
+        broken: bool,
+    }
+
+    struct ClusterConnectionManager {
+        client: ClusterClient,
+        read_timeout: Duration,
+        write_timeout: Duration,
+    }
+
+    impl r2d2::ManageConnection for ClusterConnectionManager {
+        type Connection = ManagedClusterConn;
+        type Error = Error;
+
+        fn connect(&self) -> Result<Self::Connection> {
+            let conn = self.client.get_connection().map_err(redis_err)?;
+            let _ = conn.set_read_timeout(Some(self.read_timeout));
+            let _ = conn.set_write_timeout(Some(self.write_timeout));
+            Ok(ManagedClusterConn { conn, broken: false })
+        }
+
+        fn is_valid(&self, conn: &mut Self::Connection) -> Result<()> {
+            let _ = conn.conn.route_command(&redis::cmd("PING"), RoutingInfo::SingleNode(SingleNodeRoutingInfo::RandomPrimary)).map_err(redis_err)?;
+            Ok(())
+        }
+
+        fn has_broken(&self, conn: &mut Self::Connection) -> bool {
+            conn.broken
+        }
+    }
+
+    struct RedisClusterPool {
+        pool: r2d2::Pool<ClusterConnectionManager>,
+        expire_nx: AtomicU8,
+    }
+
+    impl RedisClusterPool {
+        fn new(urls: Vec<String>, cfg: &RedisCacheConfig) -> Result<Self> {
+            let client = ClusterClientBuilder::new(urls)
+                .connection_timeout(cfg.connect_timeout)
+                .response_timeout(cfg.read_timeout.max(cfg.write_timeout))
+                .build()
+                .map_err(|e| Error::Cache(CacheError::Configuration(format!("invalid Redis Cluster config: {e}"))))?;
+            let manager = ClusterConnectionManager { client, read_timeout: cfg.read_timeout, write_timeout: cfg.write_timeout };
+            Ok(Self { pool: build_r2d2_pool(manager, cfg.pool_size, cfg.pool_timeout, false), expire_nx: AtomicU8::new(EXPIRE_NX_UNKNOWN) })
+        }
+
+        fn supports_expire_nx_on(&self, conn: &mut ClusterConnection) -> bool {
+            match self.expire_nx.load(Ordering::Relaxed) {
+                EXPIRE_NX_SUPPORTED => return true,
+                EXPIRE_NX_UNSUPPORTED => return false,
+                _ => {}
+            }
+            if let Ok(val) = conn.route_command(&redis::cmd("INFO").arg("server").clone(), RoutingInfo::SingleNode(SingleNodeRoutingInfo::RandomPrimary))
+                && let Some(info) = redis_value_to_string(&val)
+                && let Some((major, _, _)) = parse_redis_version(&info)
+            {
+                let supported = major >= 7;
+                self.expire_nx.store(if supported { EXPIRE_NX_SUPPORTED } else { EXPIRE_NX_UNSUPPORTED }, Ordering::Relaxed);
+                return supported;
+            }
+            false
+        }
+
+        fn with_conn<T>(&self, op: impl FnOnce(&mut ClusterConnection) -> Result<T>) -> Result<T> {
+            let mut managed = self.pool.get().map_err(|e| Error::Cache(CacheError::Store(format!("Redis cluster pool error: {e}"))))?;
+            let outcome = op(&mut managed.conn);
+            if outcome.is_err() {
+                managed.broken = true;
+            }
+            outcome
+        }
     }
 
     // -----------------------------------------------------------------------

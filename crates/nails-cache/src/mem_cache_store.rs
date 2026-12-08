@@ -384,8 +384,98 @@ impl CacheStore for MemCacheStore {
         Ok(results)
     }
 
+    fn write_multi_entries(&self, entries: Vec<(String, Entry)>, options: &MergedOptions) -> Result<bool> {
+        if entries.is_empty() {
+            return Ok(true);
+        }
+        let ttl = memcache_ttl(options);
+        let mut grouped: HashMap<&str, Vec<(String, Vec<u8>)>> = HashMap::new();
+        for (key, entry) in entries {
+            let payload = self.serialize(&entry, options)?;
+            let addr = self.node_for_key(&key).addr.as_str();
+            grouped.entry(addr).or_default().push((key, payload));
+        }
+
+        let write_batch = |addr: &str, batch: &[(String, Vec<u8>)]| -> Result<bool> {
+            let node = &self.nodes[addr];
+            failsafe_any("write_multi_entries", "false", false, self.error_handler(), || {
+                node.run(|c| {
+                    let mut all_written = true;
+                    for (key, payload) in batch {
+                        let res = if options.unless_exist { c.add(key, payload.as_slice(), ttl) } else { c.set(key, payload.as_slice(), ttl) };
+                        match res {
+                            Ok(()) => {}
+                            Err(MemcacheError::CommandError(CommandError::KeyExists | CommandError::Unknown(STATUS_ITEM_NOT_STORED))) => {
+                                all_written = false;
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    Ok(all_written)
+                })
+            })
+        };
+
+        if grouped.len() == 1 {
+            let (addr, batch) = grouped.into_iter().next().expect("1 batch");
+            return write_batch(addr, &batch);
+        }
+
+        let mut all_ok = true;
+        std::thread::scope(|scope| -> Result<()> {
+            let handles: Vec<_> = grouped.iter().map(|(&addr, batch)| scope.spawn(move || write_batch(addr, batch))).collect();
+            for h in handles {
+                if !h.join().unwrap_or(Ok(false))? {
+                    all_ok = false;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(all_ok)
+    }
+
     fn delete_entry(&self, key: &str, _options: &MergedOptions) -> Result<bool> {
         failsafe_any("delete_entry", "false", false, self.error_handler(), || self.node_for_key(key).run(|c| c.delete(key)))
+    }
+
+    fn delete_multi_entries(&self, keys: &[String], _options: &MergedOptions) -> Result<usize> {
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let mut grouped: HashMap<&str, Vec<&str>> = HashMap::new();
+        for key in keys {
+            grouped.entry(self.node_for_key(key).addr.as_str()).or_default().push(key.as_str());
+        }
+
+        let delete_batch = |addr: &str, batch: &[&str]| -> Result<usize> {
+            let node = &self.nodes[addr];
+            failsafe_any("delete_multi_entries", "0", 0, self.error_handler(), || {
+                node.run(|c| {
+                    let mut count = 0usize;
+                    for k in batch {
+                        if c.delete(k)? {
+                            count += 1;
+                        }
+                    }
+                    Ok(count)
+                })
+            })
+        };
+
+        if grouped.len() == 1 {
+            let (addr, batch) = grouped.into_iter().next().expect("1 batch");
+            return delete_batch(addr, &batch);
+        }
+
+        let mut total = 0usize;
+        std::thread::scope(|scope| -> Result<()> {
+            let handles: Vec<_> = grouped.iter().map(|(&addr, batch)| scope.spawn(move || delete_batch(addr, batch))).collect();
+            for h in handles {
+                total += h.join().unwrap_or(Ok(0))?;
+            }
+            Ok(())
+        })?;
+        Ok(total)
     }
 
     fn increment_entry(&self, key: &str, amount: i64, _version: Option<&str>, options: &MergedOptions) -> Result<Option<i64>> {

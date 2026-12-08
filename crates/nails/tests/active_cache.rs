@@ -387,3 +387,109 @@ fn file_store_sidecar_lock_serializes_across_independent_instances_and_handles_l
     assert!(root.join(".gitkeep").exists());
     assert_eq!(store.read_counter("foo").unwrap(), None);
 }
+
+#[test]
+fn relation_collection_cache_keys_sql_query_cache_and_top_level_shortcuts() {
+    nails::record::establish_connection(":memory:");
+    nails::record::with_connection(|c| {
+        c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS cached_posts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                updated_at datetime(6) NOT NULL
+            );",
+        )
+    })
+    .unwrap();
+
+    // 1. Relation::cache_key / cache_version / cache_key_with_version / to_cache_key
+    let empty_rel = CachedPost::query();
+    assert_eq!(empty_rel.cache_version().unwrap().as_deref(), Some("0"));
+
+    let mut p1 = CachedPost { title: "Alpha".into(), ..CachedPost::default() };
+    p1.save().unwrap();
+    let mut p2 = CachedPost { title: "Beta".into(), ..CachedPost::default() };
+    p2.save().unwrap();
+
+    let all_key_1 = CachedPost::query().to_cache_key().unwrap();
+    assert!(all_key_1.cache_key().starts_with("cached_posts/query-"));
+    assert!(all_key_1.cache_version().unwrap().starts_with("2-"));
+    assert_eq!(CachedPost::query().cache_key_with_version().unwrap(), format!("{}-{}", all_key_1.cache_key(), all_key_1.cache_version().unwrap()));
+
+    // Different filter produces a different query cache key.
+    let filtered_key = CachedPost::where_eq("title", "Alpha").cache_key().unwrap();
+    assert_ne!(filtered_key, all_key_1.cache_key());
+
+    // Limit subquery reflects the sliced count.
+    let limited_ver = CachedPost::query().limit(1).cache_version().unwrap().unwrap();
+    assert!(limited_ver.starts_with("1-"), "expected limited version to start with 1-, got {limited_ver}");
+
+    // Recyclable cache key invalidation via Relation::to_cache_key().
+    let store = MemoryStore::new().into_store();
+    let v1: String = store.fetch(&all_key_1, || Ok("snapshot-1".to_string())).unwrap();
+    assert_eq!(v1, "snapshot-1");
+
+    travel(Duration::from_secs(5), || {
+        p1.title = "Alpha-edited".into();
+        p1.save().unwrap();
+        let all_key_2 = CachedPost::query().to_cache_key().unwrap();
+        assert_eq!(all_key_2.cache_key(), all_key_1.cache_key());
+        assert_ne!(all_key_2.cache_version(), all_key_1.cache_version());
+        let v2: String = store.fetch(&all_key_2, || Ok("snapshot-2".to_string())).unwrap();
+        assert_eq!(v2, "snapshot-2");
+    });
+
+    // 2. Active Record SQL query cache (`nails::record::cache` / `uncached` / write invalidation)
+    let before = nails::record::query_count();
+    nails::record::cache(|| {
+        let first = CachedPost::query().load().unwrap();
+        let second = CachedPost::query().load().unwrap();
+        let third = CachedPost::query().load().unwrap();
+        assert_eq!(first.len(), 2);
+        assert_eq!(second.len(), 2);
+        assert_eq!(third.len(), 2);
+        // Only the first SELECT hit SQLite; the next two were served from the query cache.
+        assert_eq!(nails::record::query_count() - before, 1);
+
+        // `uncached` bypasses the query cache without clearing the outer cache.
+        let uncached_rows = nails::record::uncached(|| CachedPost::query().load().unwrap());
+        assert_eq!(uncached_rows.len(), 2);
+        assert_eq!(nails::record::query_count() - before, 2);
+
+        // Still cached after leaving `uncached`.
+        let fourth = CachedPost::query().load().unwrap();
+        assert_eq!(fourth.len(), 2);
+        assert_eq!(nails::record::query_count() - before, 2);
+
+        // A write automatically clears the query cache so subsequent SELECT sees new data.
+        let mut p3 = CachedPost { title: "Gamma".into(), ..CachedPost::default() };
+        p3.save().unwrap();
+        let after_write = CachedPost::query().load().unwrap();
+        assert_eq!(after_write.len(), 3);
+    });
+
+    // 3. Top-level `nails::cache::*_with`, `with_local_cache`, and `mute` shortcuts.
+    nails::cache::install_store(MemoryStore::new());
+    let opts = CacheOptions::new().namespace("top_shortcuts");
+    assert!(nails::cache::write_multi_with(&[("a", 1_i64), ("b", 2_i64)], &opts).unwrap());
+    let got = nails::cache::read_multi_with::<i64, _>(&["a", "b"], &opts).unwrap();
+    assert_eq!(got["a"], 1);
+    assert_eq!(got["b"], 2);
+    let fetched = nails::cache::fetch_multi_with::<i64, _, _>(&["a", "c"], &opts, |_| Ok(3)).unwrap();
+    assert_eq!(fetched["a"], 1);
+    assert_eq!(fetched["c"], 3);
+    assert!(nails::cache::exist_with("c", &opts).unwrap());
+    assert_eq!(nails::cache::increment_with("cnt", 4, &opts).unwrap(), Some(4));
+    assert_eq!(nails::cache::decrement_with("cnt", 1, &opts).unwrap(), Some(3));
+    assert_eq!(nails::cache::read_counter_with("cnt", &opts).unwrap(), Some(3));
+    assert!(nails::cache::write_counter_with("cnt", 9, &opts).unwrap());
+    assert_eq!(nails::cache::read_counter_with("cnt", &opts).unwrap(), Some(9));
+    assert!(nails::cache::delete_with("c", &opts).unwrap());
+    assert_eq!(nails::cache::delete_multi_with(&["a", "b"], &opts).unwrap(), 2);
+    nails::cache::with_local_cache(|| {
+        nails::cache::mute(|| {
+            assert!(nails::cache::store().is_silenced());
+        });
+    });
+    nails::cache::cleanup().unwrap();
+}

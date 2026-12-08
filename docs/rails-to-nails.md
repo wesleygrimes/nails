@@ -124,6 +124,7 @@ When a gap closes, update its row in the same pull request.
 | `render json: @post.errors, status: 422` | `c.render_json(422, &errors.as_json())` |
 | `send_data csv, filename: "posts.csv"`, `send_file path, disposition: :inline` | `c.send_data(csv, Some("posts.csv"), None, Disposition::Attachment)`, `c.send_file(path, None, Disposition::Inline)` (type guessed from the extension; the file is read into memory, not streamed) |
 | `fresh_when etag: @post, last_modified: @post.updated_at`, `stale?` | `if let Some(r) = c.fresh_when(Some(&key), Some(post.updated_at)) { return Ok(r); }` (304 for GET/HEAD; weak ETag), `c.is_stale(...)` |
+| `expires_in 5.minutes, public: true`, `expires_now`, `http_cache_forever` | `c.expires_in(Duration::from_secs(300), CacheControl::public())` (`s_maxage`, `must_revalidate`, `stale_while_revalidate`, `stale_if_error`, `immutable`), `c.expires_in_public(...)`, `c.expires_now()`, `c.http_cache_forever(true)` |
 | `rescue_from ActiveRecord::RecordNotFound, with: :not_found` | `fn rescue_from(c, error)` on the controller: match the error and return a response, or `Err(error)` for the default page |
 | `cookies.signed[:user_id]`, `cookies.encrypted[:token]` | `c.cookies.signed("user_id")`, `c.cookies.encrypted("token")` |
 | `config.filter_parameters += [:pin]` | `NAILS_FILTER_PARAMETERS=pin` (comma-separated, added to Rails' default list) |
@@ -188,9 +189,13 @@ When a gap closes, update its row in the same pull request.
 | `increment`, `decrement`, `read_counter`, `write_counter` | same names on `Store` and `nails::cache` |
 | `delete_matched(/pattern/)`, `cleanup`, `clear` | `cache.delete_matched(&regex)`, `cache.cleanup()`, `cache.clear()` |
 | `post.cache_key`, `cache_version`, `cache_key_with_version` | same methods on every `#[nails::model]` (implements `CacheKey`, supporting recyclable cache keys) |
-| `ActiveSupport::Cache::MemoryStore`, `FileStore`, `NullStore` | `MemoryStore` (LRU, 32 MiB default), `FileStore` (Adler-32 sharded atomic files with advisory `flock`), `NullStore` |
-| `ActiveSupport::Cache::MemCacheStore` | `nails_cache::MemCacheStore` (Memcached binary protocol, connection pool, Maglev clustering & failover, SASL PLAIN auth, multi-key `gets`, `stats`, `nails new --cache=memcache`) |
-| `ActiveSupport::Cache::RedisCacheStore` | `nails_cache::RedisCacheStore` (`features = ["redis"]`, multi-node ring, TLS + Sentinel, `GETDEL`, `MGET`, pipelined `SET`, `UNLINK`, `SCAN` `delete_matched_glob`, `INCRBY` + `EXPIRE NX`, `stats`, `nails new --cache=redis`) |
+| `Post.where(...).cache_key`, `cache_version`, `cache_key_with_version` | same methods on `Relation<M>`, plus `to_cache_key()` returning a recyclable `CollectionCacheKey` |
+| `<% cache @post do %>`, `cache_if`, `cache_unless`, `render partial:, collection:, cached: true` | `{% call cache(post) %}...{% endcall %}` (Russian doll nesting + template digest auto-invalidation), `cache_if`, `cache_unless`, `{{ render_collection("posts/post", posts, cached=true) }}` |
+| `ActiveRecord::Base.cache` / `uncached` (SQL query cache) | `nails::record::cache(\|\| ...)`, `nails::record::uncached(\|\| ...)`, `clear_query_cache()` (enabled automatically per HTTP request, cleared on writes/rollbacks) |
+| `bin/rails dev:cache` | `nails dev:cache` (toggles `tmp/caching-dev.txt` for `dev_cache: true` in `config/cache.yml`) |
+| `ActiveSupport::Cache::MemoryStore`, `FileStore`, `NullStore` | `MemoryStore` (LRU, 32 MiB default), `FileStore` (Adler-32 sharded atomic files with per-key sidecar lock), `NullStore` |
+| `ActiveSupport::Cache::MemCacheStore` | `nails_cache::MemCacheStore` (Memcached binary protocol, connection pool, Maglev clustering & failover, SASL PLAIN auth, multi-key `gets`, batched multi writes/deletes, `stats`, `nails new --cache=memcache`) |
+| `ActiveSupport::Cache::RedisCacheStore` | `nails_cache::RedisCacheStore` (`features = ["redis"]`, single-node, multi-node ring, Redis Cluster `MOVED`/`ASK`, TLS + Sentinel, `GETDEL`, `MGET`, pipelined `SET`, `UNLINK`, `SCAN` `delete_matched_glob`, `INCRBY` + `EXPIRE NX`, `stats`, `nails new --cache=redis`) |
 | `ActiveSupport::Cache::Strategy::LocalCache` | `store.with_local_cache(\|\| ...)` (also wraps every HTTP request automatically) |
 | `SolidCache::Store` / `config/cache.yml` | `nails-cache` crate (`nails_cache::install` + `config/cache.yml` / `nails new --cache=solid_cache\|redis\|memcache`: SQLite/PostgreSQL `solid_cache_entries`, Maglev consistent-hash sharding, FIFO expiry by `max_age` / `max_entries` / `max_size` with moving-average size estimation, background thread or `ExpiryJob`, failsafe with optional re-raise, optional AES-256-GCM encryption, `nails cache:status\|cache:clear\|cache:expire`) |
 
