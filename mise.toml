@@ -14,6 +14,7 @@ cargo-deny = "0.22.3"
 command_line_tools = true
 
 [bootstrap.packages]
+"apt:bubblewrap" = { os = "linux" }
 "apt:build-essential" = { os = "linux" }
 
 [tasks.bootstrap]
