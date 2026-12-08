@@ -148,7 +148,13 @@ impl SolidCacheStore {
                     max_entries: limits.max_entries,
                     max_size: limits.max_size,
                 };
-                let _ = job.set().queue(self.config.expiry_queue.clone()).perform_later();
+                if let Err(err) = job.set().queue(self.config.expiry_queue.clone()).perform_later() {
+                    if let Some(handler) = self.error_handler() {
+                        let _ = handler("expire_later", &err, "()");
+                    } else {
+                        nails::log(format!("SolidCacheStore: failed to enqueue ExpiryJob: {err}"));
+                    }
+                }
             }
             ExpiryMethod::Thread => {
                 // Skip background threads when running against an in-memory SQLite database
@@ -201,32 +207,43 @@ impl SolidCacheStore {
         }
     }
 
-    /// Port of `SolidCache::Store::Api#adjusted_entry`, including legacy raw integer fallback (`/\A\d+\z/`).
+    /// Port of `SolidCache::Store::Api#adjusted_entry`.
     fn adjusted_entry(&self, value: Option<&[u8]>, amount: i64, options: &MergedOptions) -> Result<Entry> {
-        if let Some(raw) = value {
-            if let Some(entry) = self.deserialize(raw)
-                && !entry.is_expired()
-            {
-                let current = entry.value_as_i64()?;
-                let next = current.saturating_add(amount);
-                return Ok(Entry::new(
-                    nails::cache::EntryPayload::Binary(next.to_string().into_bytes()),
-                    None,
-                    entry.expires_at(),
-                    entry.version().map(str::to_string),
-                ));
-            }
-            // Legacy raw integer bytes matching `/\A\d+\z/`.
-            if !raw.is_empty()
-                && raw.iter().all(u8::is_ascii_digit)
-                && let Ok(s) = std::str::from_utf8(raw)
-                && let Ok(n) = s.parse::<i64>()
-            {
-                let next = n.saturating_add(amount);
-                return Ok(Entry::from_raw_bytes(next.to_string().into_bytes(), options.expires_in, None));
-            }
+        if let Some(raw) = value
+            && let Some(entry) = self.deserialize(raw)
+            && !entry.is_expired()
+        {
+            let current = entry.value_as_i64()?;
+            let next = current.saturating_add(amount);
+            return Ok(Entry::new(
+                nails::cache::EntryPayload::Binary(next.to_string().into_bytes()),
+                None,
+                entry.expires_at(),
+                entry.version().map(str::to_string),
+            ));
         }
         Ok(Entry::from_raw_bytes(amount.to_string().into_bytes(), options.expires_in, None))
+    }
+}
+
+/// Wraps a failsafe DB operation in a savepoint when running on PostgreSQL inside
+/// an already-open transaction, so a swallowed SQL error (lock/statement timeout
+/// or deadlock) does not leave the enclosing transaction aborted (`25P02`).
+fn with_postgres_savepoint<T>(conn: &nails::db::Connection, op: impl FnOnce(&nails::db::Connection) -> Result<T>) -> Result<T> {
+    if conn.dialect() == nails::db::Dialect::Postgres && conn.transaction_depth() > 0 {
+        conn.begin()?;
+        match op(conn) {
+            Ok(v) => {
+                conn.commit()?;
+                Ok(v)
+            }
+            Err(err) => {
+                let _ = conn.rollback();
+                Err(err)
+            }
+        }
+    } else {
+        op(conn)
     }
 }
 
@@ -255,7 +272,7 @@ impl CacheStore for SolidCacheStore {
     fn read_entry(&self, key: &str, _options: &MergedOptions) -> Result<Option<Entry>> {
         let key_bytes = key.as_bytes();
         let raw = failsafe("read_entry", "None", None, self.error_handler(), || {
-            self.connections.with_connection_for(key_bytes, |_shard, conn| entry::read(conn, key_bytes, &self.encryptor))
+            self.connections.with_connection_for(key_bytes, |_shard, conn| with_postgres_savepoint(conn, |c| entry::read(c, key_bytes, &self.encryptor)))
         })?;
         Ok(raw.and_then(|bytes| self.deserialize(&bytes)))
     }
@@ -291,7 +308,7 @@ impl CacheStore for SolidCacheStore {
 
         failsafe("write_entry", "false", false, self.error_handler(), || {
             self.connections.with_connection_for(key_bytes, |shard, conn| {
-                entry::write(conn, key_bytes, &payload, &self.encryptor)?;
+                with_postgres_savepoint(conn, |c| entry::write(c, key_bytes, &payload, &self.encryptor))?;
                 self.track_writes(shard, 1);
                 Ok(true)
             })
@@ -301,7 +318,8 @@ impl CacheStore for SolidCacheStore {
     fn delete_entry(&self, key: &str, _options: &MergedOptions) -> Result<bool> {
         let key_bytes = key.as_bytes();
         failsafe("delete_entry", "false", false, self.error_handler(), || {
-            self.connections.with_connection_for(key_bytes, |_shard, conn| Ok(entry::delete_by_key(conn, &[key_bytes.to_vec()])? > 0))
+            self.connections
+                .with_connection_for(key_bytes, |_shard, conn| with_postgres_savepoint(conn, |c| Ok(entry::delete_by_key(c, &[key_bytes.to_vec()])? > 0)))
         })
     }
 
@@ -312,7 +330,7 @@ impl CacheStore for SolidCacheStore {
 
         for (shard, shard_keys) in grouped {
             let shard_map = failsafe("read_multi_mget", "{}", HashMap::new(), self.error_handler(), || {
-                self.connections.with(&shard, |conn| entry::read_multi(conn, &shard_keys, &self.encryptor))
+                self.connections.with(&shard, |conn| with_postgres_savepoint(conn, |c| entry::read_multi(c, &shard_keys, &self.encryptor)))
             })?;
             for (k_bytes, raw_val) in shard_map {
                 if let Some(entry_val) = self.deserialize(&raw_val) {
@@ -328,6 +346,15 @@ impl CacheStore for SolidCacheStore {
         if entries.is_empty() {
             return Ok(true);
         }
+        if options.unless_exist {
+            let mut all_ok = true;
+            for (k, e) in entries {
+                if !self.write_entry(&k, e, options)? {
+                    all_ok = false;
+                }
+            }
+            return Ok(all_ok);
+        }
         let mut serialized: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(entries.len());
         for (k, e) in entries {
             let v = self.serialize(&e, options)?;
@@ -340,7 +367,7 @@ impl CacheStore for SolidCacheStore {
             let count = shard_entries.len();
             let ok = failsafe("write_multi_entries", "false", false, self.error_handler(), || {
                 self.connections.with(&shard, |conn| {
-                    entry::write_multi(conn, &shard_entries, &self.encryptor)?;
+                    with_postgres_savepoint(conn, |c| entry::write_multi(c, &shard_entries, &self.encryptor))?;
                     self.track_writes(&shard, count);
                     Ok(true)
                 })
@@ -361,7 +388,7 @@ impl CacheStore for SolidCacheStore {
         let mut total = 0;
         for (shard, shard_keys) in grouped {
             let deleted = failsafe("delete_multi_entries", "0", 0, self.error_handler(), || {
-                self.connections.with(&shard, |conn| entry::delete_by_key(conn, &shard_keys))
+                self.connections.with(&shard, |conn| with_postgres_savepoint(conn, |c| entry::delete_by_key(c, &shard_keys)))
             })?;
             total += deleted;
         }
@@ -383,9 +410,11 @@ impl CacheStore for SolidCacheStore {
     fn clear_entries(&self, _options: &MergedOptions) -> Result<()> {
         for shard in self.connections.names() {
             failsafe("clear", "()", (), self.error_handler(), || {
-                self.connections.with(&shard, |conn| match self.config.clear_with {
-                    ClearWith::Truncate => entry::clear_truncate(conn),
-                    ClearWith::Delete => entry::clear_delete(conn),
+                self.connections.with(&shard, |conn| {
+                    with_postgres_savepoint(conn, |c| match self.config.clear_with {
+                        ClearWith::Truncate => entry::clear_truncate(c),
+                        ClearWith::Delete => entry::clear_delete(c),
+                    })
                 })
             })?;
         }

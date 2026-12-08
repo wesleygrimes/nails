@@ -531,3 +531,51 @@ fn redis_live_server_smoke() {
     assert_eq!(store.decrement("live_cnt", 1).unwrap(), Some(2));
     store.clear().unwrap();
 }
+
+#[test]
+fn redis_single_connection_pool_counter_credential_redaction_and_cli_dispatch() {
+    use nails::cache::backend::CacheBackend;
+
+    let server = MockRedisCacheServer::start();
+
+    // 1. pool_size: 1 with expiring counter must not deadlock on a nested pool checkout.
+    let single_pool = redis_store(vec![server.url()], |cfg| {
+        cfg.pool_size(1).pool_timeout(Duration::from_millis(300)).error_handler(Some(raising_error_handler()));
+    });
+    assert_eq!(single_pool.increment_with("pool1_cnt", 2, &CacheOptions::new().expires_in(Duration::from_secs(60))).unwrap(), Some(2));
+    assert_eq!(single_pool.increment_with("pool1_cnt", 3, &CacheOptions::new().expires_in(Duration::from_secs(60))).unwrap(), Some(5));
+
+    // 2. Credentials are redacted from Debug, invalid-URL errors, and stats() keys.
+    let mut secret_cfg = RedisCacheConfig::new();
+    secret_cfg.url(format!("redis://alice:s3cr3t@{}/0", server.addr)).sentinels(vec!["redis://:sentpass@127.0.0.1:26379".into()]);
+    let dbg = format!("{secret_cfg:?}");
+    assert!(!dbg.contains("s3cr3t"), "Debug leaked Redis password: {dbg}");
+    assert!(!dbg.contains("sentpass"), "Debug leaked Sentinel password: {dbg}");
+
+    let mut bad_cfg = RedisCacheConfig::new();
+    bad_cfg.url("redis://alice:s3cr3t@bad host:notaport/0");
+    let err = RedisCacheStore::new(bad_cfg).err().unwrap().to_string();
+    assert!(!err.contains("s3cr3t"), "error message leaked Redis password: {err}");
+
+    let authed_store = redis_store(vec![format!("redis://alice:s3cr3t@{}/0", server.addr)], |_| {});
+    let stats = authed_store.downcast_ref::<RedisCacheStore>().unwrap().stats().unwrap();
+    assert!(stats.contains_key(&server.url()));
+    for k in stats.keys() {
+        assert!(!k.contains("s3cr3t") && !k.contains("alice"), "stats key leaked credentials: {k}");
+    }
+
+    // 3. CLI cache:status and cache:clear dispatch to RedisCacheStore; cache:expire returns NotSupported.
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir_all(dir.path().join("config")).unwrap();
+    std::fs::write(dir.path().join("config/cache.yml"), format!("production:\n  adapter: redis\n  url: {}\n", server.url())).unwrap();
+    let backend = nails_cache::SolidCacheBackend::new(nails_cache::SolidCacheConfig::default());
+    let resolved = backend.resolve_store(dir.path(), "production", false).unwrap().unwrap();
+    resolved.write("cli_k", &"v").unwrap();
+    assert!(backend.run_command("cache:status", &["cache:status".into()], dir.path(), "production").unwrap().is_ok());
+    assert!(backend.run_command("cache:clear", &["cache:clear".into()], dir.path(), "production").unwrap().is_ok());
+    assert_eq!(resolved.read::<String>("cli_k").unwrap(), None);
+    assert!(matches!(
+        backend.run_command("cache:expire", &["cache:expire".into()], dir.path(), "production").unwrap(),
+        Err(Error::Cache(CacheError::NotSupported(_)))
+    ));
+}

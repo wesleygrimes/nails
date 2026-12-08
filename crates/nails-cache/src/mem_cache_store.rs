@@ -20,6 +20,7 @@ use url::Url;
 use crate::maglev_hash::MaglevHash;
 use crate::pool::{
     DEFAULT_POOL_SIZE, DEFAULT_POOL_TIMEOUT, DEFAULT_SOCKET_TIMEOUT, ErrorHandler, PoolConfig, build_r2d2_pool, default_store_error_handler, failsafe_any,
+    redact_url, unique_redacted_key,
 };
 
 /// Default Memcached address when none is configured (`127.0.0.1:11211`).
@@ -62,8 +63,9 @@ pub struct MemCacheConfig {
 
 impl fmt::Debug for MemCacheConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let servers: Vec<String> = self.servers.iter().map(|s| redact_url(s)).collect();
         f.debug_struct("MemCacheConfig")
-            .field("servers", &self.servers)
+            .field("servers", &servers)
             .field("username", &self.username)
             .field("pool_size", &self.pool_size)
             .field("pool_timeout", &self.pool_timeout)
@@ -188,7 +190,7 @@ fn normalize_server_addr(raw: &str) -> String {
 
 fn build_server_url(addr: &str, cfg: &MemCacheConfig) -> Result<Url> {
     let raw = if addr.contains("://") { addr.to_string() } else { format!("memcache://{addr}") };
-    let mut url = Url::parse(&raw).map_err(|e| Error::Cache(CacheError::Configuration(format!("invalid Memcached server {addr:?}: {e}"))))?;
+    let mut url = Url::parse(&raw).map_err(|e| Error::Cache(CacheError::Configuration(format!("invalid Memcached server {:?}: {e}", redact_url(addr)))))?;
     if let (Some(user), Some(pass)) = (&cfg.username, &cfg.password) {
         let _ = url.set_username(user);
         let _ = url.set_password(Some(pass));
@@ -279,7 +281,7 @@ impl MemCacheStore {
         &self.config
     }
 
-    /// Returns Memcached server statistics (`MemCacheStore#stats`) keyed by server address.
+    /// Returns Memcached server statistics (`MemCacheStore#stats`) keyed by credential-redacted server address.
     pub fn stats(&self) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
         let mut out = BTreeMap::new();
         for addr in &self.server_order {
@@ -288,7 +290,8 @@ impl MemCacheStore {
             for (_url, map) in entries {
                 merged.extend(map);
             }
-            out.insert(addr.clone(), merged);
+            let key = unique_redacted_key(&out, addr);
+            out.insert(key, merged);
         }
         Ok(out)
     }
@@ -399,6 +402,13 @@ impl CacheStore for MemCacheStore {
                     Ok(()) => Ok(Some(delta as i64)),
                     Err(MemcacheError::CommandError(CommandError::KeyExists | CommandError::Unknown(STATUS_ITEM_NOT_STORED))) => {
                         match c.increment(key, delta) {
+                            // If the key vanished between `add` and `increment`, `memcache`
+                            // creates it with initial 0 and TTL 0 (impossible for an existing
+                            // counter when `delta > 0`). Repair value and expiration.
+                            Ok(0) if delta > 0 => {
+                                c.set(key, delta.to_string().as_bytes(), ttl)?;
+                                Ok(Some(delta as i64))
+                            }
                             Ok(n) => Ok(Some(n as i64)),
                             Err(MemcacheError::CommandError(CommandError::KeyNotFound | CommandError::Unknown(STATUS_INCR_DECR_NON_NUMERIC))) => Ok(None),
                             Err(err) => Err(err),

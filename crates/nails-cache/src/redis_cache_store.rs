@@ -12,7 +12,9 @@ use std::time::Duration;
 
 use nails::cache::StoreOptions;
 
-use crate::pool::{DEFAULT_POOL_SIZE, DEFAULT_POOL_TIMEOUT, DEFAULT_SOCKET_TIMEOUT as DEFAULT_REDIS_TIMEOUT, ErrorHandler, default_store_error_handler};
+use crate::pool::{
+    DEFAULT_POOL_SIZE, DEFAULT_POOL_TIMEOUT, DEFAULT_SOCKET_TIMEOUT as DEFAULT_REDIS_TIMEOUT, ErrorHandler, default_store_error_handler, redact_url,
+};
 
 /// Default Redis URL when omitted from `config/cache.yml` and `REDIS_URL`.
 pub const DEFAULT_REDIS_URL: &str = "redis://127.0.0.1:6379/0";
@@ -48,9 +50,11 @@ pub struct RedisCacheConfig {
 
 impl fmt::Debug for RedisCacheConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let urls: Vec<String> = self.urls.iter().map(|u| redact_url(u)).collect();
+        let sentinels: Vec<String> = self.sentinels.iter().map(|s| redact_url(s)).collect();
         f.debug_struct("RedisCacheConfig")
-            .field("urls", &self.urls)
-            .field("sentinels", &self.sentinels)
+            .field("urls", &urls)
+            .field("sentinels", &sentinels)
             .field("sentinel_service_name", &self.sentinel_service_name)
             .field("pool_size", &self.pool_size)
             .field("pool_timeout", &self.pool_timeout)
@@ -178,7 +182,8 @@ impl RedisCacheConfig {
 mod live {
     use std::any::Any;
     use std::collections::{BTreeMap, HashMap};
-    use std::sync::{Arc, OnceLock};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU8, Ordering};
     use std::time::Duration;
 
     use nails::cache::backend::{CacheStore, deserialize_entry, next_local_cache_id, padded_ttl_secs, serialize_entry};
@@ -188,7 +193,11 @@ mod live {
 
     use super::{RedisCacheConfig, SCAN_BATCH_SIZE};
     use crate::maglev_hash::MaglevHash;
-    use crate::pool::{ErrorHandler, build_r2d2_pool, failsafe_any};
+    use crate::pool::{ErrorHandler, build_r2d2_pool, failsafe_any, redact_url, unique_redacted_key};
+
+    const EXPIRE_NX_UNKNOWN: u8 = 0;
+    const EXPIRE_NX_SUPPORTED: u8 = 1;
+    const EXPIRE_NX_UNSUPPORTED: u8 = 2;
 
     fn redis_err(err: redis::RedisError) -> Error {
         Error::Cache(CacheError::Store(format!("Redis error: {err}")))
@@ -200,7 +209,6 @@ mod live {
         ring: MaglevHash,
         nodes: HashMap<String, Arc<RedisNodePool>>,
         node_order: Vec<String>,
-        supports_expire_nx: OnceLock<bool>,
         local_cache_id: u64,
     }
 
@@ -209,11 +217,12 @@ mod live {
             let urls = config.effective_urls();
             // Validate every URL eagerly so configuration mistakes fail fast.
             for u in &urls {
-                let _ = redis::Client::open(u.as_str()).map_err(|e| Error::Cache(CacheError::Configuration(format!("invalid Redis URL {u:?}: {e}"))))?;
+                let _ = redis::Client::open(u.as_str())
+                    .map_err(|e| Error::Cache(CacheError::Configuration(format!("invalid Redis URL {:?}: {e}", redact_url(u)))))?;
             }
             for s in &config.sentinels {
-                let _ =
-                    redis::Client::open(s.as_str()).map_err(|e| Error::Cache(CacheError::Configuration(format!("invalid Redis Sentinel URL {s:?}: {e}"))))?;
+                let _ = redis::Client::open(s.as_str())
+                    .map_err(|e| Error::Cache(CacheError::Configuration(format!("invalid Redis Sentinel URL {:?}: {e}", redact_url(s)))))?;
             }
 
             let ring = MaglevHash::new(urls.iter().cloned())?;
@@ -221,7 +230,7 @@ mod live {
             for url in &urls {
                 nodes.insert(url.clone(), Arc::new(RedisNodePool::new(url.clone(), &config)));
             }
-            Ok(Self { config, ring, nodes, node_order: urls, supports_expire_nx: OnceLock::new(), local_cache_id: next_local_cache_id() })
+            Ok(Self { config, ring, nodes, node_order: urls, local_cache_id: next_local_cache_id() })
         }
 
         /// Convenience constructor for a single Redis URL.
@@ -239,13 +248,15 @@ mod live {
             &self.config
         }
 
-        /// Returns parsed `INFO` sections from each configured Redis node (`RedisCacheStore#stats`).
+        /// Returns parsed `INFO` sections from each configured Redis node (`RedisCacheStore#stats`),
+        /// keyed by credential-redacted URL.
         pub fn stats(&self) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
             let mut out = BTreeMap::new();
             for url in &self.node_order {
                 let pool = &self.nodes[url];
                 let raw_info: String = pool.with_conn(|c| redis::cmd("INFO").query(c).map_err(redis_err))?;
-                out.insert(url.clone(), parse_redis_info(&raw_info));
+                let key = unique_redacted_key(&out, url);
+                out.insert(key, parse_redis_info(&raw_info));
             }
             Ok(out)
         }
@@ -267,18 +278,6 @@ mod live {
             deserialize_entry(&self.config.store_options, payload, raw)
         }
 
-        fn supports_expire_nx(&self) -> bool {
-            *self.supports_expire_nx.get_or_init(|| {
-                self.node_order.iter().all(|url| {
-                    self.nodes[url]
-                        .with_conn(|c| redis::cmd("INFO").arg("server").query::<String>(c).map_err(redis_err))
-                        .ok()
-                        .and_then(|info| parse_redis_version(&info))
-                        .is_some_and(|(major, _, _)| major >= 7)
-                })
-            })
-        }
-
         fn change_counter(&self, key: &str, amount: i64, options: &MergedOptions) -> Result<i64> {
             let node = self.node_for(key);
             node.with_conn(|c| {
@@ -286,7 +285,7 @@ mod live {
                     && expires_in > 0.0
                 {
                     let ttl_secs = expires_in as i64;
-                    if self.supports_expire_nx() {
+                    if node.supports_expire_nx_on(c) {
                         let (count, _): (i64, i64) =
                             redis::pipe().cmd("INCRBY").arg(key).arg(amount).cmd("EXPIRE").arg(key).arg(ttl_secs).arg("NX").query(c).map_err(redis_err)?;
                         return Ok(count);
@@ -592,6 +591,7 @@ mod live {
 
     struct RedisNodePool {
         pool: r2d2::Pool<RedisConnectionManager>,
+        expire_nx: AtomicU8,
     }
 
     impl RedisNodePool {
@@ -604,7 +604,26 @@ mod live {
                 read_timeout: cfg.read_timeout,
                 write_timeout: cfg.write_timeout,
             };
-            Self { pool: build_r2d2_pool(manager, cfg.pool_size, cfg.pool_timeout, false) }
+            Self { pool: build_r2d2_pool(manager, cfg.pool_size, cfg.pool_timeout, false), expire_nx: AtomicU8::new(EXPIRE_NX_UNKNOWN) }
+        }
+
+        /// Probes `EXPIRE ... NX` support (Redis 7+) on an already-checked-out connection
+        /// so `pool_size: 1` never deadlocks on a nested checkout and transient errors are
+        /// not permanently cached.
+        fn supports_expire_nx_on(&self, conn: &mut redis::Connection) -> bool {
+            match self.expire_nx.load(Ordering::Relaxed) {
+                EXPIRE_NX_SUPPORTED => return true,
+                EXPIRE_NX_UNSUPPORTED => return false,
+                _ => {}
+            }
+            if let Ok(info) = redis::cmd("INFO").arg("server").query::<String>(conn)
+                && let Some((major, _, _)) = parse_redis_version(&info)
+            {
+                let supported = major >= 7;
+                self.expire_nx.store(if supported { EXPIRE_NX_SUPPORTED } else { EXPIRE_NX_UNSUPPORTED }, Ordering::Relaxed);
+                return supported;
+            }
+            false
         }
 
         fn with_conn<T>(&self, op: impl FnOnce(&mut redis::Connection) -> Result<T>) -> Result<T> {

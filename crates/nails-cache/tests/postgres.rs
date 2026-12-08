@@ -78,5 +78,65 @@ fn postgres_solid_cache_crud_locking_encryption_expiry_and_clear() {
     entry::clear_delete(&conn).unwrap();
     assert_eq!(entry::count(&conn).unwrap(), 0);
 
+    // Concurrent missing-key lock_and_write serialization via pg_advisory_xact_lock.
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+    let mut handles = Vec::new();
+    for _ in 0..6 {
+        let s = store.clone();
+        let b = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            for _ in 0..10 {
+                s.increment("pg_concurrent_missing", 1).unwrap();
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert_eq!(store.read_counter("pg_concurrent_missing").unwrap(), Some(60));
+
+    let nx_barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+    let mut nx_handles = Vec::new();
+    for idx in 0..6_i64 {
+        let s = store.clone();
+        let b = nx_barrier.clone();
+        nx_handles.push(std::thread::spawn(move || {
+            b.wait();
+            s.write_with("pg_once_missing", &idx, &CacheOptions::new().unless_exist(true)).unwrap()
+        }));
+    }
+    let winners: usize = nx_handles.into_iter().map(|h| h.join().unwrap()).filter(|&won| won).count();
+    assert_eq!(winners, 1, "exactly one writer should win unless_exist on a missing Postgres key");
+
+    // Savepoint guard: a swallowed transient error inside an open app transaction on
+    // ConnectionConfig::Primary must not leave the enclosing Postgres transaction aborted (25P02).
+    nails::record::establish(db.clone());
+    let primary_store = SolidCacheStore::new(SolidCacheConfig::new()).unwrap().into_store();
+    primary_store.write("lock_target", &"initial").unwrap();
+
+    // Hold a row lock on `lock_target` in a separate connection so the primary tx hits lock_timeout.
+    let blocker = Connection::open(&db).unwrap();
+    blocker.begin().unwrap();
+    let _ = blocker.query("SELECT id FROM solid_cache_entries WHERE key_hash = ? FOR UPDATE", &[entry::key_hash_for(b"lock_target").to_value()]).unwrap();
+
+    let survived: i64 = nails::record::with_connection(|c| {
+        c.begin()?;
+        let res = (|| -> nails::Result<i64> {
+            c.execute("SET LOCAL lock_timeout = '50ms'", &[])?;
+            // Failsafe swallows the lock_timeout error and rolls back only its inner savepoint.
+            let wrote = primary_store.write("lock_target", &"blocked")?;
+            assert!(!wrote);
+            // Enclosing transaction must still accept queries (no 25P02 aborted state).
+            c.query_row("SELECT 1", &[])
+        })();
+        let _ = c.rollback();
+        res
+    })
+    .unwrap();
+    assert_eq!(survived, 1);
+    blocker.rollback().unwrap();
+
+    primary_store.shutdown();
     store.shutdown();
 }

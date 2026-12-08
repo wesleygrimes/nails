@@ -312,6 +312,8 @@ fn solid_cache_long_keys_write_multi_local_cache_raising_handler_and_yaml() {
 
     // 4. YAML parsing supports scalar `databases`, `expire_in`, `cache_nils`, `memory_store` sizing,
     //    `memcache`, and `redis` store configurations.
+    std::fs::create_dir_all(dir.path().join("config")).unwrap();
+    std::fs::write(dir.path().join("config/database.yml"), "staging:\n  cache:\n    adapter: sqlite3\n    database: tmp/staging_cache.sqlite3\n").unwrap();
     let yaml = r#"
 development:
   store: memory_store
@@ -354,4 +356,201 @@ test_redis:
     assert_eq!(rd.adapter, "redis");
     assert_eq!(rd.redis.urls, vec!["redis://127.0.0.1:6379/0".to_string()]);
     assert_eq!(rd.redis.pool_size, 4);
+}
+
+#[test]
+fn solid_cache_yaml_fails_fast_on_invalid_limits_and_unknown_database() {
+    let dir = TempDir::new().unwrap();
+
+    for bad_yaml in [
+        "production:\n  store_options:\n    max_age: 1.month\n",
+        "production:\n  store_options:\n    max_entries: lots\n",
+        "production:\n  store_options:\n    max_size: 256.widgets\n",
+        "production:\n  store_options:\n    expires_in: forever\n",
+        "production:\n  adapter: memcache\n  pool_size: nope\n",
+        "production:\n  adapter: memcache\n  down_retry_delay: soon\n",
+        "production:\n  database: typo_cache\n",
+    ] {
+        assert!(nails_cache::CacheEnvConfig::from_yaml(dir.path(), bad_yaml, "production").is_err(), "expected YAML parse error for:\n{bad_yaml}");
+    }
+
+    // Explicit `null` still clears default limits.
+    let explicit_null = "production:\n  store_options:\n    max_age: null\n    max_entries: null\n    max_size: null\n";
+    let parsed = nails_cache::CacheEnvConfig::from_yaml(dir.path(), explicit_null, "production").unwrap().unwrap();
+    assert_eq!(parsed.solid_cache.max_age, None);
+    assert_eq!(parsed.solid_cache.max_entries, None);
+    assert_eq!(parsed.solid_cache.max_size, None);
+}
+
+#[test]
+fn solid_cache_key_rotation_treats_undecryptable_rows_as_misses_and_self_heals() {
+    let dir = TempDir::new().unwrap();
+    schema::reset_thread_cache();
+    let db = DbConfig::Sqlite(dir.path().join("rotate.sqlite3"));
+
+    let old_store = sqlite_store(&dir, "rotate.sqlite3", |cfg| {
+        cfg.encryption_key([0x11; 32]);
+    });
+    old_store.write("k_read", &"old-secret").unwrap();
+    old_store.write("k_fetch", &"old-fetch").unwrap();
+    old_store.write("k_once", &"old-once").unwrap();
+    old_store.increment("k_cnt", 5).unwrap();
+    // Persist encrypted moving-average size estimate under old key.
+    let conn = nails::db::Connection::open(&db).unwrap();
+    let old_enc = nails_cache::LazyEncryptor::new(true, Some([0x11; 32]));
+    assert!(size::estimated_size(&conn, 10, &old_enc).unwrap() > 0);
+    old_store.shutdown();
+
+    // Reopen with a rotated key.
+    let new_store = sqlite_store(&dir, "rotate.sqlite3", |cfg| {
+        cfg.encryption_key([0x22; 32]);
+    });
+    new_store.write("k_fresh", &"fresh").unwrap();
+
+    assert_eq!(new_store.read::<String>("k_read").unwrap(), None);
+    let multi = new_store.read_multi::<String, _>(&["k_read", "k_fresh"]).unwrap();
+    assert_eq!(multi.len(), 1);
+    assert_eq!(multi["k_fresh"], "fresh");
+
+    // fetch, unless_exist, increment, and estimated_size all self-heal.
+    let fetched = new_store.fetch("k_fetch", || Ok("regenerated".to_string())).unwrap();
+    assert_eq!(fetched, "regenerated");
+    assert_eq!(new_store.read::<String>("k_fetch").unwrap().as_deref(), Some("regenerated"));
+
+    assert!(new_store.write_with("k_once", &"replaced", &CacheOptions::new().unless_exist(true)).unwrap());
+    assert_eq!(new_store.read::<String>("k_once").unwrap().as_deref(), Some("replaced"));
+
+    assert_eq!(new_store.increment("k_cnt", 3).unwrap(), Some(3));
+    assert_eq!(new_store.read_counter("k_cnt").unwrap(), Some(3));
+
+    let new_enc = nails_cache::LazyEncryptor::new(true, Some([0x22; 32]));
+    assert!(size::estimated_size(&conn, 10, &new_enc).unwrap() > 0);
+    new_store.shutdown();
+}
+
+#[test]
+fn solid_cache_write_multi_honors_unless_exist_and_mutate_counter_preserves_ttl_in_local_cache() {
+    let dir = TempDir::new().unwrap();
+    schema::reset_thread_cache();
+    let store = sqlite_store(&dir, "multi_nx.sqlite3", |_| {});
+
+    store.write("keep", &"original").unwrap();
+    let ok = store.write_multi_with(&[("keep", "clobber"), ("fresh", "created")], &CacheOptions::new().unless_exist(true)).unwrap();
+    assert!(!ok);
+    assert_eq!(store.read::<String>("keep").unwrap().as_deref(), Some("original"));
+    assert_eq!(store.read::<String>("fresh").unwrap().as_deref(), Some("created"));
+
+    // Incrementing inside with_local_cache with a shorter call-site expires_in must not
+    // overwrite the backend counter's preserved TTL in LocalCache.
+    freeze_time(|| {
+        assert_eq!(store.increment_with("ttl_cnt", 1, &CacheOptions::new().expires_in(Duration::from_secs(60))).unwrap(), Some(1));
+        store.with_local_cache(|| {
+            assert_eq!(store.increment_with("ttl_cnt", 2, &CacheOptions::new().expires_in(Duration::from_secs(1))).unwrap(), Some(3));
+            travel(Duration::from_secs(5), || {
+                assert_eq!(store.read_counter("ttl_cnt").unwrap(), Some(3));
+            });
+        });
+    });
+    store.shutdown();
+}
+
+#[test]
+fn solid_cache_primary_connection_and_background_thread_expiry_without_manual_expire() {
+    let dir = TempDir::new().unwrap();
+    schema::reset_thread_cache();
+
+    // 1. ConnectionConfig::Primary (`Unmanaged`) using Nails' primary DB connection.
+    let primary_db = dir.path().join("primary.sqlite3");
+    nails::record::establish_connection(&primary_db);
+    let primary_solid = SolidCacheStore::new(SolidCacheConfig::new()).unwrap();
+    primary_solid.setup().unwrap();
+    let primary_store = primary_solid.into_store();
+    assert!(primary_store.write("primary_k", &"hello-primary").unwrap());
+    assert_eq!(primary_store.read::<String>("primary_k").unwrap().as_deref(), Some("hello-primary"));
+    assert!(primary_store.delete("primary_k").unwrap());
+    assert_eq!(primary_store.read::<String>("primary_k").unwrap(), None);
+    primary_store.shutdown();
+
+    // 2. Deterministic background thread expiry (no manual expire_now call).
+    //    With expiry_batch_size = 1 and EXPIRY_MULTIPLIER = 2, every write queues 2 tasks.
+    let bg_store = sqlite_store(&dir, "bg_expiry.sqlite3", |cfg| {
+        cfg.max_age(None).max_entries(Some(2)).expiry_batch_size(1).expiry_method(ExpiryMethod::Thread);
+    });
+    for i in 0..6 {
+        bg_store.write(&format!("bg_{i}"), &i).unwrap();
+    }
+    let solid = bg_store.downcast_ref::<SolidCacheStore>().unwrap();
+    solid.wait_for_background_tasks();
+    assert!(solid.scheduled_background_tasks() >= 6);
+    let remaining = solid.connections().with("cache", entry::count).unwrap();
+    assert!(remaining < 6, "expected background thread expiry to prune rows without expire_now, remaining={remaining}");
+    bg_store.shutdown();
+}
+
+#[test]
+fn backend_cli_dispatch_test_null_store_and_auto_registered_expiry_job() {
+    use nails::cache::backend::CacheBackend;
+
+    let dir = TempDir::new().unwrap();
+    schema::reset_thread_cache();
+
+    // 1. Without config/cache.yml, for_test resolves NullStore so tests do not share cache state.
+    let test_backend = nails_cache::SolidCacheBackend::new(SolidCacheConfig::default());
+    let test_store = test_backend.resolve_store(dir.path(), "test", true).unwrap().unwrap();
+    assert_eq!(test_backend.active_adapter(), "null_store");
+    test_store.write("leak", &"should_not_persist").unwrap();
+    assert_eq!(test_store.read::<String>("leak").unwrap(), None);
+
+    // 2. CLI dispatch respects active adapter (file_store / memory_store / solid_cache).
+    let file_dir = dir.path().join("file_cache");
+    std::fs::create_dir_all(dir.path().join("config")).unwrap();
+    std::fs::write(
+        dir.path().join("config/cache.yml"),
+        format!("file_env:\n  adapter: file_store\n  path: {}\nmem_env:\n  adapter: memory_store\n", file_dir.display()),
+    )
+    .unwrap();
+
+    let file_backend = nails_cache::SolidCacheBackend::new(SolidCacheConfig::default());
+    let file_store = file_backend.resolve_store(dir.path(), "file_env", false).unwrap().unwrap();
+    file_store.write("disk_key", &"on-disk").unwrap();
+    assert!(file_backend.run_command("cache:clear", &["cache:clear".into()], dir.path(), "file_env").unwrap().is_ok());
+    assert_eq!(file_store.read::<String>("disk_key").unwrap(), None);
+    assert!(matches!(
+        file_backend.run_command("cache:status", &["cache:status".into()], dir.path(), "file_env").unwrap(),
+        Err(Error::Cache(CacheError::NotSupported(_)))
+    ));
+    assert!(matches!(
+        file_backend.run_command("cache:expire", &["cache:expire".into()], dir.path(), "file_env").unwrap(),
+        Err(Error::Cache(CacheError::NotSupported(_)))
+    ));
+
+    let mem_backend = nails_cache::SolidCacheBackend::new(SolidCacheConfig::default());
+    let _ = mem_backend.resolve_store(dir.path(), "mem_env", false).unwrap().unwrap();
+    assert!(matches!(
+        mem_backend.run_command("cache:clear", &["cache:clear".into()], dir.path(), "mem_env").unwrap(),
+        Err(Error::Cache(CacheError::NotSupported(_)))
+    ));
+
+    // 3. SolidCacheBackend::register_jobs auto-registers SolidCache::ExpiryJob without manual registration.
+    let db_job = DbConfig::Sqlite(dir.path().join("auto_job.sqlite3"));
+    let mut cfg = SolidCacheConfig::new();
+    cfg.database(db_job.clone()).max_age(None).max_entries(Some(1)).expiry_batch_size(1).expiry_method(ExpiryMethod::Job);
+    let backend = nails_cache::SolidCacheBackend::new(cfg);
+
+    let mut jobs = Jobs::default();
+    jobs.adapter(std::sync::Arc::new(nails::jobs::TestAdapter::new()));
+    backend.register_jobs(&mut jobs);
+    nails::jobs::install(jobs);
+
+    let empty = TempDir::new().unwrap();
+    let mut cache_cfg = nails::Cache::new();
+    cache_cfg.backend(std::sync::Arc::new(backend));
+    nails::cache::install(cache_cfg, empty.path(), "production", false).unwrap();
+    schema::ensure_table(Some(&db_job)).unwrap();
+
+    nails::cache::write("auto_j1", &1_i64).unwrap();
+    nails::cache::write("auto_j2", &2_i64).unwrap();
+    let performed = perform_enqueued_jobs();
+    assert!(performed >= 2, "expected auto-registered ExpiryJob to perform, got {performed}");
+    nails::cache::shutdown();
 }

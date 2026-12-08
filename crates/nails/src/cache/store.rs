@@ -462,6 +462,9 @@ impl Store {
         let mut writes = Vec::new();
         let mut write_keys = Vec::new();
         for (name, rec) in names.iter().zip(&records) {
+            if results.contains_key(&rec.raw_name) {
+                continue;
+            }
             if let Some(hit) = reads.remove(&rec.raw_name) {
                 results.insert(rec.raw_name.clone(), hit);
             } else {
@@ -686,6 +689,9 @@ impl Store {
         let mut results = HashMap::with_capacity(entries.len());
         let mut hits = Vec::with_capacity(entries.len());
         for rec in records {
+            if results.contains_key(&rec.raw_name) {
+                continue;
+            }
             if let Some(entry) = entries.get(&rec.store_key) {
                 if entry.is_expired() {
                     let _ = self.delete_entry_with_local(&rec.store_key, merged);
@@ -730,11 +736,10 @@ impl Store {
         } else {
             self.inner.decrement_entry(&store_key, amount, version.as_deref(), &merged)?
         };
-        self.with_local_mut(|local| match value {
-            Some(v) => local.write_entry(store_key, LocalSlot::Hit(Entry::from_raw_bytes(v.to_string().into_bytes(), merged.expires_in, version))),
-            None => {
-                local.delete_entry(&store_key);
-            }
+        // Invalidate rather than synthesizing a local entry because backend counters
+        // preserve their existing expiration, which is not known here.
+        self.with_local_mut(|local| {
+            local.delete_entry(&store_key);
         });
         self.finish_event(op, &event);
         Ok(value)

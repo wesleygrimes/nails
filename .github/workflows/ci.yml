@@ -204,6 +204,38 @@ jobs:
           prefix-key: v1-rust
       - run: mise test:redis
 
+  memcache:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    services:
+      memcached:
+        image: memcached:1.6
+        ports:
+          - 11211:11211
+    env:
+      NAILS_TEST_MEMCACHE_SERVERS: 127.0.0.1:11211
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+        with:
+          bootstrap: true
+          bootstrap_skip: task
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust
+      - name: Wait for Memcached
+        run: |
+          for _ in $(seq 1 30); do
+            if bash -c 'exec 3<>/dev/tcp/127.0.0.1/11211 && printf "version\r\n" >&3 && read -r line <&3 && [[ "$line" == VERSION* ]]' 2>/dev/null; then
+              exit 0
+            fi
+            sleep 0.5
+          done
+          echo "Memcached did not become ready in time" >&2
+          exit 1
+      - run: mise test:memcache
+
   generated-app:
     name: generated app (${{ matrix.name }})
     needs: changes
@@ -252,7 +284,7 @@ jobs:
   ci-passed:
     name: CI passed
     if: always()
-    needs: [changes, lint, docs, deny, msrv, test, postgres, redis, generated-app]
+    needs: [changes, lint, docs, deny, msrv, test, postgres, redis, memcache, generated-app]
     runs-on: ubuntu-latest
     steps:
       - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
@@ -265,7 +297,7 @@ jobs:
   report-main:
     name: report main failures
     if: always() && github.event_name == 'push'
-    needs: [lint, docs, deny, msrv, test, postgres, redis, generated-app]
+    needs: [lint, docs, deny, msrv, test, postgres, redis, memcache, generated-app]
     runs-on: ubuntu-latest
     permissions:
       issues: write

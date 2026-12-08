@@ -44,6 +44,7 @@ struct MockMemcachedState {
     expected_auth: Option<(String, String)>,
     stopped: AtomicBool,
     clients: Mutex<Vec<TcpStream>>,
+    evict_after_add_exists: AtomicBool,
 }
 
 struct MockMemcachedServer {
@@ -60,6 +61,7 @@ impl MockMemcachedServer {
             expected_auth,
             stopped: AtomicBool::new(false),
             clients: Mutex::new(Vec::new()),
+            evict_after_add_exists: AtomicBool::new(false),
         });
 
         let st = state.clone();
@@ -223,6 +225,9 @@ fn handle_client(mut stream: TcpStream, state: Arc<MockMemcachedState>) {
                 let ttl = if extras.len() >= 8 { u32::from_be_bytes([extras[4], extras[5], extras[6], extras[7]]) } else { 0 };
                 let mut map = state.entries.lock().unwrap();
                 if get_live_entry(&mut map, key).is_some() {
+                    if state.evict_after_add_exists.swap(false, Ordering::AcqRel) {
+                        map.remove(key);
+                    }
                     write_response(&mut stream, opcode, STATUS_KEY_EXISTS, opaque, &[], &[], &[])
                 } else {
                     map.insert(key.to_vec(), StoredItem { value: value.to_vec(), expires_at: ttl_to_expiry(ttl) });
@@ -465,4 +470,57 @@ fn memcache_live_server_smoke() {
     assert_eq!(store.increment("live_counter", 3).unwrap(), Some(5));
     assert!(store.delete("live_key").unwrap());
     assert!(store.delete("live_counter").unwrap());
+}
+
+#[test]
+fn memcache_increment_repairs_vanished_key_race_redacts_credentials_and_dispatches_cli() {
+    use nails::cache::backend::CacheBackend;
+
+    let server = MockMemcachedServer::start(None);
+    let store = memcache_store(vec![server.addr.to_string()], |_| {});
+
+    // 1. Simulate key expiring/evicting right after `add` returns KeyExists and before `increment`.
+    //    `memcache` crate returns Ok(0) with TTL 0; our repair sets value = delta and restores TTL.
+    assert_eq!(store.increment_with("racy_cnt", 1, &CacheOptions::new().expires_in(Duration::from_secs(60))).unwrap(), Some(1));
+    server.state.evict_after_add_exists.store(true, Ordering::Release);
+    assert_eq!(store.increment_with("racy_cnt", 5, &CacheOptions::new().expires_in(Duration::from_secs(60))).unwrap(), Some(5));
+    assert_eq!(store.read_counter("racy_cnt").unwrap(), Some(5));
+    {
+        let entries = server.state.entries.lock().unwrap();
+        let stored = entries.get(b"racy_cnt".as_slice()).expect("repaired counter stored");
+        assert!(stored.expires_at.is_some(), "repaired counter must restore non-zero TTL");
+    }
+
+    // 2. Credentials are redacted from Debug, invalid-server errors, and stats() keys.
+    let mut cfg = MemCacheConfig::new();
+    cfg.server(format!("memcache://alice:s3cr3t@{}", server.addr)).credentials("alice", "s3cr3t");
+    let dbg = format!("{cfg:?}");
+    assert!(!dbg.contains("s3cr3t"), "Debug leaked Memcached password: {dbg}");
+
+    let mut bad_cfg = MemCacheConfig::new();
+    bad_cfg.server("memcache://alice:s3cr3t@bad host:notaport");
+    let err = MemCacheStore::new(bad_cfg).err().unwrap().to_string();
+    assert!(!err.contains("s3cr3t"), "error leaked Memcached password: {err}");
+
+    let auth_server = MockMemcachedServer::start(Some(("alice".into(), "s3cr3t".into())));
+    let authed = memcache_store(vec![format!("memcache://alice:s3cr3t@{}", auth_server.addr)], |_| {});
+    let stats = authed.downcast_ref::<MemCacheStore>().unwrap().stats().unwrap();
+    for k in stats.keys() {
+        assert!(!k.contains("s3cr3t") && !k.contains("alice"), "stats key leaked credentials: {k}");
+    }
+
+    // 3. CLI cache:status and cache:clear dispatch to MemCacheStore; cache:expire returns NotSupported.
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir_all(dir.path().join("config")).unwrap();
+    std::fs::write(dir.path().join("config/cache.yml"), format!("production:\n  adapter: memcache\n  servers:\n    - {}\n", server.addr)).unwrap();
+    let backend = nails_cache::SolidCacheBackend::new(nails_cache::SolidCacheConfig::default());
+    let resolved = backend.resolve_store(dir.path(), "production", false).unwrap().unwrap();
+    resolved.write("mc_cli_k", &"v").unwrap();
+    assert!(backend.run_command("cache:status", &["cache:status".into()], dir.path(), "production").unwrap().is_ok());
+    assert!(backend.run_command("cache:clear", &["cache:clear".into()], dir.path(), "production").unwrap().is_ok());
+    assert_eq!(resolved.read::<String>("mc_cli_k").unwrap(), None);
+    assert!(matches!(
+        backend.run_command("cache:expire", &["cache:expire".into()], dir.path(), "production").unwrap(),
+        Err(Error::Cache(CacheError::NotSupported(_)))
+    ));
 }

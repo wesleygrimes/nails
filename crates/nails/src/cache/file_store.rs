@@ -5,8 +5,9 @@
 //! `.gitkeep` on `clear`.
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -24,13 +25,18 @@ use crate::error::{Error, Result};
 const FILENAME_MAX_SIZE: usize = 226;
 const FILEPATH_MAX_SIZE: usize = 900;
 const GITKEEP_FILES: &[&str] = &[".gitkeep", ".keep"];
+/// Suffix for per-key sidecar lock files. Uses `~`, which `form_urlencoded`
+/// always percent-encodes (`%7E`), so a lock file never collides with a cache entry.
+const LOCK_FILE_SUFFIX: &str = ".~lock";
+const LOCK_STRIPES: usize = 64;
 
 /// Filesystem cache store (`ActiveSupport::Cache::FileStore`).
 pub struct FileStore {
     cache_path: PathBuf,
     options: StoreOptions,
-    /// Per-path synchronization for atomic `increment` / `decrement` read-modify-write.
-    locks: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
+    /// Fixed-size striped in-process mutexes paired with per-key sidecar file locks
+    /// for atomic `increment` / `decrement` read-modify-write across threads and processes.
+    locks: [Mutex<()>; LOCK_STRIPES],
 }
 
 impl FileStore {
@@ -39,7 +45,7 @@ impl FileStore {
     }
 
     pub fn with_options(cache_path: impl Into<PathBuf>, options: StoreOptions) -> Self {
-        Self { cache_path: cache_path.into(), options, locks: Mutex::new(HashMap::new()) }
+        Self { cache_path: cache_path.into(), options, locks: std::array::from_fn(|_| Mutex::new(())) }
     }
 
     pub fn cache_path(&self) -> &Path {
@@ -50,9 +56,10 @@ impl FileStore {
         Store::new(Arc::new(self))
     }
 
-    fn path_lock(&self, path: &Path) -> Arc<Mutex<()>> {
-        let mut map = self.locks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        map.entry(path.to_path_buf()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+    fn stripe_lock(&self, path: &Path) -> &Mutex<()> {
+        let mut hasher = DefaultHasher::new();
+        path.hash(&mut hasher);
+        &self.locks[(hasher.finish() as usize) % LOCK_STRIPES]
     }
 
     fn serialize(&self, entry: &Entry, options: &MergedOptions) -> Result<Vec<u8>> {
@@ -167,43 +174,34 @@ impl FileStore {
 
     fn modify_value(&self, path_str: &str, amount: i64, version: Option<&str>, options: &MergedOptions) -> Result<Option<i64>> {
         let path = Path::new(path_str);
-        let lock = self.path_lock(path);
-        let _guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _thread_guard = self.stripe_lock(path).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        let locked_file = if path.exists() {
-            let f = fs::OpenOptions::new().read(true).write(true).open(path).ok();
-            if let Some(ref file) = f {
-                let _ = file.lock();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        // Lock a stable sidecar inode rather than the cache file itself, because
+        // `atomic_write` replaces the cache file via rename and the entry may not exist yet.
+        let lock_path = lock_path_for(path);
+        let lock_file = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path)?;
+        lock_file.lock()?;
+        let _file_guard = FileLockGuard(&lock_file);
+
+        let existing = self.read_path(path);
+        let (num, entry) = match existing {
+            Some(entry) if !entry.is_expired() && !entry.mismatched(version) => {
+                let updated = entry.value_as_i64()?.saturating_add(amount);
+                let next = Entry::new(EntryPayload::Binary(updated.to_string().into_bytes()), None, entry.expires_at(), entry.version().map(str::to_string));
+                (updated, next)
             }
-            f
-        } else {
-            None
+            _ => {
+                let next = Entry::from_raw_bytes(amount.to_string().into_bytes(), options.expires_in, version.map(str::to_string));
+                (amount, next)
+            }
         };
 
-        let result = (|| -> Result<Option<i64>> {
-            let existing = self.read_path(path);
-            let (num, entry) = match existing {
-                Some(entry) if !entry.is_expired() && !entry.mismatched(version) => {
-                    let updated = entry.value_as_i64()?.saturating_add(amount);
-                    let next =
-                        Entry::new(EntryPayload::Binary(updated.to_string().into_bytes()), None, entry.expires_at(), entry.version().map(str::to_string));
-                    (updated, next)
-                }
-                _ => {
-                    let next = Entry::from_raw_bytes(amount.to_string().into_bytes(), options.expires_in, version.map(str::to_string));
-                    (amount, next)
-                }
-            };
-
-            let payload = self.serialize(&entry, options)?;
-            self.write_path(path, &payload, false)?;
-            Ok(Some(num))
-        })();
-
-        if let Some(file) = locked_file {
-            let _ = file.unlock();
-        }
-        result
+        let payload = self.serialize(&entry, options)?;
+        self.write_path(path, &payload, false)?;
+        Ok(Some(num))
     }
 }
 
@@ -299,6 +297,20 @@ impl From<FileStore> for Store {
     }
 }
 
+struct FileLockGuard<'a>(&'a fs::File);
+
+impl Drop for FileLockGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock_path_for(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(LOCK_FILE_SUFFIX);
+    PathBuf::from(os)
+}
+
 fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -310,7 +322,7 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
         } else {
             let name = item.file_name();
             let name_str = name.to_string_lossy();
-            if !GITKEEP_FILES.contains(&name_str.as_ref()) {
+            if !GITKEEP_FILES.contains(&name_str.as_ref()) && !name_str.ends_with(LOCK_FILE_SUFFIX) {
                 out.push(path);
             }
         }

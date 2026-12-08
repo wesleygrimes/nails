@@ -216,6 +216,12 @@ impl Application {
         if for_test && !jobs.has_explicit_adapter() {
             jobs.adapter(Arc::new(crate::jobs::TestAdapter::new()));
         }
+
+        let mut cache = Cache::default();
+        if let Some(register) = self.cache {
+            register(&mut cache);
+        }
+        cache.register_jobs(&mut jobs);
         crate::jobs::install(jobs);
 
         let mut cable = Cable::default();
@@ -229,10 +235,6 @@ impl Application {
         let cable_server = cable.build_for_env(root, env, for_test).unwrap_or_else(|e| panic!("configuring Action Cable: {e}"));
         crate::cable::install_server(cable_server);
 
-        let mut cache = Cache::default();
-        if let Some(register) = self.cache {
-            register(&mut cache);
-        }
         crate::cache::install(cache, root, env, for_test).unwrap_or_else(|e| panic!("configuring Cache: {e}"));
 
         let mut previews = crate::mailer::MailerPreviews::default();

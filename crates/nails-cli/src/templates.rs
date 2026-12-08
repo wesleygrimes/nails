@@ -244,7 +244,7 @@ development:
   adapter: memory_store
 
 test:
-  adapter: memory_store
+  adapter: null_store
 
 production:
   <<: *default
@@ -261,7 +261,7 @@ production:
   adapter: memory_store
 
 test:
-  adapter: memory_store
+  adapter: null_store
 
 production:
   adapter: redis
@@ -273,7 +273,7 @@ production:
   adapter: memory_store
 
 test:
-  adapter: memory_store
+  adapter: null_store
 
 production:
   adapter: memcache

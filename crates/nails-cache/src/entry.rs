@@ -15,6 +15,9 @@ use sha2::{Digest, Sha256};
 const ENCRYPTED_PREFIX: &[u8] = b"SCACHE1:";
 const KEY_SALT: &str = "solid_cache encrypted value";
 const VALUE_AAD: &[u8] = b"solid_cache_entries.value";
+/// First argument for PostgreSQL two-argument `pg_advisory_xact_lock`, isolating
+/// Solid Cache locks from 1-argument application advisory locks ("SCAC").
+const PG_ADVISORY_LOCK_NS: i32 = 0x5343_4143;
 
 /// Lazy, thread-safe resolver for [`ValueEncryptor`] (`SolidCache::Entry::Encryption`).
 #[derive(Clone, Debug)]
@@ -207,7 +210,13 @@ pub(crate) fn read_multi_batched(conn: &Connection, keys: &[Vec<u8>], encryptor:
             let stored_key: Vec<u8> = row.get_index(0)?;
             let raw_val: Vec<u8> = row.get_index(1)?;
             let value = match enc {
-                Some(e) => e.decrypt(&raw_val)?,
+                Some(e) => match e.decrypt(&raw_val) {
+                    Ok(plain) => plain,
+                    Err(err) => {
+                        nails::log(format!("SolidCacheStore: treating undecryptable entry as cache miss: {err}"));
+                        continue;
+                    }
+                },
                 None => raw_val,
             };
             results.insert(stored_key, value);
@@ -274,7 +283,14 @@ where
     let outcome = (|| -> Result<Option<Vec<u8>>> {
         let hash = key_hash_for(key);
         let sql = match conn.dialect() {
-            Dialect::Postgres => "SELECT key, value FROM solid_cache_entries WHERE key_hash = ? FOR UPDATE",
+            Dialect::Postgres => {
+                // `SELECT ... FOR UPDATE` locks nothing when the row does not exist yet;
+                // serialize concurrent increments and `unless_exist` writes per key_hash.
+                let lock_key = ((hash as u64) ^ ((hash as u64) >> 32)) as i32;
+                let _ =
+                    conn.query("SELECT pg_advisory_xact_lock(CAST(? AS INTEGER), CAST(? AS INTEGER))", &[PG_ADVISORY_LOCK_NS.to_value(), lock_key.to_value()])?;
+                "SELECT key, value FROM solid_cache_entries WHERE key_hash = ? FOR UPDATE"
+            }
             Dialect::Sqlite => "SELECT key, value FROM solid_cache_entries WHERE key_hash = ?",
         };
         let rows = conn.query(sql, &[hash.to_value()])?;
@@ -282,10 +298,16 @@ where
             let stored_key: Vec<u8> = row.get_index(0)?;
             if stored_key == key {
                 let raw: Vec<u8> = row.get_index(1)?;
-                Some(match enc {
-                    Some(e) => e.decrypt(&raw)?,
-                    None => raw,
-                })
+                match enc {
+                    Some(e) => match e.decrypt(&raw) {
+                        Ok(plain) => Some(plain),
+                        Err(err) => {
+                            nails::log(format!("SolidCacheStore: treating undecryptable entry as cache miss during lock_and_write: {err}"));
+                            None
+                        }
+                    },
+                    None => Some(raw),
+                }
             } else {
                 None
             }

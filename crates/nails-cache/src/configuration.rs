@@ -432,11 +432,19 @@ enum ScalarVal {
 }
 
 impl ScalarVal {
+    fn display_raw(&self) -> String {
+        match self {
+            ScalarVal::Int(n) => n.to_string(),
+            ScalarVal::Float(f) => f.to_string(),
+            ScalarVal::Str(s) => format!("{s:?}"),
+        }
+    }
+
     fn as_usize(&self) -> Option<usize> {
         match self {
             ScalarVal::Int(n) => usize::try_from(*n).ok(),
             ScalarVal::Float(_) => None,
-            ScalarVal::Str(s) => s.trim().parse().ok(),
+            ScalarVal::Str(s) => s.trim().replace('_', "").parse().ok(),
         }
     }
 
@@ -444,7 +452,7 @@ impl ScalarVal {
         match self {
             ScalarVal::Int(n) => Some(*n),
             ScalarVal::Float(_) => None,
-            ScalarVal::Str(s) => s.trim().parse().ok(),
+            ScalarVal::Str(s) => s.trim().replace('_', "").parse().ok(),
         }
     }
 
@@ -462,6 +470,26 @@ impl ScalarVal {
             ScalarVal::Float(_) => None,
             ScalarVal::Str(s) => parse_bytes(s),
         }
+    }
+
+    fn require_usize(&self, field: &str) -> std::result::Result<usize, String> {
+        self.as_usize().ok_or_else(|| format!("invalid `{field}` value {}", self.display_raw()))
+    }
+
+    fn require_u16(&self, field: &str) -> std::result::Result<u16, String> {
+        self.as_usize().and_then(|n| u16::try_from(n).ok()).ok_or_else(|| format!("invalid `{field}` value {}", self.display_raw()))
+    }
+
+    fn require_non_negative_i64(&self, field: &str) -> std::result::Result<i64, String> {
+        self.as_i64().filter(|&n| n >= 0).ok_or_else(|| format!("invalid `{field}` value {}", self.display_raw()))
+    }
+
+    fn require_duration(&self, field: &str) -> std::result::Result<Duration, String> {
+        self.as_duration().ok_or_else(|| format!("invalid duration for `{field}`: {}", self.display_raw()))
+    }
+
+    fn require_bytes(&self, field: &str) -> std::result::Result<i64, String> {
+        self.as_bytes().ok_or_else(|| format!("invalid byte size for `{field}`: {}", self.display_raw()))
     }
 }
 
@@ -544,8 +572,8 @@ impl CacheEnvConfig {
             }
         }
 
-        if let Some(samples) = raw.size_estimate_samples.as_ref().and_then(ScalarVal::as_usize) {
-            cfg.size_estimate_samples(samples);
+        if let Some(samples) = raw.size_estimate_samples.as_ref() {
+            cfg.size_estimate_samples(samples.require_usize("size_estimate_samples")?);
         }
         if let Some(enc) = raw.encrypt {
             cfg.encrypt = enc;
@@ -561,19 +589,20 @@ impl CacheEnvConfig {
             net_store_opts.max_key_size = Some(nails::cache::MAX_KEY_SIZE);
         }
 
-        let pool_cfg = raw.pool.to_pool_config();
-        let redis = build_redis_config(&raw, net_store_opts.clone(), &pool_cfg);
-        let memcache = build_memcache_config(&raw, net_store_opts, &pool_cfg);
+        let pool_cfg = raw.pool.to_pool_config()?;
+        let redis = build_redis_config(&raw, net_store_opts.clone(), &pool_cfg)?;
+        let memcache = build_memcache_config(&raw, net_store_opts, &pool_cfg)?;
 
-        Ok(Some(Self {
-            adapter,
-            file_path: raw.path,
-            memory_size: raw.size.and_then(|v| v.as_bytes()).map(|n| n as usize),
-            max_prune_time: raw.max_prune_time.and_then(|v| v.as_duration()),
-            solid_cache: cfg.normalized(),
-            redis,
-            memcache,
-        }))
+        let memory_size = match raw.size {
+            Some(v) => Some(usize::try_from(v.require_bytes("size")?).map_err(|_| format!("invalid byte size for `size`: {}", v.display_raw()))?),
+            None => None,
+        };
+        let max_prune_time = match raw.max_prune_time {
+            Some(v) => Some(v.require_duration("max_prune_time")?),
+            None => None,
+        };
+
+        Ok(Some(Self { adapter, file_path: raw.path, memory_size, max_prune_time, solid_cache: cfg.normalized(), redis, memcache }))
     }
 }
 
@@ -585,14 +614,16 @@ impl RawStoreOptions {
         if let Some(v) = self.compress {
             cfg.store_options.compress = v;
         }
-        if let Some(bytes) = self.compress_threshold.and_then(|v| v.as_bytes()) {
-            cfg.store_options.compress_threshold = bytes as usize;
+        if let Some(v) = self.compress_threshold {
+            let bytes = v.require_bytes("compress_threshold")?;
+            cfg.store_options.compress_threshold =
+                usize::try_from(bytes).map_err(|_| format!("invalid byte size for `compress_threshold`: {}", v.display_raw()))?;
         }
-        if let Some(d) = self.expires_in.and_then(|v| v.as_duration()) {
-            cfg.store_options.expires_in = Some(d);
+        if let Some(v) = self.expires_in {
+            cfg.store_options.expires_in = Some(v.require_duration("expires_in")?);
         }
-        if let Some(d) = self.race_condition_ttl.and_then(|v| v.as_duration()) {
-            cfg.store_options.race_condition_ttl = Some(d);
+        if let Some(v) = self.race_condition_ttl {
+            cfg.store_options.race_condition_ttl = Some(v.require_duration("race_condition_ttl")?);
         }
         if let Some(skip) = self.skip_nil {
             cfg.store_options.skip_nil = skip;
@@ -602,20 +633,20 @@ impl RawStoreOptions {
         match self.max_age {
             Nullable::Unset => {}
             Nullable::Null => cfg.max_age = None,
-            Nullable::Set(s) => cfg.max_age = s.as_duration(),
+            Nullable::Set(s) => cfg.max_age = Some(s.require_duration("max_age")?),
         }
         match self.max_entries {
             Nullable::Unset => {}
             Nullable::Null => cfg.max_entries = None,
-            Nullable::Set(s) => cfg.max_entries = s.as_i64(),
+            Nullable::Set(s) => cfg.max_entries = Some(s.require_non_negative_i64("max_entries")?),
         }
         match self.max_size {
             Nullable::Unset => {}
             Nullable::Null => cfg.max_size = None,
-            Nullable::Set(s) => cfg.max_size = s.as_bytes(),
+            Nullable::Set(s) => cfg.max_size = Some(s.require_bytes("max_size")?),
         }
-        if let Some(b) = self.expiry_batch_size.and_then(|v| v.as_usize()) {
-            cfg.expiry_batch_size(b);
+        if let Some(v) = self.expiry_batch_size {
+            cfg.expiry_batch_size(v.require_usize("expiry_batch_size")?);
         }
         if let Some(method) = self.expiry_method {
             cfg.expiry_method = match method.as_str() {
@@ -634,8 +665,8 @@ impl RawStoreOptions {
                 other => return Err(format!("`clear_with` must be either `truncate` or `delete` (got {other:?})")),
             };
         }
-        if let Some(max_k) = self.max_key_bytesize.and_then(|v| v.as_usize()) {
-            cfg.max_key_bytesize = max_k;
+        if let Some(v) = self.max_key_bytesize {
+            cfg.max_key_bytesize = v.require_usize("max_key_bytesize")?;
         }
         if let Some(inst) = self.active_record_instrumentation {
             cfg.active_record_instrumentation = inst;
@@ -665,28 +696,28 @@ impl RawStoreOptions {
 }
 
 impl RawPoolOptions {
-    fn to_pool_config(&self) -> crate::pool::PoolConfig {
+    fn to_pool_config(&self) -> std::result::Result<crate::pool::PoolConfig, String> {
         let mut pool = crate::pool::PoolConfig::default();
-        if let Some(sz) = self.pool_size.as_ref().or(self.pool.as_ref().and_then(|p| p.size.as_ref())).and_then(ScalarVal::as_usize) {
-            pool.pool_size = sz.max(1);
+        if let Some(sz) = self.pool_size.as_ref().or(self.pool.as_ref().and_then(|p| p.size.as_ref())) {
+            pool.pool_size = sz.require_usize("pool_size")?.max(1);
         }
-        if let Some(t) = self.pool_timeout.as_ref().or(self.pool.as_ref().and_then(|p| p.timeout.as_ref())).and_then(ScalarVal::as_duration) {
-            pool.pool_timeout = t;
+        if let Some(t) = self.pool_timeout.as_ref().or(self.pool.as_ref().and_then(|p| p.timeout.as_ref())) {
+            pool.pool_timeout = t.require_duration("pool_timeout")?;
         }
-        if let Some(t) = self.connect_timeout.as_ref().and_then(ScalarVal::as_duration) {
-            pool.connect_timeout = t;
+        if let Some(t) = self.connect_timeout.as_ref() {
+            pool.connect_timeout = t.require_duration("connect_timeout")?;
         }
-        if let Some(t) = self.read_timeout.as_ref().and_then(ScalarVal::as_duration) {
-            pool.read_timeout = t;
+        if let Some(t) = self.read_timeout.as_ref() {
+            pool.read_timeout = t.require_duration("read_timeout")?;
         }
-        if let Some(t) = self.write_timeout.as_ref().and_then(ScalarVal::as_duration) {
-            pool.write_timeout = t;
+        if let Some(t) = self.write_timeout.as_ref() {
+            pool.write_timeout = t.require_duration("write_timeout")?;
         }
-        pool
+        Ok(pool)
     }
 }
 
-fn build_redis_config(raw: &RawCacheEnv, store_options: StoreOptions, pool: &crate::pool::PoolConfig) -> RedisCacheConfig {
+fn build_redis_config(raw: &RawCacheEnv, store_options: StoreOptions, pool: &crate::pool::PoolConfig) -> std::result::Result<RedisCacheConfig, String> {
     let mut cfg = RedisCacheConfig { store_options, ..RedisCacheConfig::default() };
     cfg.apply_pool(pool);
 
@@ -699,40 +730,49 @@ fn build_redis_config(raw: &RawCacheEnv, store_options: StoreOptions, pool: &cra
     } else if raw.host.is_some() || raw.port.is_some() || raw.db.is_some() || raw.username.is_some() || raw.password.is_some() || raw.ssl.unwrap_or(false) {
         let scheme = if raw.ssl.unwrap_or(false) { "rediss" } else { "redis" };
         let host = raw.host.as_deref().unwrap_or("127.0.0.1");
-        let port = raw.port.as_ref().and_then(ScalarVal::as_usize).unwrap_or(6379) as u16;
-        let db = raw.db.as_ref().and_then(ScalarVal::as_usize).unwrap_or(0);
-        if let Ok(mut parsed) = url::Url::parse(&format!("{scheme}://{host}:{port}/{db}")) {
-            if let Some(u) = &raw.username {
-                let _ = parsed.set_username(u);
-            }
-            if let Some(pw) = &raw.password {
-                let _ = parsed.set_password(Some(pw));
-            }
-            cfg.urls = vec![parsed.into()];
+        let port = match raw.port.as_ref() {
+            Some(v) => v.require_u16("port")?,
+            None => 6379,
+        };
+        let db = match raw.db.as_ref() {
+            Some(v) => v.require_usize("db")?,
+            None => 0,
+        };
+        let mut parsed = url::Url::parse(&format!("{scheme}://{host}:{port}/{db}")).map_err(|e| format!("invalid Redis host/port configuration: {e}"))?;
+        if let Some(u) = &raw.username {
+            let _ = parsed.set_username(u);
         }
+        if let Some(pw) = &raw.password {
+            let _ = parsed.set_password(Some(pw));
+        }
+        cfg.urls = vec![parsed.into()];
     }
 
     if let Some(sentinels) = &raw.sentinels {
-        cfg.sentinels = sentinels
-            .iter()
-            .filter_map(|entry| match entry {
-                RawSentinel::Url(s) => Some(if s.contains("://") { s.clone() } else { format!("redis://{s}") }),
+        let mut parsed_sentinels = Vec::with_capacity(sentinels.len());
+        for entry in sentinels {
+            match entry {
+                RawSentinel::Url(s) => parsed_sentinels.push(if s.contains("://") { s.clone() } else { format!("redis://{s}") }),
                 RawSentinel::Map { host, port, password } => {
-                    let p = port.as_ref().and_then(ScalarVal::as_usize).unwrap_or(26379) as u16;
-                    let mut parsed = url::Url::parse(&format!("redis://{host}:{p}")).ok()?;
+                    let p = match port.as_ref() {
+                        Some(v) => v.require_u16("sentinel port")?,
+                        None => 26379,
+                    };
+                    let mut parsed = url::Url::parse(&format!("redis://{host}:{p}")).map_err(|e| format!("invalid Redis Sentinel host {host:?}: {e}"))?;
                     if let Some(pw) = password {
                         let _ = parsed.set_password(Some(pw));
                     }
-                    Some(parsed.into())
+                    parsed_sentinels.push(parsed.into());
                 }
-            })
-            .collect();
+            }
+        }
+        cfg.sentinels = parsed_sentinels;
     }
     cfg.sentinel_service_name = raw.sentinel_service_name.as_deref().filter(|s| !s.is_empty()).map(str::to_string);
-    cfg
+    Ok(cfg)
 }
 
-fn build_memcache_config(raw: &RawCacheEnv, store_options: StoreOptions, pool: &crate::pool::PoolConfig) -> MemCacheConfig {
+fn build_memcache_config(raw: &RawCacheEnv, store_options: StoreOptions, pool: &crate::pool::PoolConfig) -> std::result::Result<MemCacheConfig, String> {
     let mut cfg = MemCacheConfig { store_options, ..MemCacheConfig::default() };
     cfg.apply_pool(pool);
 
@@ -744,10 +784,10 @@ fn build_memcache_config(raw: &RawCacheEnv, store_options: StoreOptions, pool: &
     }
     cfg.username.clone_from(&raw.username);
     cfg.password.clone_from(&raw.password);
-    if let Some(t) = raw.down_retry_delay.as_ref().and_then(ScalarVal::as_duration) {
-        cfg.down_retry_delay(t);
+    if let Some(t) = raw.down_retry_delay.as_ref() {
+        cfg.down_retry_delay(t.require_duration("down_retry_delay")?);
     }
-    cfg
+    Ok(cfg)
 }
 
 fn resolve_connects_to(root: &Path, env: &str, ct: RawConnectsTo) -> std::result::Result<ConnectionConfig, String> {
@@ -784,7 +824,7 @@ fn resolve_db_reference(root: &Path, env: &str, name: &str) -> std::result::Resu
     if name.contains('/') || name.ends_with(".sqlite3") || name.ends_with(".db") {
         return Ok(DbConfig::Sqlite(root.join(name)));
     }
-    DbConfig::load_file(root, env).map_err(|e| e.to_string())
+    Err(format!("Unknown database {name:?} for environment {env:?} in config/database.yml"))
 }
 
 fn load_named_database(root: &Path, env: &str, name: &str) -> std::result::Result<Option<DbConfig>, String> {

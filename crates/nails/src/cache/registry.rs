@@ -21,6 +21,9 @@ pub trait CacheBackend: Send + Sync {
         Ok(())
     }
 
+    /// Registers any background jobs required by the backend (for example `SolidCache::ExpiryJob`).
+    fn register_jobs(&self, _jobs: &mut crate::jobs::Jobs) {}
+
     /// Resolves the [`Store`] for the booted application environment (reading
     /// `config/cache.yml` or programmatic settings).
     fn resolve_store(&self, root: &Path, env: &str, for_test: bool) -> Result<Option<Store>>;
@@ -77,14 +80,21 @@ impl Cache {
         self.store(FileStore::new(path))
     }
 
+    pub(crate) fn register_jobs(&self, jobs: &mut crate::jobs::Jobs) {
+        if let Some(ref b) = self.backend {
+            b.register_jobs(jobs);
+        }
+    }
+
     pub(crate) fn build_for_env(self, root: &Path, env: &str, for_test: bool) -> Result<(Store, Option<Arc<dyn CacheBackend>>)> {
         let backend = self.backend;
+        let fallback = || if for_test { NullStore::new().into_store() } else { MemoryStore::new().into_store() };
         let store = if let Some(explicit) = self.explicit_store {
             explicit
         } else if let Some(ref b) = backend {
-            if let Some(resolved) = b.resolve_store(root, env, for_test)? { resolved } else { MemoryStore::new().into_store() }
+            if let Some(resolved) = b.resolve_store(root, env, for_test)? { resolved } else { fallback() }
         } else {
-            MemoryStore::new().into_store()
+            fallback()
         };
 
         if let Some(ns) = self.namespace

@@ -318,3 +318,72 @@ fn compression_namespaces_and_option_validation() {
     // expand_cache_key
     assert_eq!(expand_cache_key(&["foo", "bar"], Some("views")), "views/foo/bar");
 }
+
+#[test]
+fn fetch_multi_preserves_hits_and_avoids_duplicate_generation_for_duplicate_keys() {
+    let store = MemoryStore::new().into_store();
+    store.write("dup_hit", &"original").unwrap();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_c = calls.clone();
+    let fetched = store
+        .fetch_multi::<String, _, _>(&["dup_hit", "dup_hit", "dup_miss", "dup_miss"], move |k| {
+            calls_c.fetch_add(1, Ordering::SeqCst);
+            Ok(format!("generated:{k}"))
+        })
+        .unwrap();
+
+    assert_eq!(fetched.len(), 2);
+    assert_eq!(fetched["dup_hit"], "original");
+    assert_eq!(fetched["dup_miss"], "generated:dup_miss");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "generate must only run once per distinct missed key");
+    assert_eq!(store.read::<String>("dup_hit").unwrap().as_deref(), Some("original"));
+    assert_eq!(store.read::<String>("dup_miss").unwrap().as_deref(), Some("generated:dup_miss"));
+}
+
+#[test]
+fn file_store_sidecar_lock_serializes_across_independent_instances_and_handles_lock_named_keys() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().to_path_buf();
+    std::fs::write(root.join(".gitkeep"), "").unwrap();
+
+    // Two independent FileStore instances share no in-process Mutex stripes, so
+    // concurrent increments on a brand-new key rely solely on the OS sidecar file lock.
+    let barrier = Arc::new(std::sync::Barrier::new(4));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let path = root.clone();
+        let b = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            let store = FileStore::new(path).into_store();
+            b.wait();
+            for _ in 0..25 {
+                store.increment("cross_instance_counter", 1).unwrap();
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let store = FileStore::new(&root).into_store();
+    assert_eq!(store.read_counter("cross_instance_counter").unwrap(), Some(100));
+
+    // A real cache key ending in `.lock` does not collide with sidecar lock files.
+    store.write("foo.lock", &"real-entry").unwrap();
+    store.increment("foo", 1).unwrap();
+    assert_eq!(store.read::<String>("foo.lock").unwrap().as_deref(), Some("real-entry"));
+    assert_eq!(store.read_counter("foo").unwrap(), Some(1));
+
+    let re = regex::Regex::new("^foo\\.lock$").unwrap();
+    store.delete_matched(&re).unwrap();
+    assert_eq!(store.read::<String>("foo.lock").unwrap(), None);
+    assert_eq!(store.read_counter("foo").unwrap(), Some(1));
+
+    store.cleanup().unwrap();
+    assert_eq!(store.read_counter("foo").unwrap(), Some(1));
+
+    store.clear().unwrap();
+    assert!(root.join(".gitkeep").exists());
+    assert_eq!(store.read_counter("foo").unwrap(), None);
+}

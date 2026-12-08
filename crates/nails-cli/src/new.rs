@@ -312,8 +312,12 @@ mod tests {
             assert!(!yml.contains("<%"));
             for env in ["development", "test", "production"] {
                 let parsed = nails_cache::CacheEnvConfig::from_yaml(root, &yml, env).unwrap().expect("env config");
-                if env != "production" {
+                if env == "development" {
                     assert_eq!(parsed.adapter, "memory_store");
+                    continue;
+                }
+                if env == "test" {
+                    assert_eq!(parsed.adapter, "null_store");
                     continue;
                 }
                 match adapter {

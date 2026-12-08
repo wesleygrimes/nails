@@ -1,9 +1,52 @@
 //! Shared `r2d2` connection pooling and failsafe error handling for `nails-cache` stores.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use nails::error::{Error, Result};
+
+/// Strips credentials (`user:pass@`) from a URL or server address before logging or diagnostics.
+pub(crate) fn redact_url(raw: &str) -> String {
+    let has_scheme = raw.contains("://");
+    let parse_input = if has_scheme { raw.to_string() } else { format!("memcache://{raw}") };
+    if let Ok(mut parsed) = url::Url::parse(&parse_input) {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+        }
+        let s: String = parsed.into();
+        if has_scheme {
+            return s;
+        }
+        return s.strip_prefix("memcache://").unwrap_or(&s).to_string();
+    }
+    if let Some((scheme, rest)) = raw.split_once("://")
+        && let Some((_, after_at)) = rest.rsplit_once('@')
+    {
+        return format!("{scheme}://{after_at}");
+    }
+    if let Some((_, after_at)) = raw.rsplit_once('@') {
+        return after_at.to_string();
+    }
+    raw.to_string()
+}
+
+/// Inserts a unique redacted map key for `stats()` output, disambiguating collisions with `#2`, `#3`, etc.
+pub(crate) fn unique_redacted_key<V>(map: &BTreeMap<String, V>, raw: &str) -> String {
+    let base = redact_url(raw);
+    if !map.contains_key(&base) {
+        return base;
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{base}#{n}");
+        if !map.contains_key(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
 
 /// Default connection pool size (`ActiveSupport::Cache::Store::DEFAULT_POOL_OPTIONS`).
 pub const DEFAULT_POOL_SIZE: usize = 5;
@@ -152,5 +195,22 @@ mod tests {
         let hard = failsafe("read_entry", "None", None::<Vec<u8>>, Some(&handler), || Err(Error::Database("no such table: foo".into())));
         assert!(hard.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn redacts_credentials_and_disambiguates_stats_keys() {
+        assert_eq!(redact_url("redis://alice:s3cr3t@127.0.0.1:6379/0"), "redis://127.0.0.1:6379/0");
+        assert_eq!(redact_url("redis://:onlypass@127.0.0.1:6379/1"), "redis://127.0.0.1:6379/1");
+        assert_eq!(redact_url("memcache://alice:s3cr3t@10.0.0.1:11211"), "memcache://10.0.0.1:11211");
+        assert_eq!(redact_url("alice:s3cr3t@10.0.0.1:11211"), "10.0.0.1:11211");
+        assert_eq!(redact_url("127.0.0.1:11211"), "127.0.0.1:11211");
+        assert!(!redact_url("redis://alice:s3cr3t@bad host:notaport").contains("s3cr3t"));
+
+        let mut map = BTreeMap::new();
+        let k1 = unique_redacted_key(&map, "redis://u1:p1@127.0.0.1:6379/0");
+        assert_eq!(k1, "redis://127.0.0.1:6379/0");
+        map.insert(k1, 1usize);
+        let k2 = unique_redacted_key(&map, "redis://u2:p2@127.0.0.1:6379/0");
+        assert_eq!(k2, "redis://127.0.0.1:6379/0#2");
     }
 }
