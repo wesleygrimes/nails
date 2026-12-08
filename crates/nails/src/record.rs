@@ -210,31 +210,13 @@ pub fn clear_query_cache() {
 /// Identical `SELECT` queries run inside the block reuse memoized rows until any
 /// write, rollback, or the end of the outermost `cache` block clears them.
 pub fn cache<T>(f: impl FnOnce() -> T) -> T {
-    crate::db::enter_query_cache();
-    struct Guard;
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            if crate::db::exit_query_cache() == 0 {
-                clear_query_cache();
-            }
-        }
-    }
-    let _guard = Guard;
-    f()
+    crate::db::with_query_cache(clear_query_cache, f)
 }
 
 /// Runs `f` bypassing the SQL query cache (`ActiveRecord::Base.uncached`),
 /// without discarding entries cached by an outer [`cache`] block.
 pub fn uncached<T>(f: impl FnOnce() -> T) -> T {
-    crate::db::enter_uncached();
-    struct Guard;
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            crate::db::exit_uncached();
-        }
-    }
-    let _guard = Guard;
-    f()
+    crate::db::with_uncached(f)
 }
 
 /// SQL queries run on this thread so far (transactions excluded). Backs
@@ -1357,38 +1339,28 @@ impl<M: Model> Relation<M> {
         let values = bind_values(&self.binds);
         let started = Instant::now();
 
-        if has_updated_at {
-            let sql = if self.limit.is_none() && self.offset.is_none() && !self.distinct {
-                format!("SELECT COUNT(*), MAX({table}.\"updated_at\"){}", self.sql_from())
-            } else {
-                let inner = self.select_sql(&format!("{table}.\"updated_at\""));
-                format!("SELECT COUNT(*), MAX(\"__nails_sub\".\"updated_at\") FROM ({inner}) AS \"__nails_sub\"")
-            };
-            let rows = with_connection(|c| c.query(&sql, &values))?;
-            log_sql(&format!("{} Cache Version", M::MODEL_NAME), &sql, &self.binds, started);
-            let Some(row) = rows.first() else {
-                return Ok(Some("0".to_string()));
-            };
-            let count: i64 = row.get_index(0)?;
-            if count == 0 {
-                return Ok(Some("0".to_string()));
-            }
-            let max_updated: Option<DateTime> = row.get_index(1)?;
-            Ok(Some(match max_updated {
-                Some(dt) => format!("{count}-{}", dt.format("%Y%m%d%H%M%S%6f")),
-                None => count.to_string(),
-            }))
+        let sql = if self.limit.is_none() && self.offset.is_none() && !self.distinct {
+            let select = if has_updated_at { format!("COUNT(*), MAX({table}.\"updated_at\")") } else { "COUNT(*)".to_string() };
+            format!("SELECT {select}{}", self.sql_from())
         } else {
-            let sql = if self.limit.is_none() && self.offset.is_none() && !self.distinct {
-                format!("SELECT COUNT(*){}", self.sql_from())
-            } else {
-                let inner = self.select_sql(&format!("{table}.\"id\""));
-                format!("SELECT COUNT(*) FROM ({inner}) AS \"__nails_sub\"")
-            };
-            let count: i64 = with_connection(|c| c.query_row(&sql, &values))?;
-            log_sql(&format!("{} Cache Version", M::MODEL_NAME), &sql, &self.binds, started);
-            Ok(Some(count.to_string()))
+            let (select, inner_col) = if has_updated_at { ("COUNT(*), MAX(\"__nails_sub\".\"updated_at\")", "updated_at") } else { ("COUNT(*)", "id") };
+            let inner = self.select_sql(&format!("{table}.\"{inner_col}\""));
+            format!("SELECT {select} FROM ({inner}) AS \"__nails_sub\"")
+        };
+        let rows = with_connection(|c| c.query(&sql, &values))?;
+        log_sql(&format!("{} Cache Version", M::MODEL_NAME), &sql, &self.binds, started);
+        let Some(row) = rows.first() else {
+            return Ok(Some("0".to_string()));
+        };
+        let count: i64 = row.get_index(0)?;
+        if count == 0 || !has_updated_at {
+            return Ok(Some(count.to_string()));
         }
+        let max_updated: Option<DateTime> = row.get_index(1)?;
+        Ok(Some(match max_updated {
+            Some(dt) => format!("{count}-{}", dt.format("%Y%m%d%H%M%S%6f")),
+            None => count.to_string(),
+        }))
     }
 
     /// `Post.where(...).cache_key_with_version`: `"<table>/query-<digest>-<version>"`.

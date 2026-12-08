@@ -615,21 +615,17 @@ impl Ctx {
         crate::view::combined_fragment_cache_key(&self.fragment_cache_keys, &key.cache_key())
     }
 
+    fn fragment_key(&self, key: &(impl crate::cache::CacheKey + ?Sized)) -> crate::view::FragmentKey {
+        crate::view::FragmentKey { key: self.combined_fragment_cache_key(key), version: key.cache_version() }
+    }
+
     /// `read_fragment(key)` (`AbstractController::Caching::Fragments#read_fragment`).
     pub fn read_fragment(&self, key: &(impl crate::cache::CacheKey + ?Sized)) -> Result<Option<String>> {
         self.read_fragment_with(key, &crate::cache::CacheOptions::default())
     }
 
     pub fn read_fragment_with(&self, key: &(impl crate::cache::CacheKey + ?Sized), options: &crate::cache::CacheOptions) -> Result<Option<String>> {
-        let full = self.combined_fragment_cache_key(key);
-        let opts = if options.version.is_none()
-            && let Some(v) = key.cache_version()
-        {
-            options.clone().version(v)
-        } else {
-            options.clone()
-        };
-        crate::cache::store().read_with(&full, &opts)
+        crate::cache::store().read_with(&self.fragment_key(key), options)
     }
 
     /// `write_fragment(key, content)` (`AbstractController::Caching::Fragments#write_fragment`).
@@ -638,15 +634,7 @@ impl Ctx {
     }
 
     pub fn write_fragment_with(&self, key: &(impl crate::cache::CacheKey + ?Sized), content: &str, options: &crate::cache::CacheOptions) -> Result<bool> {
-        let full = self.combined_fragment_cache_key(key);
-        let opts = if options.version.is_none()
-            && let Some(v) = key.cache_version()
-        {
-            options.clone().version(v)
-        } else {
-            options.clone()
-        };
-        crate::cache::store().write_with(&full, &content, &opts)
+        crate::cache::store().write_with(&self.fragment_key(key), &content, options)
     }
 
     /// `fragment_exist?(key)` (`AbstractController::Caching::Fragments#fragment_exist?`).
@@ -655,15 +643,7 @@ impl Ctx {
     }
 
     pub fn fragment_exist_with(&self, key: &(impl crate::cache::CacheKey + ?Sized), options: &crate::cache::CacheOptions) -> Result<bool> {
-        let full = self.combined_fragment_cache_key(key);
-        let opts = if options.version.is_none()
-            && let Some(v) = key.cache_version()
-        {
-            options.clone().version(v)
-        } else {
-            options.clone()
-        };
-        crate::cache::store().exist_with(&full, &opts)
+        crate::cache::store().exist_with(&self.fragment_key(key), options)
     }
 
     /// `expire_fragment(key)` (`AbstractController::Caching::Fragments#expire_fragment`).
@@ -672,8 +652,7 @@ impl Ctx {
     }
 
     pub fn expire_fragment_with(&self, key: &(impl crate::cache::CacheKey + ?Sized), options: &crate::cache::CacheOptions) -> Result<bool> {
-        let full = self.combined_fragment_cache_key(key);
-        crate::cache::store().delete_with(&full, options)
+        crate::cache::store().delete_with(&self.fragment_key(key), options)
     }
 
     /// `expire_fragment(/pattern/)` (`AbstractController::Caching::Fragments#expire_fragment`).

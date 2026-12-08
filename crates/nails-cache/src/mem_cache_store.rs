@@ -322,6 +322,36 @@ impl MemCacheStore {
     fn deserialize(&self, payload: &[u8], raw: bool) -> Option<Entry> {
         deserialize_entry(&self.config.store_options, payload, raw)
     }
+
+    fn run_per_server<V: Sync, R: Send>(&self, grouped: HashMap<&str, Vec<V>>, op: impl Fn(&ServerNode, &[V]) -> Result<R> + Sync) -> Result<Vec<R>> {
+        if grouped.len() <= 1 {
+            return grouped.into_iter().map(|(addr, batch)| op(&self.nodes[addr], &batch)).collect();
+        }
+        let op = &op;
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = grouped
+                .iter()
+                .map(|(&addr, batch)| {
+                    let node = &self.nodes[addr];
+                    scope.spawn(move || op(node, batch))
+                })
+                .collect();
+            let mut out = Vec::with_capacity(handles.len());
+            for h in handles {
+                out.push(h.join().map_err(|_| Error::Cache(CacheError::Store("Memcached worker thread panicked".into())))??);
+            }
+            Ok(out)
+        })
+    }
+}
+
+fn write_one(c: &Client, key: &str, payload: &[u8], ttl: u32, unless_exist: bool) -> std::result::Result<bool, MemcacheError> {
+    let res = if unless_exist { c.add(key, payload, ttl) } else { c.set(key, payload, ttl) };
+    match res {
+        Ok(()) => Ok(true),
+        Err(MemcacheError::CommandError(CommandError::KeyExists | CommandError::Unknown(STATUS_ITEM_NOT_STORED))) => Ok(false),
+        Err(err) => Err(err),
+    }
 }
 
 impl CacheStore for MemCacheStore {
@@ -351,14 +381,7 @@ impl CacheStore for MemCacheStore {
         let payload = self.serialize(&entry, options)?;
         let ttl = memcache_ttl(options);
         failsafe_any("write_entry", "false", false, self.error_handler(), || {
-            self.node_for_key(key).run(|c| {
-                let res = if options.unless_exist { c.add(key, payload.as_slice(), ttl) } else { c.set(key, payload.as_slice(), ttl) };
-                match res {
-                    Ok(()) => Ok(true),
-                    Err(MemcacheError::CommandError(CommandError::KeyExists | CommandError::Unknown(STATUS_ITEM_NOT_STORED))) => Ok(false),
-                    Err(err) => Err(err),
-                }
-            })
+            self.node_for_key(key).run(|c| write_one(c, key, &payload, ttl, options.unless_exist))
         })
     }
 
@@ -371,10 +394,11 @@ impl CacheStore for MemCacheStore {
             grouped.entry(self.node_for_key(key).addr.as_str()).or_default().push(key.as_str());
         }
 
+        let batches = self.run_per_server(grouped, |node, batch| {
+            failsafe_any("read_multi_entries", "{}", HashMap::new(), self.error_handler(), || node.run(|c| c.gets::<Vec<u8>>(batch)))
+        })?;
         let mut results = HashMap::with_capacity(keys.len());
-        for (addr, batch) in grouped {
-            let fetched =
-                failsafe_any("read_multi_entries", "{}", HashMap::new(), self.error_handler(), || self.nodes[addr].run(|c| c.gets::<Vec<u8>>(&batch)))?;
+        for fetched in batches {
             for (k, val_bytes) in fetched {
                 if let Some(entry) = self.deserialize(&val_bytes, options.raw) {
                     results.insert(k, entry);
@@ -396,42 +420,18 @@ impl CacheStore for MemCacheStore {
             grouped.entry(addr).or_default().push((key, payload));
         }
 
-        let write_batch = |addr: &str, batch: &[(String, Vec<u8>)]| -> Result<bool> {
-            let node = &self.nodes[addr];
+        let outcomes = self.run_per_server(grouped, |node, batch| {
             failsafe_any("write_multi_entries", "false", false, self.error_handler(), || {
                 node.run(|c| {
                     let mut all_written = true;
                     for (key, payload) in batch {
-                        let res = if options.unless_exist { c.add(key, payload.as_slice(), ttl) } else { c.set(key, payload.as_slice(), ttl) };
-                        match res {
-                            Ok(()) => {}
-                            Err(MemcacheError::CommandError(CommandError::KeyExists | CommandError::Unknown(STATUS_ITEM_NOT_STORED))) => {
-                                all_written = false;
-                            }
-                            Err(err) => return Err(err),
-                        }
+                        all_written &= write_one(c, key, payload, ttl, options.unless_exist)?;
                     }
                     Ok(all_written)
                 })
             })
-        };
-
-        if grouped.len() == 1 {
-            let (addr, batch) = grouped.into_iter().next().expect("1 batch");
-            return write_batch(addr, &batch);
-        }
-
-        let mut all_ok = true;
-        std::thread::scope(|scope| -> Result<()> {
-            let handles: Vec<_> = grouped.iter().map(|(&addr, batch)| scope.spawn(move || write_batch(addr, batch))).collect();
-            for h in handles {
-                if !h.join().unwrap_or(Ok(false))? {
-                    all_ok = false;
-                }
-            }
-            Ok(())
         })?;
-        Ok(all_ok)
+        Ok(outcomes.into_iter().all(|ok| ok))
     }
 
     fn delete_entry(&self, key: &str, _options: &MergedOptions) -> Result<bool> {
@@ -447,8 +447,7 @@ impl CacheStore for MemCacheStore {
             grouped.entry(self.node_for_key(key).addr.as_str()).or_default().push(key.as_str());
         }
 
-        let delete_batch = |addr: &str, batch: &[&str]| -> Result<usize> {
-            let node = &self.nodes[addr];
+        let counts = self.run_per_server(grouped, |node, batch| {
             failsafe_any("delete_multi_entries", "0", 0, self.error_handler(), || {
                 node.run(|c| {
                     let mut count = 0usize;
@@ -460,22 +459,8 @@ impl CacheStore for MemCacheStore {
                     Ok(count)
                 })
             })
-        };
-
-        if grouped.len() == 1 {
-            let (addr, batch) = grouped.into_iter().next().expect("1 batch");
-            return delete_batch(addr, &batch);
-        }
-
-        let mut total = 0usize;
-        std::thread::scope(|scope| -> Result<()> {
-            let handles: Vec<_> = grouped.iter().map(|(&addr, batch)| scope.spawn(move || delete_batch(addr, batch))).collect();
-            for h in handles {
-                total += h.join().unwrap_or(Ok(0))?;
-            }
-            Ok(())
         })?;
-        Ok(total)
+        Ok(counts.into_iter().sum())
     }
 
     fn increment_entry(&self, key: &str, amount: i64, _version: Option<&str>, options: &MergedOptions) -> Result<Option<i64>> {

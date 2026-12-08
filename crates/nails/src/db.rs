@@ -7,7 +7,9 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+use std::thread::LocalKey;
 
 use chrono::{NaiveDate, NaiveDateTime};
 use rust_decimal::Decimal;
@@ -28,57 +30,68 @@ pub(crate) fn take_last_query_cached() -> bool {
     LAST_QUERY_CACHED.replace(false)
 }
 
-pub(crate) fn enter_query_cache() -> usize {
-    let next = QUERY_CACHE_DEPTH.get() + 1;
-    QUERY_CACHE_DEPTH.set(next);
-    next
+fn with_depth_guard<T>(counter: &'static LocalKey<Cell<usize>>, on_zero: Option<fn()>, f: impl FnOnce() -> T) -> T {
+    counter.set(counter.get() + 1);
+    struct Guard {
+        counter: &'static LocalKey<Cell<usize>>,
+        on_zero: Option<fn()>,
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let next = self.counter.get().saturating_sub(1);
+            self.counter.set(next);
+            if next == 0
+                && let Some(cb) = self.on_zero
+            {
+                cb();
+            }
+        }
+    }
+    let _guard = Guard { counter, on_zero };
+    f()
 }
 
-pub(crate) fn exit_query_cache() -> usize {
-    let next = QUERY_CACHE_DEPTH.get().saturating_sub(1);
-    QUERY_CACHE_DEPTH.set(next);
-    next
+pub(crate) fn with_query_cache<T>(on_clear: fn(), f: impl FnOnce() -> T) -> T {
+    with_depth_guard(&QUERY_CACHE_DEPTH, Some(on_clear), f)
 }
 
-pub(crate) fn enter_uncached() {
-    QUERY_UNCACHED_DEPTH.set(QUERY_UNCACHED_DEPTH.get() + 1);
+pub(crate) fn with_uncached<T>(f: impl FnOnce() -> T) -> T {
+    with_depth_guard(&QUERY_UNCACHED_DEPTH, None, f)
 }
 
-pub(crate) fn exit_uncached() {
-    QUERY_UNCACHED_DEPTH.set(QUERY_UNCACHED_DEPTH.get().saturating_sub(1));
-}
+/// Wrapper around [`Value`] providing `Eq` + `Hash` (via `f64::to_bits`) for SQL query cache keys.
+#[derive(Clone, Debug)]
+struct HashValue(Value);
 
-/// Hashable representation of [`Value`] used as part of the SQL query cache key.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum QueryKeyVal {
-    Null,
-    Integer(i64),
-    Real(u64),
-    Decimal(Decimal),
-    Text(String),
-    Blob(Vec<u8>),
-    Bool(bool),
-    DateTime(NaiveDateTime),
-    Date(NaiveDate),
-}
-
-impl From<&Value> for QueryKeyVal {
-    fn from(v: &Value) -> Self {
-        match v {
-            Value::Null => Self::Null,
-            Value::Integer(n) => Self::Integer(*n),
-            Value::Real(f) => Self::Real(f.to_bits()),
-            Value::Decimal(d) => Self::Decimal(*d),
-            Value::Text(s) => Self::Text(s.clone()),
-            Value::Blob(b) => Self::Blob(b.clone()),
-            Value::Bool(b) => Self::Bool(*b),
-            Value::DateTime(dt) => Self::DateTime(*dt),
-            Value::Date(d) => Self::Date(*d),
+impl PartialEq for HashValue {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Value::Real(a), Value::Real(b)) => a.to_bits() == b.to_bits(),
+            (a, b) => a == b,
         }
     }
 }
 
-type QueryCacheMap = HashMap<(String, Vec<QueryKeyVal>), Vec<Row>>;
+impl Eq for HashValue {}
+
+impl Hash for HashValue {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(&self.0).hash(state);
+        match &self.0 {
+            Value::Null => {}
+            Value::Integer(n) => n.hash(state),
+            Value::Real(f) => f.to_bits().hash(state),
+            Value::Decimal(d) => d.hash(state),
+            Value::Text(s) => s.hash(state),
+            Value::Blob(b) => b.hash(state),
+            Value::Bool(b) => b.hash(state),
+            Value::DateTime(dt) => dt.hash(state),
+            Value::Date(d) => d.hash(state),
+        }
+    }
+}
+
+type QueryCacheMap = HashMap<(String, Vec<HashValue>), Vec<Row>>;
 
 fn is_cacheable_select(sql: &str) -> bool {
     let trimmed = sql.trim();
@@ -566,7 +579,7 @@ impl Connection {
     pub fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<Row>> {
         let cacheable = query_cache_active() && is_cacheable_select(sql);
         if cacheable {
-            let key = (sql.to_string(), params.iter().map(QueryKeyVal::from).collect::<Vec<_>>());
+            let key = (sql.to_string(), params.iter().cloned().map(HashValue).collect::<Vec<_>>());
             if let Some(hit) = self.query_cache.borrow().get(&key) {
                 LAST_QUERY_CACHED.set(true);
                 return Ok(hit.clone());

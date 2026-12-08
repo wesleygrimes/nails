@@ -142,6 +142,10 @@ impl ViewRequest {
             .and_then(|v| v.downcast_object::<Self>())
             .ok_or_else(|| TemplateError::new(ErrorKind::InvalidOperation, "view helper used outside a Nails render"))
     }
+
+    fn is_caching(state: &State) -> bool {
+        Self::from_state(state).is_ok_and(|req| req.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).caching_depth > 0)
+    }
 }
 
 /// Renders `key="value"` pairs for every remaining keyword argument;
@@ -583,12 +587,10 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
     );
 
     // `caching?` and `uncacheable!` (`ActionView::Helpers::CacheHelper::CachingRegistry`).
-    env.add_function("caching", |state: &State| -> std::result::Result<bool, TemplateError> {
-        Ok(ViewRequest::from_state(state).is_ok_and(|req| req.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).caching_depth > 0))
-    });
+    env.add_function("caching", |state: &State| -> bool { ViewRequest::is_caching(state) });
 
     env.add_function("uncacheable", |state: &State| -> std::result::Result<Value, TemplateError> {
-        if ViewRequest::from_state(state).is_ok_and(|req| req.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).caching_depth > 0) {
+        if ViewRequest::is_caching(state) {
             return Err(TemplateError::new(
                 ErrorKind::InvalidOperation,
                 "ActionView::Helpers::CacheHelper::UncacheableFragmentError: can't be fragment cached",
@@ -648,9 +650,9 @@ impl Drop for CachingDepthGuard {
 }
 
 #[derive(Clone, Debug)]
-struct FragmentKey {
-    key: String,
-    version: Option<String>,
+pub(crate) struct FragmentKey {
+    pub(crate) key: String,
+    pub(crate) version: Option<String>,
 }
 
 impl CacheKey for FragmentKey {
@@ -732,6 +734,28 @@ fn parse_optional_duration(kwargs: &Kwargs, name: &str) -> std::result::Result<O
     Err(TemplateError::new(ErrorKind::InvalidOperation, format!("`{name}` must be a non-negative number of seconds")))
 }
 
+fn wrap_html_output(state: &State, rendered: String) -> Value {
+    if state.auto_escape() == AutoEscape::Html { safe(rendered) } else { Value::from(rendered) }
+}
+
+fn parse_cache_options(kwargs: &Kwargs, allow_force: bool) -> std::result::Result<CacheOptions, TemplateError> {
+    let mut opts = CacheOptions::new();
+    if let Some(d) = parse_optional_duration(kwargs, "expires_in")? {
+        opts = opts.expires_in(d);
+    }
+    if let Some(d) = parse_optional_duration(kwargs, "race_condition_ttl")? {
+        opts = opts.race_condition_ttl(d);
+    }
+    if allow_force && kwargs.get::<Option<bool>>("force")?.unwrap_or(false) {
+        opts = opts.force(true);
+    }
+    Ok(opts)
+}
+
+fn cache_template_err(err: crate::Error) -> TemplateError {
+    TemplateError::new(ErrorKind::InvalidOperation, format!("cache error: {err}"))
+}
+
 fn build_fragment_key(app: &AppState, state: &State, template_name: &str, name: &Value, skip_digest: bool, version_override: Option<String>) -> FragmentKey {
     let (item_key, item_version) = extract_value_cache_key(name);
     let prefix_keys = ViewRequest::from_state(state).map_or_default(|r| r.fragment_cache_keys.clone());
@@ -757,27 +781,13 @@ fn render_cached_fragment(app: &AppState, state: &State, enabled: bool, name: &V
     }
 
     let skip_digest = kwargs.get::<Option<bool>>("skip_digest")?.unwrap_or(false);
-    let force = kwargs.get::<Option<bool>>("force")?.unwrap_or(false);
     let version_override: Option<String> = kwargs.get("version")?;
-    let expires_in = parse_optional_duration(kwargs, "expires_in")?;
-    let race_condition_ttl = parse_optional_duration(kwargs, "race_condition_ttl")?;
-
-    let mut opts = CacheOptions::new();
-    if let Some(d) = expires_in {
-        opts = opts.expires_in(d);
-    }
-    if let Some(d) = race_condition_ttl {
-        opts = opts.race_condition_ttl(d);
-    }
-    if force {
-        opts = opts.force(true);
-    }
+    let opts = parse_cache_options(kwargs, true)?;
 
     let _caching_guard = ViewRequest::from_state(state).ok().map(CachingDepthGuard::enter);
     let fragment_key = build_fragment_key(app, state, state.name(), name, skip_digest, version_override);
     let mut tmpl_err: Option<TemplateError> = None;
-    let store = crate::cache::store();
-    let fetched = store.fetch_with::<String, _>(&fragment_key, &opts, |_, _| match caller.call(state, &[]) {
+    let fetched = crate::cache::store().fetch_with::<String, _>(&fragment_key, &opts, |_, _| match caller.call(state, &[]) {
         Ok(rendered) => Ok(rendered.to_string()),
         Err(err) => {
             tmpl_err = Some(err);
@@ -788,8 +798,7 @@ fn render_cached_fragment(app: &AppState, state: &State, enabled: bool, name: &V
     if let Some(err) = tmpl_err {
         return Err(err);
     }
-    let html = fetched.map_err(|e| TemplateError::new(ErrorKind::InvalidOperation, format!("cache error: {e}")))?;
-    Ok(if state.auto_escape() == AutoEscape::Html { safe(html) } else { Value::from(html) })
+    Ok(wrap_html_output(state, fetched.map_err(cache_template_err)?))
 }
 
 fn render_cached_collection(app: &AppState, state: &State, partial: &str, collection: &Value, kwargs: &Kwargs) -> std::result::Result<Value, TemplateError> {
@@ -801,8 +810,6 @@ fn render_cached_collection(app: &AppState, state: &State, partial: &str, collec
     });
     let cached = kwargs.get::<Option<bool>>("cached")?.unwrap_or(false);
     let skip_digest = kwargs.get::<Option<bool>>("skip_digest")?.unwrap_or(false);
-    let expires_in = parse_optional_duration(kwargs, "expires_in")?;
-    let race_condition_ttl = parse_optional_duration(kwargs, "race_condition_ttl")?;
 
     let items: Vec<Value> = collection.try_iter()?.collect();
     if items.is_empty() {
@@ -815,50 +822,44 @@ fn render_cached_collection(app: &AppState, state: &State, partial: &str, collec
         base_vars.insert(VIEW_REQUEST.into(), req);
     }
     for k in kwargs.args() {
-        if matches!(k, "as" | "cached" | "skip_digest" | "expires_in" | "race_condition_ttl") {
-            continue;
+        if !matches!(k, "as" | "cached" | "skip_digest" | "expires_in" | "race_condition_ttl") {
+            base_vars.insert(k.to_string(), kwargs.get::<Value>(k)?);
         }
-        base_vars.insert(k.to_string(), kwargs.get::<Value>(k)?);
     }
+    let render_item = |item: Value| -> std::result::Result<String, TemplateError> {
+        let mut vars = base_vars.clone();
+        vars.insert(as_name.clone(), item);
+        tmpl.render(&vars)
+    };
 
     if !cached {
         let mut out = String::new();
         for item in items {
-            let mut vars = base_vars.clone();
-            vars.insert(as_name.clone(), item);
-            out.push_str(&tmpl.render(&vars)?);
+            out.push_str(&render_item(item)?);
         }
-        return Ok(if state.auto_escape() == AutoEscape::Html { safe(out) } else { Value::from(out) });
+        return Ok(wrap_html_output(state, out));
     }
 
-    let mut opts = CacheOptions::new();
-    if let Some(d) = expires_in {
-        opts = opts.expires_in(d);
-    }
-    if let Some(d) = race_condition_ttl {
-        opts = opts.race_condition_ttl(d);
-    }
+    let opts = parse_cache_options(kwargs, false)?;
+    let _caching_guard = ViewRequest::from_state(state).ok().map(CachingDepthGuard::enter);
 
     // Deduplicate identical keys in the collection before rendering misses (matching
     // `ActionView::CollectionCaching#collection_by_cache_keys`).
     let keys: Vec<FragmentKey> = items.iter().map(|item| build_fragment_key(app, state, &template_name, item, skip_digest, None)).collect();
     let store = crate::cache::store();
-    let mut rendered_by_key =
-        store.read_multi_with::<String, _>(&keys, &opts).map_err(|e| TemplateError::new(ErrorKind::InvalidOperation, format!("cache error: {e}")))?;
+    let mut rendered_by_key = store.read_multi_with::<String, _>(&keys, &opts).map_err(cache_template_err)?;
 
     let mut misses: Vec<(FragmentKey, String)> = Vec::new();
     for (item, key) in items.into_iter().zip(&keys) {
         if rendered_by_key.contains_key(&key.key) {
             continue;
         }
-        let mut vars = base_vars.clone();
-        vars.insert(as_name.clone(), item);
-        let rendered = tmpl.render(&vars)?;
+        let rendered = render_item(item)?;
         rendered_by_key.insert(key.key.clone(), rendered.clone());
         misses.push((key.clone(), rendered));
     }
     if !misses.is_empty() {
-        store.write_multi_with(&misses, &opts).map_err(|e| TemplateError::new(ErrorKind::InvalidOperation, format!("cache error: {e}")))?;
+        store.write_multi_with(&misses, &opts).map_err(cache_template_err)?;
     }
 
     let mut out = String::new();
@@ -867,7 +868,7 @@ fn render_cached_collection(app: &AppState, state: &State, partial: &str, collec
             out.push_str(rendered);
         }
     }
-    Ok(if state.auto_escape() == AutoEscape::Html { safe(out) } else { Value::from(out) })
+    Ok(wrap_html_output(state, out))
 }
 
 fn resolve_partial_name(views_root: &Path, partial: &str, current_template: Option<&str>) -> String {
@@ -956,21 +957,20 @@ fn compute_template_digest(views_root: &Path, template_name: &str, stack: &mut V
 /// (`# Template Dependency: path` including `dir/*` wildcards) dependencies, matching
 /// `ActionView::DependencyTracker::ERBTracker`.
 fn extract_template_dependencies(views_root: &Path, template_name: &str, source: &str) -> Vec<String> {
-    static RENDER_RE: OnceLock<regex::Regex> = OnceLock::new();
-    static EXPLICIT_RE: OnceLock<regex::Regex> = OnceLock::new();
-    let render_re = RENDER_RE
-        .get_or_init(|| regex::Regex::new(r#"(?:include\s+|render_collection\(\s*|render_partial\(\s*)["']([^"']+)["']"#).expect("valid dependency regex"));
-    let explicit_re = EXPLICIT_RE.get_or_init(|| regex::Regex::new(r"#\s*Template Dependency:\s*(\S+)").expect("valid explicit dependency regex"));
+    static PATTERNS: OnceLock<[regex::Regex; 2]> = OnceLock::new();
+    let patterns = PATTERNS.get_or_init(|| {
+        [
+            regex::Regex::new(r#"(?:include\s+|render_collection\(\s*|render_partial\(\s*)["']([^"']+)["']"#).expect("valid dependency regex"),
+            regex::Regex::new(r"#\s*Template Dependency:\s*(\S+)").expect("valid explicit dependency regex"),
+        ]
+    });
 
     let mut out = Vec::new();
-    for cap in render_re.captures_iter(source) {
-        if let Some(m) = cap.get(1) {
-            push_dependency_or_wildcard(views_root, template_name, m.as_str(), &mut out);
-        }
-    }
-    for cap in explicit_re.captures_iter(source) {
-        if let Some(m) = cap.get(1) {
-            push_dependency_or_wildcard(views_root, template_name, m.as_str(), &mut out);
+    for re in patterns {
+        for cap in re.captures_iter(source) {
+            if let Some(m) = cap.get(1) {
+                push_dependency_or_wildcard(views_root, template_name, m.as_str(), &mut out);
+            }
         }
     }
     out
@@ -997,6 +997,14 @@ fn push_dependency_or_wildcard(views_root: &Path, template_name: &str, raw: &str
     }
 }
 
+fn insert_locals(vars: &mut BTreeMap<String, Value>, locals: &Value) {
+    if let Ok(keys) = locals.try_iter() {
+        for key in keys {
+            vars.insert(key.to_string(), locals.get_item(&key).unwrap_or(Value::UNDEFINED));
+        }
+    }
+}
+
 /// Renders a template inside the application layout.
 pub(crate) fn render_page(ctx: &mut Ctx, template: &str, locals: Value) -> Result<String> {
     let token = if ctx.app.api_only { String::new() } else { ctx.csrf_token() };
@@ -1014,12 +1022,7 @@ pub(crate) fn render_page(ctx: &mut Ctx, template: &str, locals: Value) -> Resul
     vars.insert("params".into(), Value::from_serialize(&ctx.params));
     vars.insert("controller_name".into(), Value::from(ctx.controller_name.clone()));
     vars.insert("action_name".into(), Value::from(ctx.action_name.clone()));
-    if let Ok(keys) = locals.try_iter() {
-        for key in keys {
-            let value = locals.get_item(&key).unwrap_or(Value::UNDEFINED);
-            vars.insert(key.to_string(), value);
-        }
-    }
+    insert_locals(&mut vars, &locals);
 
     let format = ctx.format.clone();
     let body = env.get_template(&format!("{template}.{format}.jinja"))?.render(&vars)?;
@@ -1044,11 +1047,7 @@ pub(crate) fn render_mail(template: &str, format: &str, locals: &Value) -> Resul
     let env = environment(&app);
     let mut vars: BTreeMap<String, Value> = BTreeMap::new();
     vars.insert(VIEW_REQUEST.into(), ViewRequest::value(host, String::new()));
-    if let Ok(keys) = locals.try_iter() {
-        for key in keys {
-            vars.insert(key.to_string(), locals.get_item(&key).unwrap_or(Value::UNDEFINED));
-        }
-    }
+    insert_locals(&mut vars, locals);
     let body = env.get_template(&name)?.render(&vars)?;
     let layout = format!("layouts/mailer.{format}.jinja");
     if app.root.join("app/views").join(&layout).exists() {
@@ -1071,11 +1070,7 @@ pub fn render_partial(partial: &str, locals: Value) -> Result<String> {
     let env = environment(&app);
     let mut vars: BTreeMap<String, Value> = BTreeMap::new();
     vars.insert(VIEW_REQUEST.into(), ViewRequest::value(host, String::new()));
-    if let Ok(keys) = locals.try_iter() {
-        for key in keys {
-            vars.insert(key.to_string(), locals.get_item(&key).unwrap_or(Value::UNDEFINED));
-        }
-    }
+    insert_locals(&mut vars, &locals);
     Ok(env.get_template(&template_name)?.render(&vars)?)
 }
 
