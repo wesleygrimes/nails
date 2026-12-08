@@ -196,8 +196,9 @@ thread_local! {
     static QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Clears any memoized SQL query results on this thread's database connection.
+/// Clears any memoized SQL query results on this thread's database connections.
 pub fn clear_query_cache() {
+    crate::db::invalidate_query_cache_epoch();
     CONNECTION.with(|cell| {
         if let Some(conn) = cell.borrow().as_ref() {
             conn.clear_query_cache();
@@ -226,7 +227,10 @@ pub fn query_count() -> usize {
 }
 
 pub(crate) fn log_sql(name: &str, sql: &str, binds: &[(String, Value)], started: Instant) {
-    let cached = crate::db::take_last_query_cached();
+    log_sql_with_cache(name, sql, binds, started, false);
+}
+
+fn log_sql_with_cache(name: &str, sql: &str, binds: &[(String, Value)], started: Instant, cached: bool) {
     if name != "TRANSACTION" && !cached {
         QUERIES.set(QUERIES.get() + 1);
     }
@@ -1347,8 +1351,8 @@ impl<M: Model> Relation<M> {
             let inner = self.select_sql(&format!("{table}.\"{inner_col}\""));
             format!("SELECT {select} FROM ({inner}) AS \"__nails_sub\"")
         };
-        let rows = with_connection(|c| c.query(&sql, &values))?;
-        log_sql(&format!("{} Cache Version", M::MODEL_NAME), &sql, &self.binds, started);
+        let (rows, cached) = with_connection(|c| c.query_with_status(&sql, &values))?;
+        log_sql_with_cache(&format!("{} Cache Version", M::MODEL_NAME), &sql, &self.binds, started, cached);
         let Some(row) = rows.first() else {
             return Ok(Some("0".to_string()));
         };
@@ -1406,13 +1410,15 @@ impl<M: Model> Relation<M> {
         let mut sql = self.to_sql();
         let started = Instant::now();
         let values: Vec<Value> = self.binds.iter().map(|(_, v)| v.clone()).collect();
-        let rows = with_connection(|c| {
+        let (rows, cached) = with_connection(|c| {
             if self.lock && c.dialect() == Dialect::Postgres {
                 sql.push_str(" FOR UPDATE");
             }
-            c.query(&sql, &values)?.iter().map(|row| self.record(row)).collect::<Result<Vec<M>>>()
+            let (raw, cached) = c.query_with_status(&sql, &values)?;
+            let records = raw.iter().map(|row| self.record(row)).collect::<Result<Vec<M>>>()?;
+            Ok((records, cached))
         })?;
-        log_sql(&format!("{} Load", M::MODEL_NAME), &sql, &self.binds, started);
+        log_sql_with_cache(&format!("{} Load", M::MODEL_NAME), &sql, &self.binds, started, cached);
         Ok(rows)
     }
 
@@ -1441,8 +1447,12 @@ impl<M: Model> Relation<M> {
         let sql = self.select_sql(&format!("\"{}\".*, {owner_expr} AS \"__nails_owner\"", M::TABLE));
         let started = Instant::now();
         let values: Vec<Value> = self.binds.iter().map(|(_, v)| v.clone()).collect();
-        let rows = with_connection(|c| c.query(&sql, &values)?.iter().map(|r| Ok((r.get("__nails_owner")?, M::from_row(r)?))).collect::<Result<Vec<_>>>())?;
-        log_sql(&format!("{} Load", M::MODEL_NAME), &sql, &self.binds, started);
+        let (rows, cached) = with_connection(|c| {
+            let (raw, cached) = c.query_with_status(&sql, &values)?;
+            let pairs = raw.iter().map(|r| Ok((r.get("__nails_owner")?, M::from_row(r)?))).collect::<Result<Vec<_>>>()?;
+            Ok((pairs, cached))
+        })?;
+        log_sql_with_cache(&format!("{} Load", M::MODEL_NAME), &sql, &self.binds, started, cached);
         Ok(rows)
     }
 
@@ -1473,8 +1483,8 @@ impl<M: Model> Relation<M> {
         self.check()?;
         let sql = self.select_sql(select);
         let started = Instant::now();
-        let rows = with_connection(|c| c.query(&sql, &bind_values(&self.binds)))?;
-        log_sql(&format!("{} Pluck", M::MODEL_NAME), &sql, &self.binds, started);
+        let (rows, cached) = with_connection(|c| c.query_with_status(&sql, &bind_values(&self.binds)))?;
+        log_sql_with_cache(&format!("{} Pluck", M::MODEL_NAME), &sql, &self.binds, started, cached);
         Ok(rows)
     }
 
@@ -1601,8 +1611,8 @@ impl<M: Model> Relation<M> {
             format!("SELECT {function}({distinct}{column}){}", self.sql_from())
         };
         let started = Instant::now();
-        let value = with_connection(|c| c.query_row(&sql, &bind_values(&self.binds)))?;
-        log_sql(&format!("{} {name}", M::MODEL_NAME), &sql, &self.binds, started);
+        let (value, cached) = with_connection(|c| c.query_row_with_status(&sql, &bind_values(&self.binds)))?;
+        log_sql_with_cache(&format!("{} {name}", M::MODEL_NAME), &sql, &self.binds, started, cached);
         Ok(value)
     }
 
@@ -1681,8 +1691,8 @@ impl<M: Model> Relation<M> {
         };
         let started = Instant::now();
         let values: Vec<Value> = self.binds.iter().map(|(_, v)| v.clone()).collect();
-        let n = with_connection(|c| c.query_row(&sql, &values))?;
-        log_sql(&format!("{} Count", M::MODEL_NAME), &sql, &self.binds, started);
+        let (n, cached) = with_connection(|c| c.query_row_with_status(&sql, &values))?;
+        log_sql_with_cache(&format!("{} Count", M::MODEL_NAME), &sql, &self.binds, started, cached);
         Ok(n)
     }
 
@@ -1693,8 +1703,11 @@ impl<M: Model> Relation<M> {
         let sql = rel.select_sql("1 AS one");
         let started = Instant::now();
         let values: Vec<Value> = rel.binds.iter().map(|(_, v)| v.clone()).collect();
-        let found = with_connection(|c| Ok(!c.query(&sql, &values)?.is_empty()))?;
-        log_sql(&format!("{} Exists?", M::MODEL_NAME), &sql, &rel.binds, started);
+        let (found, cached) = with_connection(|c| {
+            let (rows, cached) = c.query_with_status(&sql, &values)?;
+            Ok((!rows.is_empty(), cached))
+        })?;
+        log_sql_with_cache(&format!("{} Exists?", M::MODEL_NAME), &sql, &rel.binds, started, cached);
         Ok(found)
     }
 }
@@ -1753,8 +1766,8 @@ impl<M: Model> Grouped<M> {
         let sql = format!("SELECT {group}, {aggregate}{} GROUP BY {group}{having}{}", rel.sql_from(), rel.tail());
         let binds: Vec<(String, Value)> = rel.binds.into_iter().chain(self.binds).collect();
         let started = Instant::now();
-        let rows = with_connection(|c| c.query(&sql, &bind_values(&binds)))?;
-        log_sql(&format!("{} {name}", M::MODEL_NAME), &sql, &binds, started);
+        let (rows, cached) = with_connection(|c| c.query_with_status(&sql, &bind_values(&binds)))?;
+        log_sql_with_cache(&format!("{} {name}", M::MODEL_NAME), &sql, &binds, started, cached);
         rows.iter().map(|r| Ok((r.get_index(0)?, aggregate_value(r.get_index(1)?)?))).collect()
     }
 }

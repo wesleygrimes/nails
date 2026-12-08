@@ -209,9 +209,48 @@ mod live {
     use crate::maglev_hash::MaglevHash;
     use crate::pool::{ErrorHandler, build_r2d2_pool, failsafe_any, redact_url, unique_redacted_key};
 
-    const EXPIRE_NX_UNKNOWN: u8 = 0;
-    const EXPIRE_NX_SUPPORTED: u8 = 1;
-    const EXPIRE_NX_UNSUPPORTED: u8 = 2;
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ExpireNxState {
+        Unknown,
+        Supported,
+        Unsupported,
+    }
+
+    /// Monotonic `Unknown -> Supported | Unsupported` probe for Redis 7+ `EXPIRE ... NX`.
+    /// Runs on an already-checked-out connection so `pool_size: 1` never deadlocks on a
+    /// nested checkout and transient errors are not permanently cached.
+    struct ExpireNxProbe(AtomicU8);
+
+    impl ExpireNxProbe {
+        const fn new() -> Self {
+            Self(AtomicU8::new(0))
+        }
+
+        fn load(&self) -> ExpireNxState {
+            match self.0.load(Ordering::Relaxed) {
+                1 => ExpireNxState::Supported,
+                2 => ExpireNxState::Unsupported,
+                _ => ExpireNxState::Unknown,
+            }
+        }
+
+        fn is_supported(&self, fetch_info: impl FnOnce() -> Option<String>) -> bool {
+            match self.load() {
+                ExpireNxState::Supported => true,
+                ExpireNxState::Unsupported => false,
+                ExpireNxState::Unknown => {
+                    if let Some(info) = fetch_info()
+                        && let Some((major, _, _)) = parse_redis_version(&info)
+                    {
+                        let supported = major >= 7;
+                        self.0.store(if supported { 1 } else { 2 }, Ordering::Relaxed);
+                        return supported;
+                    }
+                    false
+                }
+            }
+        }
+    }
 
     fn redis_err(err: redis::RedisError) -> Error {
         Error::Cache(CacheError::Store(format!("Redis error: {err}")))
@@ -730,25 +769,6 @@ mod live {
         None
     }
 
-    /// Probes `EXPIRE ... NX` support (Redis 7+) on an already-checked-out connection
-    /// so `pool_size: 1` never deadlocks on a nested checkout and transient errors are
-    /// not permanently cached.
-    fn probe_expire_nx(flag: &AtomicU8, fetch_info: impl FnOnce() -> Option<String>) -> bool {
-        match flag.load(Ordering::Relaxed) {
-            EXPIRE_NX_SUPPORTED => return true,
-            EXPIRE_NX_UNSUPPORTED => return false,
-            _ => {}
-        }
-        if let Some(info) = fetch_info()
-            && let Some((major, _, _)) = parse_redis_version(&info)
-        {
-            let supported = major >= 7;
-            flag.store(if supported { EXPIRE_NX_SUPPORTED } else { EXPIRE_NX_UNSUPPORTED }, Ordering::Relaxed);
-            return supported;
-        }
-        false
-    }
-
     struct ManagedConn<C> {
         conn: C,
         broken: bool,
@@ -799,7 +819,7 @@ mod live {
 
     struct RedisClusterPool {
         pool: r2d2::Pool<ClusterConnectionManager>,
-        expire_nx: AtomicU8,
+        expire_nx: ExpireNxProbe,
     }
 
     impl RedisClusterPool {
@@ -810,11 +830,11 @@ mod live {
                 .build()
                 .map_err(|e| Error::Cache(CacheError::Configuration(format!("invalid Redis Cluster config: {e}"))))?;
             let manager = ClusterConnectionManager { client, read_timeout: cfg.read_timeout, write_timeout: cfg.write_timeout };
-            Ok(Self { pool: build_r2d2_pool(manager, cfg.pool_size, cfg.pool_timeout, false), expire_nx: AtomicU8::new(EXPIRE_NX_UNKNOWN) })
+            Ok(Self { pool: build_r2d2_pool(manager, cfg.pool_size, cfg.pool_timeout, false), expire_nx: ExpireNxProbe::new() })
         }
 
         fn supports_expire_nx_on(&self, conn: &mut ClusterConnection) -> bool {
-            probe_expire_nx(&self.expire_nx, || {
+            self.expire_nx.is_supported(|| {
                 conn.route_command(&redis::cmd("INFO").arg("server").clone(), RoutingInfo::SingleNode(SingleNodeRoutingInfo::RandomPrimary))
                     .ok()
                     .and_then(|v| redis_value_to_string(&v))
@@ -859,7 +879,7 @@ mod live {
 
     struct RedisNodePool {
         pool: r2d2::Pool<RedisConnectionManager>,
-        expire_nx: AtomicU8,
+        expire_nx: ExpireNxProbe,
     }
 
     impl RedisNodePool {
@@ -872,11 +892,11 @@ mod live {
                 read_timeout: cfg.read_timeout,
                 write_timeout: cfg.write_timeout,
             };
-            Self { pool: build_r2d2_pool(manager, cfg.pool_size, cfg.pool_timeout, false), expire_nx: AtomicU8::new(EXPIRE_NX_UNKNOWN) }
+            Self { pool: build_r2d2_pool(manager, cfg.pool_size, cfg.pool_timeout, false), expire_nx: ExpireNxProbe::new() }
         }
 
         fn supports_expire_nx_on(&self, conn: &mut redis::Connection) -> bool {
-            probe_expire_nx(&self.expire_nx, || redis::cmd("INFO").arg("server").query::<String>(conn).ok())
+            self.expire_nx.is_supported(|| redis::cmd("INFO").arg("server").query::<String>(conn).ok())
         }
 
         fn with_conn<T>(&self, op: impl FnOnce(&mut redis::Connection) -> Result<T>) -> Result<T> {

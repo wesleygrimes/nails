@@ -466,6 +466,31 @@ fn relation_collection_cache_keys_sql_query_cache_and_top_level_shortcuts() {
         p3.save().unwrap();
         let after_write = CachedPost::query().load().unwrap();
         assert_eq!(after_write.len(), 3);
+
+        // An unlogged cached SELECT must not mislabel or skip counting a subsequent write.
+        let _ = nails::record::with_connection(|c| c.query("SELECT COUNT(*) FROM \"cached_posts\"", &[])).unwrap();
+        let _ = nails::record::with_connection(|c| c.query("SELECT COUNT(*) FROM \"cached_posts\"", &[])).unwrap();
+        let before_update = nails::record::query_count();
+        CachedPost::where_eq("id", p3.id).update_all(&[("title", &"Gamma-updated")]).unwrap();
+        assert_eq!(nails::record::query_count() - before_update, 1);
+    });
+
+    // Secondary Connection instances must not leak cached rows across `record::cache` scopes.
+    let dir = tempfile::tempdir().unwrap();
+    let secondary_cfg = nails::db::Config::Sqlite(dir.path().join("secondary.sqlite3"));
+    let secondary_reader = nails::db::Connection::open(&secondary_cfg).unwrap();
+    let secondary_writer = nails::db::Connection::open(&secondary_cfg).unwrap();
+    secondary_writer.execute("CREATE TABLE items (val TEXT NOT NULL)", &[]).unwrap();
+    secondary_writer.execute("INSERT INTO items (val) VALUES ('v1')", &[]).unwrap();
+
+    nails::record::cache(|| {
+        let first: String = secondary_reader.query_row("SELECT val FROM items LIMIT 1", &[]).unwrap();
+        assert_eq!(first, "v1");
+    });
+    secondary_writer.execute("UPDATE items SET val = 'v2'", &[]).unwrap();
+    nails::record::cache(|| {
+        let second: String = secondary_reader.query_row("SELECT val FROM items LIMIT 1", &[]).unwrap();
+        assert_eq!(second, "v2");
     });
 
     // 3. Top-level `nails::cache::*_with`, `with_local_cache`, and `mute` shortcuts.

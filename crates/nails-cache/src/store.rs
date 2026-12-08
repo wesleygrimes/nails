@@ -447,9 +447,13 @@ struct DrainState {
     idle: Condvar,
 }
 
+enum WorkerState {
+    Running { tx: mpsc::SyncSender<BgTask>, thread: JoinHandle<()> },
+    Stopped,
+}
+
 struct BackgroundExecutor {
-    tx: Mutex<Option<mpsc::SyncSender<BgTask>>>,
-    thread: Mutex<Option<JoinHandle<()>>>,
+    worker: Mutex<WorkerState>,
     drain: Arc<DrainState>,
     scheduled_count: AtomicUsize,
 }
@@ -460,7 +464,7 @@ impl BackgroundExecutor {
         let drain = Arc::new(DrainState { in_flight: Mutex::new(0), idle: Condvar::new() });
         let drain_bg = drain.clone();
 
-        let handle = thread::Builder::new()
+        let thread = thread::Builder::new()
             .name("solid_cache_bg".into())
             .spawn(move || {
                 while let Ok(task) = rx.recv() {
@@ -487,12 +491,12 @@ impl BackgroundExecutor {
             })
             .expect("spawn solid_cache_bg thread");
 
-        Self { tx: Mutex::new(Some(tx)), thread: Mutex::new(Some(handle)), drain, scheduled_count: AtomicUsize::new(0) }
+        Self { worker: Mutex::new(WorkerState::Running { tx, thread }), drain, scheduled_count: AtomicUsize::new(0) }
     }
 
     fn execute(&self, task: impl FnOnce() -> Result<()> + Send + 'static) -> bool {
-        let tx_guard = self.tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(tx) = tx_guard.as_ref() else {
+        let guard = self.worker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let WorkerState::Running { tx, .. } = &*guard else {
             return false;
         };
         let mut in_flight = self.drain.in_flight.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -517,9 +521,10 @@ impl BackgroundExecutor {
     }
 
     fn shutdown(&self) {
-        self.tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-        if let Some(handle) = self.thread.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
-            let _ = handle.join();
+        let prev = std::mem::replace(&mut *self.worker.lock().unwrap_or_else(std::sync::PoisonError::into_inner), WorkerState::Stopped);
+        if let WorkerState::Running { tx, thread } = prev {
+            drop(tx);
+            let _ = thread.join();
         }
     }
 }

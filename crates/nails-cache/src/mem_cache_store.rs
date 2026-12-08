@@ -207,11 +207,31 @@ fn memcache_err(err: MemcacheError) -> Error {
     Error::Cache(CacheError::Store(format!("Memcached error: {err}")))
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+enum NodeHealth {
+    #[default]
+    Healthy,
+    DownUntil(Instant),
+}
+
+impl NodeHealth {
+    fn is_down(&mut self, now: Instant) -> bool {
+        match *self {
+            Self::Healthy => false,
+            Self::DownUntil(until) if now < until => true,
+            Self::DownUntil(_) => {
+                *self = Self::Healthy;
+                false
+            }
+        }
+    }
+}
+
 struct ServerNode {
     addr: String,
     client: Client,
     down_retry_delay: Duration,
-    down_until: Mutex<Option<Instant>>,
+    health: Mutex<NodeHealth>,
 }
 
 impl ServerNode {
@@ -219,30 +239,22 @@ impl ServerNode {
         let url = build_server_url(&addr, cfg)?;
         let pool = build_r2d2_pool(ConnectionManager::new(url), cfg.pool_size, cfg.pool_timeout, true);
         let client = Client::with_pool(pool).map_err(memcache_err)?;
-        Ok(Self { addr, client, down_retry_delay: cfg.down_retry_delay, down_until: Mutex::new(None) })
+        Ok(Self { addr, client, down_retry_delay: cfg.down_retry_delay, health: Mutex::new(NodeHealth::Healthy) })
     }
 
     fn is_down(&self) -> bool {
-        let mut guard = self.down_until.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        match *guard {
-            Some(until) if Instant::now() < until => true,
-            Some(_) => {
-                *guard = None;
-                false
-            }
-            None => false,
-        }
+        self.health.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_down(Instant::now())
     }
 
     fn run<T>(&self, op: impl FnOnce(&Client) -> std::result::Result<T, MemcacheError>) -> Result<T> {
         match op(&self.client) {
             Ok(v) => {
-                *self.down_until.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                *self.health.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = NodeHealth::Healthy;
                 Ok(v)
             }
             Err(err) => {
                 if matches!(err, MemcacheError::IOError(_) | MemcacheError::PoolError(_)) {
-                    *self.down_until.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now() + self.down_retry_delay);
+                    *self.health.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = NodeHealth::DownUntil(Instant::now() + self.down_retry_delay);
                 }
                 Err(memcache_err(err))
             }

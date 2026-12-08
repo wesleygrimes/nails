@@ -8,55 +8,105 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::thread::LocalKey;
 
 use chrono::{NaiveDate, NaiveDateTime};
 use rust_decimal::Decimal;
 
 use crate::error::{Error, Result};
 
-thread_local! {
-    static QUERY_CACHE_DEPTH: Cell<usize> = const { Cell::new(0) };
-    static QUERY_UNCACHED_DEPTH: Cell<usize> = const { Cell::new(0) };
-    static LAST_QUERY_CACHED: Cell<bool> = const { Cell::new(false) };
+/// Thread-local SQL query cache scope state machine.
+///
+/// Tracks a monotonic `epoch` alongside `active_depth` and `paused_depth`.
+/// Entering/exiting an outermost `cache` block or calling `invalidate` bumps
+/// `epoch`, so every [`Connection`] on the thread (primary or secondary)
+/// automatically drops stale entries on its next query.
+#[derive(Clone, Copy, Debug)]
+struct QueryCacheScope {
+    epoch: u64,
+    active_depth: usize,
+    paused_depth: usize,
 }
 
-pub(crate) fn query_cache_active() -> bool {
-    QUERY_CACHE_DEPTH.get() > 0 && QUERY_UNCACHED_DEPTH.get() == 0
-}
-
-pub(crate) fn take_last_query_cached() -> bool {
-    LAST_QUERY_CACHED.replace(false)
-}
-
-fn with_depth_guard<T>(counter: &'static LocalKey<Cell<usize>>, on_zero: Option<fn()>, f: impl FnOnce() -> T) -> T {
-    counter.set(counter.get() + 1);
-    struct Guard {
-        counter: &'static LocalKey<Cell<usize>>,
-        on_zero: Option<fn()>,
+impl QueryCacheScope {
+    const fn new() -> Self {
+        Self { epoch: 0, active_depth: 0, paused_depth: 0 }
     }
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            let next = self.counter.get().saturating_sub(1);
-            self.counter.set(next);
-            if next == 0
-                && let Some(cb) = self.on_zero
-            {
-                cb();
-            }
+
+    fn state(self) -> ScopeState {
+        if self.active_depth == 0 {
+            ScopeState::Inactive
+        } else if self.paused_depth > 0 {
+            ScopeState::Paused
+        } else {
+            ScopeState::Active { epoch: self.epoch }
         }
     }
-    let _guard = Guard { counter, on_zero };
-    f()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScopeState {
+    Inactive,
+    Active { epoch: u64 },
+    Paused,
+}
+
+thread_local! {
+    static QUERY_CACHE_SCOPE: Cell<QueryCacheScope> = const { Cell::new(QueryCacheScope::new()) };
+}
+
+fn scope_state() -> ScopeState {
+    QUERY_CACHE_SCOPE.get().state()
+}
+
+pub(crate) fn invalidate_query_cache_epoch() {
+    let mut scope = QUERY_CACHE_SCOPE.get();
+    scope.epoch = scope.epoch.wrapping_add(1);
+    QUERY_CACHE_SCOPE.set(scope);
 }
 
 pub(crate) fn with_query_cache<T>(on_clear: fn(), f: impl FnOnce() -> T) -> T {
-    with_depth_guard(&QUERY_CACHE_DEPTH, Some(on_clear), f)
+    let mut scope = QUERY_CACHE_SCOPE.get();
+    if scope.active_depth == 0 {
+        scope.epoch = scope.epoch.wrapping_add(1);
+    }
+    scope.active_depth += 1;
+    QUERY_CACHE_SCOPE.set(scope);
+
+    struct Guard(fn());
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let mut scope = QUERY_CACHE_SCOPE.get();
+            scope.active_depth = scope.active_depth.saturating_sub(1);
+            if scope.active_depth == 0 {
+                scope.epoch = scope.epoch.wrapping_add(1);
+                QUERY_CACHE_SCOPE.set(scope);
+                (self.0)();
+            } else {
+                QUERY_CACHE_SCOPE.set(scope);
+            }
+        }
+    }
+    let _guard = Guard(on_clear);
+    f()
 }
 
 pub(crate) fn with_uncached<T>(f: impl FnOnce() -> T) -> T {
-    with_depth_guard(&QUERY_UNCACHED_DEPTH, None, f)
+    let mut scope = QUERY_CACHE_SCOPE.get();
+    scope.paused_depth += 1;
+    QUERY_CACHE_SCOPE.set(scope);
+
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let mut scope = QUERY_CACHE_SCOPE.get();
+            scope.paused_depth = scope.paused_depth.saturating_sub(1);
+            QUERY_CACHE_SCOPE.set(scope);
+        }
+    }
+    let _guard = Guard;
+    f()
 }
 
 /// Wrapper around [`Value`] providing `Eq` + `Hash` (via `f64::to_bits`) for SQL query cache keys.
@@ -92,6 +142,34 @@ impl Hash for HashValue {
 }
 
 type QueryCacheMap = HashMap<(String, Vec<HashValue>), Vec<Row>>;
+
+#[derive(Default)]
+enum ConnectionQueryCache {
+    #[default]
+    Empty,
+    Active {
+        epoch: u64,
+        entries: QueryCacheMap,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RootTx {
+    /// Outermost `BEGIN` (Postgres) or `BEGIN IMMEDIATE` (SQLite).
+    Transaction,
+    /// Outermost `SAVEPOINT nails_0` (SQLite default).
+    Savepoint,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TxState {
+    #[default]
+    Idle,
+    Open {
+        root: RootTx,
+        depth: NonZeroUsize,
+    },
+}
 
 fn is_cacheable_select(sql: &str) -> bool {
     let trimmed = sql.trim();
@@ -449,15 +527,11 @@ pub enum Dialect {
 /// `record::with_connection`).
 pub struct Connection {
     backend: Backend,
-    /// Open transactions: the outermost is `BEGIN` on Postgres (or `BEGIN IMMEDIATE`
-    /// on SQLite when opened via `begin_immediate`), and nested ones are savepoints.
-    depth: Cell<usize>,
-    /// True when the outermost SQLite transaction was opened with `BEGIN IMMEDIATE`
-    /// so `commit()`/`rollback()` close it with `COMMIT`/`ROLLBACK`.
-    immediate_root: Cell<bool>,
-    /// Per-connection SQL query cache (`ActiveRecord::QueryCache`), populated while
-    /// `record::cache` is active and cleared on writes or rollbacks.
-    query_cache: RefCell<QueryCacheMap>,
+    /// Open transaction state: idle or nested with its root transaction kind.
+    tx: Cell<TxState>,
+    /// Per-connection SQL query cache (`ActiveRecord::QueryCache`), bound to the
+    /// active thread-local query-cache epoch and cleared on writes or rollbacks.
+    query_cache: RefCell<ConnectionQueryCache>,
 }
 
 enum Backend {
@@ -509,9 +583,8 @@ impl Connection {
             #[cfg(feature = "postgres")]
             Config::Postgres(conninfo) => Ok(Self {
                 backend: Backend::Postgres(Box::new(postgres::Postgres::connect(conninfo)?)),
-                depth: Cell::default(),
-                immediate_root: Cell::default(),
-                query_cache: RefCell::new(HashMap::new()),
+                tx: Cell::default(),
+                query_cache: RefCell::new(ConnectionQueryCache::Empty),
             }),
             #[cfg(not(feature = "postgres"))]
             Config::Postgres(_) => Err(Error::Other(
@@ -534,12 +607,12 @@ impl Connection {
             conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;").map_err(sqlite_error)?;
             conn
         };
-        Ok(Self { backend: Backend::Sqlite(conn), depth: Cell::default(), immediate_root: Cell::default(), query_cache: RefCell::new(HashMap::new()) })
+        Ok(Self { backend: Backend::Sqlite(conn), tx: Cell::default(), query_cache: RefCell::new(ConnectionQueryCache::Empty) })
     }
 
     /// Clears any memoized `SELECT` results held on this connection.
     pub fn clear_query_cache(&self) {
-        self.query_cache.borrow_mut().clear();
+        *self.query_cache.borrow_mut() = ConnectionQueryCache::Empty;
     }
 
     pub fn dialect(&self) -> Dialect {
@@ -577,23 +650,50 @@ impl Connection {
 
     /// Runs a query and returns every row.
     pub fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<Row>> {
-        let cacheable = query_cache_active() && is_cacheable_select(sql);
-        if cacheable {
+        self.query_with_status(sql, params).map(|(rows, _)| rows)
+    }
+
+    /// Runs a query and returns `(rows, served_from_query_cache)`.
+    pub(crate) fn query_with_status(&self, sql: &str, params: &[Value]) -> Result<(Vec<Row>, bool)> {
+        let state = scope_state();
+        let cacheable_sql = is_cacheable_select(sql);
+        if let ScopeState::Active { epoch } = state
+            && cacheable_sql
+        {
             let key = (sql.to_string(), params.iter().cloned().map(HashValue).collect::<Vec<_>>());
-            if let Some(hit) = self.query_cache.borrow().get(&key) {
-                LAST_QUERY_CACHED.set(true);
-                return Ok(hit.clone());
+            {
+                let mut cache = self.query_cache.borrow_mut();
+                match &*cache {
+                    ConnectionQueryCache::Active { epoch: stored, entries } if *stored == epoch => {
+                        if let Some(hit) = entries.get(&key) {
+                            return Ok((hit.clone(), true));
+                        }
+                    }
+                    ConnectionQueryCache::Active { .. } => {
+                        *cache = ConnectionQueryCache::Empty;
+                    }
+                    ConnectionQueryCache::Empty => {}
+                }
             }
-            LAST_QUERY_CACHED.set(false);
             let rows = self.query_uncached(sql, params)?;
-            self.query_cache.borrow_mut().insert(key, rows.clone());
-            return Ok(rows);
+            let mut cache = self.query_cache.borrow_mut();
+            match &mut *cache {
+                ConnectionQueryCache::Active { epoch: stored, entries } if *stored == epoch => {
+                    entries.insert(key, rows.clone());
+                }
+                _ => {
+                    let mut entries = HashMap::new();
+                    entries.insert(key, rows.clone());
+                    *cache = ConnectionQueryCache::Active { epoch, entries };
+                }
+            }
+            return Ok((rows, false));
         }
-        LAST_QUERY_CACHED.set(false);
-        if !is_cacheable_select(sql) {
+
+        if !cacheable_sql || state == ScopeState::Inactive {
             self.clear_query_cache();
         }
-        self.query_uncached(sql, params)
+        Ok((self.query_uncached(sql, params)?, false))
     }
 
     fn query_uncached(&self, sql: &str, params: &[Value]) -> Result<Vec<Row>> {
@@ -617,21 +717,21 @@ impl Connection {
 
     /// The first column of the first row, such as a `COUNT(*)`.
     pub fn query_row<T: FromValue>(&self, sql: &str, params: &[Value]) -> Result<T> {
-        self.query(sql, params)?.first().ok_or_else(|| Error::Database(format!("query returned no rows: {sql}")))?.get_index(0)
+        self.query_row_with_status(sql, params).map(|(value, _)| value)
+    }
+
+    /// Like [`query_row`](Self::query_row), also returning whether the row came from the query cache.
+    pub(crate) fn query_row_with_status<T: FromValue>(&self, sql: &str, params: &[Value]) -> Result<(T, bool)> {
+        let (rows, cached) = self.query_with_status(sql, params)?;
+        let value = rows.first().ok_or_else(|| Error::Database(format!("query returned no rows: {sql}")))?.get_index(0)?;
+        Ok((value, cached))
     }
 
     // -- Transactions ------------------------------------------------------
 
     /// Opens a transaction, or a savepoint inside the current one.
     pub fn begin(&self) -> Result<()> {
-        let depth = self.depth.get();
-        let sql = if depth == 0 && self.dialect() == Dialect::Postgres { "BEGIN".to_string() } else { format!("SAVEPOINT nails_{depth}") };
-        self.execute_batch(&sql)?;
-        if depth == 0 {
-            self.immediate_root.set(false);
-        }
-        self.depth.set(depth + 1);
-        Ok(())
+        self.begin_with(false)
     }
 
     /// Opens a write-intent transaction: `BEGIN IMMEDIATE` at depth 0 on SQLite
@@ -639,37 +739,65 @@ impl Connection {
     /// avoiding `SQLITE_BUSY_SNAPSHOT` on read-then-write sequences), or normal
     /// `begin()` when nested or on Postgres.
     pub fn begin_immediate(&self) -> Result<()> {
-        let depth = self.depth.get();
-        if depth == 0 && self.dialect() == Dialect::Sqlite {
-            self.execute_batch("BEGIN IMMEDIATE")?;
-            self.immediate_root.set(true);
-            self.depth.set(1);
-            return Ok(());
+        self.begin_with(true)
+    }
+
+    fn begin_with(&self, immediate: bool) -> Result<()> {
+        match self.tx.get() {
+            TxState::Idle => {
+                let (sql, root) = match (self.dialect(), immediate) {
+                    (Dialect::Postgres, _) => ("BEGIN", RootTx::Transaction),
+                    (Dialect::Sqlite, true) => ("BEGIN IMMEDIATE", RootTx::Transaction),
+                    (Dialect::Sqlite, false) => ("SAVEPOINT nails_0", RootTx::Savepoint),
+                };
+                self.execute_batch(sql)?;
+                self.tx.set(TxState::Open { root, depth: NonZeroUsize::MIN });
+                Ok(())
+            }
+            TxState::Open { root, depth } => {
+                let sql = format!("SAVEPOINT nails_{}", depth.get());
+                self.execute_batch(&sql)?;
+                self.tx.set(TxState::Open { root, depth: depth.checked_add(1).expect("transaction depth overflow") });
+                Ok(())
+            }
         }
-        self.begin()
     }
 
     /// Commits the innermost open transaction.
     pub fn commit(&self) -> Result<()> {
-        let depth = self.depth.get().checked_sub(1).ok_or_else(|| Error::Other("commit without an open transaction".into()))?;
-        let use_root_tx = depth == 0 && (self.dialect() == Dialect::Postgres || self.immediate_root.get());
-        self.depth.set(depth);
-        if depth == 0 {
-            self.immediate_root.set(false);
-        }
-        let sql = if use_root_tx { "COMMIT".to_string() } else { format!("RELEASE SAVEPOINT nails_{depth}") };
-        self.execute_batch(&sql)
+        self.finish_tx(true)
     }
 
     /// Rolls back the innermost open transaction.
     pub fn rollback(&self) -> Result<()> {
-        let depth = self.depth.get().checked_sub(1).ok_or_else(|| Error::Other("rollback without an open transaction".into()))?;
-        let use_root_tx = depth == 0 && (self.dialect() == Dialect::Postgres || self.immediate_root.get());
-        self.depth.set(depth);
-        if depth == 0 {
-            self.immediate_root.set(false);
-        }
-        let sql = if use_root_tx { "ROLLBACK".to_string() } else { format!("ROLLBACK TO SAVEPOINT nails_{depth}; RELEASE SAVEPOINT nails_{depth}") };
+        self.finish_tx(false)
+    }
+
+    fn finish_tx(&self, commit: bool) -> Result<()> {
+        let TxState::Open { root, depth } = self.tx.get() else {
+            return Err(Error::Other(format!("{} without an open transaction", if commit { "commit" } else { "rollback" })));
+        };
+        let next_depth = depth.get() - 1;
+        let (next_state, sql) = match NonZeroUsize::new(next_depth) {
+            None => {
+                let sql = match (root, commit) {
+                    (RootTx::Transaction, true) => "COMMIT".to_string(),
+                    (RootTx::Transaction, false) => "ROLLBACK".to_string(),
+                    (RootTx::Savepoint, true) => "RELEASE SAVEPOINT nails_0".to_string(),
+                    (RootTx::Savepoint, false) => "ROLLBACK TO SAVEPOINT nails_0; RELEASE SAVEPOINT nails_0".to_string(),
+                };
+                (TxState::Idle, sql)
+            }
+            Some(remaining) => {
+                let sql = if commit {
+                    format!("RELEASE SAVEPOINT nails_{next_depth}")
+                } else {
+                    format!("ROLLBACK TO SAVEPOINT nails_{next_depth}; RELEASE SAVEPOINT nails_{next_depth}")
+                };
+                (TxState::Open { root, depth: remaining }, sql)
+            }
+        };
+        self.tx.set(next_state);
         self.execute_batch(&sql)
     }
 
@@ -695,7 +823,10 @@ impl Connection {
 
     /// How many transactions are open on this connection.
     pub fn transaction_depth(&self) -> usize {
-        self.depth.get()
+        match self.tx.get() {
+            TxState::Idle => 0,
+            TxState::Open { depth, .. } => depth.get(),
+        }
     }
 
     // -- Schema ------------------------------------------------------------

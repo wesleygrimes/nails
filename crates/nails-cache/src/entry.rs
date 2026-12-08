@@ -21,35 +21,38 @@ const PG_ADVISORY_LOCK_NS: i32 = 0x5343_4143;
 
 /// Lazy, thread-safe resolver for [`ValueEncryptor`] (`SolidCache::Entry::Encryption`).
 #[derive(Clone, Debug)]
-pub struct LazyEncryptor {
-    enabled: bool,
-    explicit: Option<[u8; 32]>,
-    cached: Arc<OnceLock<ValueEncryptor>>,
+pub enum LazyEncryptor {
+    Disabled,
+    Ready(ValueEncryptor),
+    Deferred(Arc<OnceLock<ValueEncryptor>>),
 }
 
 impl LazyEncryptor {
     pub fn new(enabled: bool, explicit: Option<[u8; 32]>) -> Self {
-        let cached = Arc::new(OnceLock::new());
-        if let Some(key) = explicit {
-            let _ = cached.set(ValueEncryptor::new(key));
+        match explicit {
+            Some(key) => Self::Ready(ValueEncryptor::new(key)),
+            None if enabled => Self::Deferred(Arc::new(OnceLock::new())),
+            None => Self::Disabled,
         }
-        Self { enabled: enabled || explicit.is_some(), explicit, cached }
     }
 
     pub fn is_enabled(&self) -> bool {
-        self.enabled
+        !matches!(self, Self::Disabled)
     }
 
     pub fn get(&self) -> Result<Option<&ValueEncryptor>> {
-        if !self.enabled {
-            return Ok(None);
+        match self {
+            Self::Disabled => Ok(None),
+            Self::Ready(enc) => Ok(Some(enc)),
+            Self::Deferred(cell) => {
+                if let Some(enc) = cell.get() {
+                    return Ok(Some(enc));
+                }
+                let enc = ValueEncryptor::resolve(None)?;
+                let _ = cell.set(enc);
+                Ok(cell.get())
+            }
         }
-        if let Some(enc) = self.cached.get() {
-            return Ok(Some(enc));
-        }
-        let enc = ValueEncryptor::resolve(self.explicit)?;
-        let _ = self.cached.set(enc);
-        Ok(self.cached.get())
     }
 }
 

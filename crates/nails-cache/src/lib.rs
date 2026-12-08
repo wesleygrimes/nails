@@ -69,7 +69,8 @@ pub mod prelude {
     #[cfg(feature = "redis")]
     pub use crate::RedisCacheStore;
     pub use crate::{
-        ClearWith, ExpiryJob, ExpiryMethod, MaglevHash, MemCacheConfig, MemCacheStore, RedisCacheConfig, SolidCacheConfig, SolidCacheStats, SolidCacheStore,
+        CacheAdapter, ClearWith, ExpiryJob, ExpiryMethod, MaglevHash, MemCacheConfig, MemCacheStore, RedisCacheConfig, SolidCacheConfig, SolidCacheStats,
+        SolidCacheStore,
     };
 }
 
@@ -95,37 +96,90 @@ pub fn active_config() -> SolidCacheConfig {
     active_backend().and_then(|b| b.as_any().downcast_ref::<SolidCacheBackend>().map(SolidCacheBackend::active_config)).unwrap_or_default()
 }
 
+/// Cache store adapter selected by `config/cache.yml` or default environment rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheAdapter {
+    SolidCache,
+    Redis,
+    Memcache,
+    Memory,
+    File,
+    Null,
+}
+
+impl CacheAdapter {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw {
+            "solid_cache" | "solid_cache_store" => Ok(Self::SolidCache),
+            "redis" | "redis_cache_store" => Ok(Self::Redis),
+            "memcache" | "mem_cache_store" | "memcached" => Ok(Self::Memcache),
+            "memory_store" | "memory" => Ok(Self::Memory),
+            "file_store" | "file" => Ok(Self::File),
+            "null_store" | "null" => Ok(Self::Null),
+            other => Err(Error::Cache(CacheError::Configuration(format!(
+                "Could not load the '{other}' cache store from config/cache.yml (expected solid_cache, redis, memcache, memory_store, null_store, or file_store)"
+            )))),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SolidCache => "solid_cache",
+            Self::Redis => "redis",
+            Self::Memcache => "memcache",
+            Self::Memory => "memory_store",
+            Self::File => "file_store",
+            Self::Null => "null_store",
+        }
+    }
+}
+
+enum BackendState {
+    Unresolved(SolidCacheConfig),
+    Resolved { adapter: CacheAdapter, config: SolidCacheConfig, store: Store },
+}
+
 /// [`CacheBackend`] wiring `config/cache.yml`, `solid_cache_entries` schema
 /// preparation, `SolidCache::ExpiryJob` registration, and `nails cache:*` CLI
 /// commands into [`nails::Application`].
 pub struct SolidCacheBackend {
     base_config: SolidCacheConfig,
-    resolved_config: RwLock<SolidCacheConfig>,
-    resolved_adapter: RwLock<String>,
-    resolved_store: RwLock<Option<Store>>,
+    state: RwLock<BackendState>,
 }
 
 impl SolidCacheBackend {
     pub fn new(config: SolidCacheConfig) -> Self {
         let normalized = config.normalized();
-        Self {
-            base_config: normalized.clone(),
-            resolved_config: RwLock::new(normalized),
-            resolved_adapter: RwLock::new("solid_cache".into()),
-            resolved_store: RwLock::new(None),
-        }
+        Self { base_config: normalized.clone(), state: RwLock::new(BackendState::Unresolved(normalized)) }
     }
 
     pub fn active_config(&self) -> SolidCacheConfig {
-        self.resolved_config.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        match &*self.state.read().unwrap_or_else(std::sync::PoisonError::into_inner) {
+            BackendState::Unresolved(cfg) | BackendState::Resolved { config: cfg, .. } => cfg.clone(),
+        }
+    }
+
+    pub fn adapter(&self) -> CacheAdapter {
+        match &*self.state.read().unwrap_or_else(std::sync::PoisonError::into_inner) {
+            BackendState::Unresolved(_) => CacheAdapter::SolidCache,
+            BackendState::Resolved { adapter, .. } => *adapter,
+        }
     }
 
     pub fn active_adapter(&self) -> String {
-        self.resolved_adapter.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        self.adapter().as_str().to_string()
     }
 
-    fn resolved_store(&self) -> Option<Store> {
-        self.resolved_store.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    fn snapshot(&self) -> (CacheAdapter, SolidCacheConfig, Option<Store>) {
+        match &*self.state.read().unwrap_or_else(std::sync::PoisonError::into_inner) {
+            BackendState::Unresolved(cfg) => (CacheAdapter::SolidCache, cfg.clone(), None),
+            BackendState::Resolved { adapter, config, store } => (*adapter, config.clone(), Some(store.clone())),
+        }
+    }
+
+    fn set_resolved(&self, adapter: CacheAdapter, config: SolidCacheConfig, store: Store) -> Store {
+        *self.state.write().unwrap_or_else(std::sync::PoisonError::into_inner) = BackendState::Resolved { adapter, config, store: store.clone() };
+        store
     }
 }
 
@@ -139,18 +193,17 @@ impl CacheBackend for SolidCacheBackend {
     }
 
     fn prepare_schema(&self) -> Result<()> {
-        let adapter = self.active_adapter();
-        if adapter != "solid_cache" && adapter != "solid_cache_store" {
+        let (adapter, cfg, _) = self.snapshot();
+        if adapter != CacheAdapter::SolidCache {
             return Ok(());
         }
-        let cfg = self.active_config();
         let connections = Connections::from_config(&cfg.connections, cfg.shards.as_deref())?;
         connections.ensure_tables()
     }
 
     fn resolve_store(&self, root: &Path, env: &str, for_test: bool) -> Result<Option<Store>> {
         if let Some(env_cfg) = CacheEnvConfig::load_file_with_base(root, env, self.base_config.clone())? {
-            *self.resolved_config.write().unwrap_or_else(std::sync::PoisonError::into_inner) = env_cfg.solid_cache.clone();
+            let solid_cfg = env_cfg.solid_cache.clone();
 
             // `nails dev:cache` toggles `tmp/caching-dev.txt` in development (matching
             // Rails' `bin/rails dev:cache`): without the marker file, use `NullStore`.
@@ -160,16 +213,13 @@ impl CacheBackend for SolidCacheBackend {
                     opts.max_key_size = Some(nails::cache::MAX_KEY_SIZE);
                 }
                 let store = NullStore::with_options(opts).into_store();
-                *self.resolved_adapter.write().unwrap_or_else(std::sync::PoisonError::into_inner) = "null_store".into();
-                *self.resolved_store.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(store.clone());
-                return Ok(Some(store));
+                return Ok(Some(self.set_resolved(CacheAdapter::Null, solid_cfg, store)));
             }
 
-            self.resolved_adapter.write().unwrap_or_else(std::sync::PoisonError::into_inner).clone_from(&env_cfg.adapter);
-
-            let store = match env_cfg.adapter.as_str() {
-                "solid_cache" | "solid_cache_store" => SolidCacheStore::new(env_cfg.solid_cache)?.into_store(),
-                "redis" | "redis_cache_store" => {
+            let adapter = CacheAdapter::parse(&env_cfg.adapter)?;
+            let store = match adapter {
+                CacheAdapter::SolidCache => SolidCacheStore::new(env_cfg.solid_cache)?.into_store(),
+                CacheAdapter::Redis => {
                     #[cfg(feature = "redis")]
                     {
                         RedisCacheStore::new(env_cfg.redis)?.into_store()
@@ -181,8 +231,8 @@ impl CacheBackend for SolidCacheBackend {
                         )));
                     }
                 }
-                "memcache" | "mem_cache_store" | "memcached" => MemCacheStore::new(env_cfg.memcache)?.into_store(),
-                "memory_store" | "memory" => {
+                CacheAdapter::Memcache => MemCacheStore::new(env_cfg.memcache)?.into_store(),
+                CacheAdapter::Memory => {
                     let mut opts = env_cfg.solid_cache.store_options;
                     opts.compress = false;
                     if opts.max_key_size.is_none() {
@@ -192,14 +242,14 @@ impl CacheBackend for SolidCacheBackend {
                     let prune_time = env_cfg.max_prune_time.unwrap_or(nails::cache::DEFAULT_MAX_PRUNE_TIME);
                     MemoryStore::with_options(opts, size, prune_time).into_store()
                 }
-                "null_store" | "null" => {
+                CacheAdapter::Null => {
                     let mut opts = env_cfg.solid_cache.store_options;
                     if opts.max_key_size.is_none() {
                         opts.max_key_size = Some(nails::cache::MAX_KEY_SIZE);
                     }
                     NullStore::with_options(opts).into_store()
                 }
-                "file_store" | "file" => {
+                CacheAdapter::File => {
                     let mut opts = env_cfg.solid_cache.store_options;
                     if opts.max_key_size.is_none() {
                         opts.max_key_size = Some(nails::cache::MAX_KEY_SIZE);
@@ -207,51 +257,34 @@ impl CacheBackend for SolidCacheBackend {
                     let path = env_cfg.file_path.map_or_else(|| root.join("tmp/cache"), PathBuf::from);
                     FileStore::with_options(path, opts).into_store()
                 }
-                other => {
-                    return Err(Error::Cache(CacheError::Configuration(format!(
-                        "Could not load the '{other}' cache store from config/cache.yml (expected solid_cache, redis, memcache, memory_store, null_store, or file_store)"
-                    ))));
-                }
             };
-            *self.resolved_store.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(store.clone());
-            return Ok(Some(store));
+            return Ok(Some(self.set_resolved(adapter, solid_cfg, store)));
         }
 
         if for_test {
             let store = NullStore::new().into_store();
-            *self.resolved_adapter.write().unwrap_or_else(std::sync::PoisonError::into_inner) = "null_store".into();
-            *self.resolved_store.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(store.clone());
-            return Ok(Some(store));
+            return Ok(Some(self.set_resolved(CacheAdapter::Null, self.base_config.clone(), store)));
         }
 
         let cfg = self.base_config.clone();
         let store = SolidCacheStore::new(cfg.clone())?.into_store();
-        *self.resolved_config.write().unwrap_or_else(std::sync::PoisonError::into_inner) = cfg;
-        *self.resolved_adapter.write().unwrap_or_else(std::sync::PoisonError::into_inner) = "solid_cache".into();
-        *self.resolved_store.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(store.clone());
-        Ok(Some(store))
+        Ok(Some(self.set_resolved(CacheAdapter::SolidCache, cfg, store)))
     }
 
     fn run_command(&self, command: &str, args: &[String], _root: &Path, _env: &str) -> Option<Result<()>> {
-        let adapter = self.active_adapter();
-        let cfg = self.active_config();
-        let store = self.resolved_store();
+        let (adapter, cfg, store) = self.snapshot();
         match command {
-            "cache:status" => Some(run_status(&adapter, &cfg, store.as_ref())),
-            "cache:clear" => Some(run_clear(&adapter, &cfg, store.as_ref())),
-            "cache:expire" => Some(run_expire(&adapter, &cfg, store.as_ref(), args)),
+            "cache:status" => Some(run_status(adapter, &cfg, store.as_ref())),
+            "cache:clear" => Some(run_clear(adapter, &cfg, store.as_ref())),
+            "cache:expire" => Some(run_expire(adapter, &cfg, store.as_ref(), args)),
             _ => None,
         }
     }
 }
 
-fn is_solid_adapter(adapter: &str) -> bool {
-    matches!(adapter, "solid_cache" | "solid_cache_store")
-}
-
-fn run_status(adapter: &str, cfg: &SolidCacheConfig, store: Option<&Store>) -> Result<()> {
+fn run_status(adapter: CacheAdapter, cfg: &SolidCacheConfig, store: Option<&Store>) -> Result<()> {
     match adapter {
-        "solid_cache" | "solid_cache_store" => {
+        CacheAdapter::SolidCache => {
             let stats = if let Some(solid) = store.and_then(|s| s.downcast_ref::<SolidCacheStore>()) {
                 solid.setup()?;
                 solid.stats()?
@@ -273,7 +306,7 @@ fn run_status(adapter: &str, cfg: &SolidCacheConfig, store: Option<&Store>) -> R
             println!("  expiry_method:        {:?}", cfg.expiry_method);
             Ok(())
         }
-        "redis" | "redis_cache_store" => {
+        CacheAdapter::Redis => {
             #[cfg(feature = "redis")]
             {
                 let rc = store
@@ -296,7 +329,7 @@ fn run_status(adapter: &str, cfg: &SolidCacheConfig, store: Option<&Store>) -> R
                 Err(Error::Cache(CacheError::NotSupported("cache:status for adapter 'redis' requires `features = [\"redis\"]` on nails-cache".into())))
             }
         }
-        "memcache" | "mem_cache_store" | "memcached" => {
+        CacheAdapter::Memcache => {
             let mc = store
                 .and_then(|s| s.downcast_ref::<MemCacheStore>())
                 .ok_or_else(|| Error::Cache(CacheError::Configuration("MemCacheStore is not initialized".into())))?;
@@ -312,13 +345,13 @@ fn run_status(adapter: &str, cfg: &SolidCacheConfig, store: Option<&Store>) -> R
             }
             Ok(())
         }
-        other => Err(Error::Cache(CacheError::NotSupported(format!("cache:status is not supported for adapter '{other}'")))),
+        other => Err(Error::Cache(CacheError::NotSupported(format!("cache:status is not supported for adapter '{}'", other.as_str())))),
     }
 }
 
-fn run_clear(adapter: &str, cfg: &SolidCacheConfig, store: Option<&Store>) -> Result<()> {
+fn run_clear(adapter: CacheAdapter, cfg: &SolidCacheConfig, store: Option<&Store>) -> Result<()> {
     match adapter {
-        "solid_cache" | "solid_cache_store" => {
+        CacheAdapter::SolidCache => {
             if let Some(s) = store {
                 s.clear()?;
             } else {
@@ -327,22 +360,25 @@ fn run_clear(adapter: &str, cfg: &SolidCacheConfig, store: Option<&Store>) -> Re
             println!("Cleared Solid Cache");
             Ok(())
         }
-        "redis" | "redis_cache_store" | "memcache" | "mem_cache_store" | "memcached" | "file_store" | "file" => {
-            let s = store.ok_or_else(|| Error::Cache(CacheError::Configuration(format!("cache store for adapter '{adapter}' is not initialized"))))?;
+        CacheAdapter::Redis | CacheAdapter::Memcache | CacheAdapter::File => {
+            let name = adapter.as_str();
+            let s = store.ok_or_else(|| Error::Cache(CacheError::Configuration(format!("cache store for adapter '{name}' is not initialized"))))?;
             s.clear()?;
-            println!("Cleared {adapter} cache");
+            println!("Cleared {name} cache");
             Ok(())
         }
-        "memory_store" | "memory" | "null_store" | "null" => {
-            Err(Error::Cache(CacheError::NotSupported(format!("cache:clear is not supported from the CLI for in-process adapter '{adapter}'"))))
+        CacheAdapter::Memory | CacheAdapter::Null => {
+            Err(Error::Cache(CacheError::NotSupported(format!("cache:clear is not supported from the CLI for in-process adapter '{}'", adapter.as_str()))))
         }
-        other => Err(Error::Cache(CacheError::NotSupported(format!("cache:clear is not supported for adapter '{other}'")))),
     }
 }
 
-fn run_expire(adapter: &str, cfg: &SolidCacheConfig, store: Option<&Store>, args: &[String]) -> Result<()> {
-    if !is_solid_adapter(adapter) {
-        return Err(Error::Cache(CacheError::NotSupported(format!("cache:expire is only supported for solid_cache (active adapter is '{adapter}')"))));
+fn run_expire(adapter: CacheAdapter, cfg: &SolidCacheConfig, store: Option<&Store>, args: &[String]) -> Result<()> {
+    if adapter != CacheAdapter::SolidCache {
+        return Err(Error::Cache(CacheError::NotSupported(format!(
+            "cache:expire is only supported for solid_cache (active adapter is '{}')",
+            adapter.as_str()
+        ))));
     }
     let batch_size = match args.get(1) {
         Some(raw) => Some(raw.parse::<usize>().map_err(|_| Error::Cache(CacheError::InvalidArgument(format!("invalid batch size {raw:?}"))))?),

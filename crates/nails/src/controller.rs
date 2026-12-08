@@ -303,17 +303,34 @@ pub struct Ctx {
     pub(crate) fragment_cache_keys: Vec<String>,
 }
 
+/// Cache visibility directive for [`CacheControl`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CacheVisibility {
+    #[default]
+    Private,
+    Public,
+}
+
 /// Options for [`Ctx::expires_in`] (`ActionController::ConditionalGet#expires_in`).
-#[allow(clippy::struct_excessive_bools)]
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CacheControl {
-    pub public: bool,
-    pub must_revalidate: bool,
-    pub immutable: bool,
-    pub no_store: bool,
-    pub stale_while_revalidate: Option<Duration>,
-    pub stale_if_error: Option<Duration>,
-    pub s_maxage: Option<Duration>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CacheControl {
+    /// Emits `Cache-Control: no-store` (mutually exclusive with `max-age` caching).
+    NoStore,
+    /// Emits `max-age=<duration>` with explicit visibility and revalidation directives.
+    Cacheable {
+        visibility: CacheVisibility,
+        must_revalidate: bool,
+        immutable: bool,
+        stale_while_revalidate: Option<Duration>,
+        stale_if_error: Option<Duration>,
+        s_maxage: Option<Duration>,
+    },
+}
+
+impl Default for CacheControl {
+    fn default() -> Self {
+        Self::private()
+    }
 }
 
 impl CacheControl {
@@ -322,64 +339,100 @@ impl CacheControl {
     }
 
     pub fn public() -> Self {
-        Self { public: true, ..Self::default() }
+        Self::Cacheable {
+            visibility: CacheVisibility::Public,
+            must_revalidate: false,
+            immutable: false,
+            stale_while_revalidate: None,
+            stale_if_error: None,
+            s_maxage: None,
+        }
     }
 
     pub fn private() -> Self {
-        Self { public: false, ..Self::default() }
+        Self::Cacheable {
+            visibility: CacheVisibility::Private,
+            must_revalidate: false,
+            immutable: false,
+            stale_while_revalidate: None,
+            stale_if_error: None,
+            s_maxage: None,
+        }
+    }
+
+    pub fn no_store(self, enabled: bool) -> Self {
+        if enabled {
+            Self::NoStore
+        } else {
+            match self {
+                Self::NoStore => Self::private(),
+                other @ Self::Cacheable { .. } => other,
+            }
+        }
     }
 
     pub fn must_revalidate(mut self, enabled: bool) -> Self {
-        self.must_revalidate = enabled;
+        if let Self::Cacheable { must_revalidate, .. } = &mut self {
+            *must_revalidate = enabled;
+        }
         self
     }
 
     pub fn immutable(mut self, enabled: bool) -> Self {
-        self.immutable = enabled;
-        self
-    }
-
-    pub fn no_store(mut self, enabled: bool) -> Self {
-        self.no_store = enabled;
+        if let Self::Cacheable { immutable, .. } = &mut self {
+            *immutable = enabled;
+        }
         self
     }
 
     pub fn stale_while_revalidate(mut self, duration: Duration) -> Self {
-        self.stale_while_revalidate = Some(duration);
+        if let Self::Cacheable { stale_while_revalidate, .. } = &mut self {
+            *stale_while_revalidate = Some(duration);
+        }
         self
     }
 
     pub fn stale_if_error(mut self, duration: Duration) -> Self {
-        self.stale_if_error = Some(duration);
+        if let Self::Cacheable { stale_if_error, .. } = &mut self {
+            *stale_if_error = Some(duration);
+        }
         self
     }
 
     pub fn s_maxage(mut self, duration: Duration) -> Self {
-        self.s_maxage = Some(duration);
+        if let Self::Cacheable { s_maxage, .. } = &mut self {
+            *s_maxage = Some(duration);
+        }
         self
     }
 
     fn header_value(&self, max_age: Duration) -> String {
-        if self.no_store {
-            return "no-store".to_string();
+        match self {
+            Self::NoStore => "no-store".to_string(),
+            Self::Cacheable { visibility, must_revalidate, immutable, stale_while_revalidate, stale_if_error, s_maxage } => {
+                let vis = match visibility {
+                    CacheVisibility::Public => "public",
+                    CacheVisibility::Private => "private",
+                };
+                let mut parts = vec![format!("max-age={}", max_age.as_secs()), vis.to_string()];
+                if let Some(s_maxage) = s_maxage {
+                    parts.push(format!("s-maxage={}", s_maxage.as_secs()));
+                }
+                if *must_revalidate {
+                    parts.push("must-revalidate".to_string());
+                }
+                if let Some(swr) = stale_while_revalidate {
+                    parts.push(format!("stale-while-revalidate={}", swr.as_secs()));
+                }
+                if let Some(sie) = stale_if_error {
+                    parts.push(format!("stale-if-error={}", sie.as_secs()));
+                }
+                if *immutable {
+                    parts.push("immutable".to_string());
+                }
+                parts.join(", ")
+            }
         }
-        let mut parts = vec![format!("max-age={}", max_age.as_secs()), if self.public { "public".to_string() } else { "private".to_string() }];
-        if let Some(s_maxage) = self.s_maxage {
-            parts.push(format!("s-maxage={}", s_maxage.as_secs()));
-        }
-        if self.must_revalidate {
-            parts.push("must-revalidate".to_string());
-        }
-        if let Some(swr) = self.stale_while_revalidate {
-            parts.push(format!("stale-while-revalidate={}", swr.as_secs()));
-        }
-        if let Some(sie) = self.stale_if_error {
-            parts.push(format!("stale-if-error={}", sie.as_secs()));
-        }
-        if self.immutable {
-            parts.push("immutable".to_string());
-        }
-        parts.join(", ")
     }
 }
 
