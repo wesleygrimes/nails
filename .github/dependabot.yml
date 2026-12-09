@@ -7,6 +7,9 @@ updates:
     schedule:
       interval: weekly
     groups:
+      # Axum and our WebSocket client must agree on a tungstenite version.
+      websocket:
+        patterns: ["axum", "tokio-tungstenite"]
       cargo:
         patterns: ["*"]
   - package-ecosystem: github-actions
