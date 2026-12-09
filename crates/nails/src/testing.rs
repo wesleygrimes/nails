@@ -719,9 +719,7 @@ impl IntegrationTest {
     }
 
     fn store_cookie(&mut self, set_cookie: &str) {
-        if let Some((name, value)) = set_cookie.split(';').next().and_then(|c| c.split_once('=')) {
-            self.cookies.insert(name.to_string(), value.to_string());
-        }
+        apply_set_cookie(&mut self.cookies, set_cookie);
     }
 
     fn cookie_jar(&self) -> crate::cookies::Cookies {
@@ -869,5 +867,30 @@ impl IntegrationTest {
         let body = self.body();
         let short: String = body.chars().take(600).collect();
         if short.len() < body.len() { format!("{short}...") } else { short }
+    }
+}
+
+fn apply_set_cookie(cookies: &mut BTreeMap<String, String>, set_cookie: &str) {
+    let mut parts = set_cookie.split(';');
+    if let Some((name, value)) = parts.next().and_then(|c| c.split_once('=')) {
+        if parts.any(|attr| attr.trim().eq_ignore_ascii_case("max-age=0")) {
+            cookies.remove(name);
+        } else {
+            cookies.insert(name.to_string(), value.to_string());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_cookie_removes_expired_cookie() {
+        let mut cookies = BTreeMap::new();
+        apply_set_cookie(&mut cookies, "session=abc; path=/; httponly");
+        assert_eq!(cookies.get("session").map(String::as_str), Some("abc"));
+        apply_set_cookie(&mut cookies, "session=; path=/; max-age=0; expires=Thu, 01 Jan 1970 00:00:00 GMT");
+        assert_eq!(cookies.get("session"), None);
     }
 }

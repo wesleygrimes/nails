@@ -241,13 +241,14 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
         let confirm: Option<String> = kwargs.get("confirm")?;
         let attrs = html_attrs(&kwargs, &["method", "confirm"])?;
         let method = method.unwrap_or_else(|| "post".into()).to_lowercase();
-        let override_field = if method == "post" { String::new() } else { hidden("_method", &method) };
+        let form_method = if method == "get" { "get" } else { "post" };
+        let override_field = if method == "post" || method == "get" { String::new() } else { hidden("_method", &method) };
+        let token = if method == "get" { String::new() } else { hidden("authenticity_token", &ViewRequest::from_state(state)?.token) };
         let confirm = confirm.map_or_default(|c| format!(" data-turbo-confirm=\"{}\"", h(&c)));
         Ok(safe(format!(
-            "<form class=\"button_to\" method=\"post\" action=\"{}\"{confirm}>{override_field}<button type=\"submit\"{attrs}>{}</button>{}</form>",
+            "<form class=\"button_to\" method=\"{form_method}\" action=\"{}\"{confirm}>{override_field}<button type=\"submit\"{attrs}>{}</button>{token}</form>",
             h_value(&url),
             h_value(&text),
-            hidden("authenticity_token", &ViewRequest::from_state(state)?.token)
         )))
     });
 
@@ -275,11 +276,9 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
         let method = method.to_lowercase();
         let override_field = if method == "post" || method == "get" { String::new() } else { hidden("_method", &method) };
         let form_method = if method == "get" { "get" } else { "post" };
+        let token = if method == "get" { String::new() } else { hidden("authenticity_token", &request.token) };
         let enctype = if multipart.unwrap_or(false) { "enctype=\"multipart/form-data\" " } else { "" };
-        Ok(safe(format!(
-            "<form {enctype}action=\"{url}\" accept-charset=\"UTF-8\" method=\"{form_method}\"{attrs}>{override_field}{}",
-            hidden("authenticity_token", &request.token)
-        )))
+        Ok(safe(format!("<form {enctype}action=\"{url}\" accept-charset=\"UTF-8\" method=\"{form_method}\"{attrs}>{override_field}{token}")))
     });
 
     env.add_function("end_form", |state: &State| -> std::result::Result<Value, TemplateError> {
@@ -294,7 +293,7 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
         let (scope, model) = guard.form.clone().ok_or_else(|| TemplateError::new(ErrorKind::InvalidOperation, "form field helper used outside form_with"))?;
         let raw = model.get_attr("__nails_raw").and_then(|raw| raw.get_attr(name)).unwrap_or(Value::UNDEFINED);
         let value = if raw.is_undefined() { model.get_attr(name).unwrap_or(Value::UNDEFINED) } else { raw };
-        let (input_name, id) = if scope.is_empty() { (name.to_string(), name.to_string()) } else { (format!("{scope}[{name}]"), format!("{scope}_{name}")) };
+        let (input_name, id) = if scope.is_empty() { (name.to_string(), h(name)) } else { (format!("{scope}[{name}]"), h(&format!("{scope}_{name}"))) };
         Ok((input_name, id, value))
     };
 
@@ -700,6 +699,21 @@ mod tests {
                 "{{ button_to(x, x, confirm=x) }}",
                 format!(
                     "<form class=\"button_to\" method=\"post\" action=\"{e}\" data-turbo-confirm=\"{e}\"><button type=\"submit\">{e}</button>{token}</form>"
+                ),
+            ),
+            (
+                "{{ button_to('Search', '/search', method='get') }}",
+                "<form class=\"button_to\" method=\"get\" action=\"/search\"><button type=\"submit\">Search</button></form>".to_string(),
+            ),
+            (
+                "{{ form_with(url='/search', method='get') }}{{ text_field('q') }}{{ end_form() }}",
+                "<form action=\"/search\" accept-charset=\"UTF-8\" method=\"get\"><input type=\"text\" name=\"q\" id=\"q\"></form>".to_string(),
+            ),
+            (
+                "{{ form_with(url='/posts', scope=x) }}{{ label(x, 'L') }}{{ text_field(x) }}{{ end_form() }}",
+                format!(
+                    "<form action=\"/posts\" accept-charset=\"UTF-8\" method=\"post\">{token}\
+                     <label for=\"{e}_{e}\">L</label><input type=\"text\" name=\"{e}[{e}]\" id=\"{e}_{e}\"></form>"
                 ),
             ),
             ("{{ content_for('t', x) }}{{ content_for('t') }}", e.to_string()),
