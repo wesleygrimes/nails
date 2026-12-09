@@ -194,7 +194,7 @@ pub fn delete_restriction(name: &str, one: bool, raise: bool) -> Error {
     Error::RecordInvalid(errors)
 }
 
-type Slot = (Box<dyn Any + Send + Sync>, serde_json::Value);
+type Slot = (Box<dyn Any + Send + Sync>, fn(&(dyn Any + Send + Sync)) -> serde_json::Value);
 
 /// Something `includes` can preload for a list of `O` records.
 pub trait Preload<O> {
@@ -315,7 +315,7 @@ impl<O: Model> Preload<O> for Polymorphic<O> {
 
     fn preload(&self, records: &[O]) -> Result<Vec<Slot>> {
         let pointers: Vec<(&str, i64)> = records.iter().map(self.pointer).collect();
-        let mut slots: Vec<Slot> = records.iter().map(|_| (Box::new(()) as Box<dyn Any + Send + Sync>, serde_json::Value::Null)).collect();
+        let mut slots: Vec<Slot> = records.iter().map(|_| empty_slot()).collect();
         for (type_name, load) in &self.targets {
             let keys: Vec<Option<i64>> = pointers.iter().map(|(t, id)| (t == type_name).then_some(*id)).collect();
             for (slot, loaded) in slots.iter_mut().zip(load(&keys)?) {
@@ -328,14 +328,20 @@ impl<O: Model> Preload<O> for Polymorphic<O> {
     }
 }
 
+fn slot_to_json<T: Serialize + 'static>(value: &(dyn Any + Send + Sync)) -> serde_json::Value {
+    value.downcast_ref::<T>().map_or(serde_json::Value::Null, to_json)
+}
+
+fn empty_slot() -> Slot {
+    (Box::new(()), |_| serde_json::Value::Null)
+}
+
 fn many_slot<T: Serialize + Send + Sync + 'static>(records: Vec<T>) -> Slot {
-    let json = to_json(&records);
-    (Box::new(records), json)
+    (Box::new(records), slot_to_json::<Vec<T>>)
 }
 
 fn one_slot<T: Serialize + Send + Sync + 'static>(record: Option<T>) -> Slot {
-    let json = to_json(&record);
-    (Box::new(record), json)
+    (Box::new(record), slot_to_json::<Option<T>>)
 }
 
 /// A record with preloaded associations. Derefs to the record, and serializes
@@ -386,8 +392,8 @@ impl<M: Serialize> Serialize for Loaded<M> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         let mut value = serde_json::to_value(&self.record).map_err(serde::ser::Error::custom)?;
         if let serde_json::Value::Object(map) = &mut value {
-            for (name, (_, json)) in &self.associations {
-                map.insert(name.to_string(), json.clone());
+            for (name, (slot, serialize_slot)) in &self.associations {
+                map.insert(name.to_string(), serialize_slot(slot.as_ref()));
             }
         }
         value.serialize(serializer)

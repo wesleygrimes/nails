@@ -602,8 +602,16 @@ impl Connection {
     pub fn without_foreign_keys<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         match self.dialect() {
             Dialect::Sqlite => {
+                struct Guard<'a>(&'a Connection);
+                impl Drop for Guard<'_> {
+                    fn drop(&mut self) {
+                        let _ = self.0.execute_batch("PRAGMA foreign_keys = ON");
+                    }
+                }
                 self.execute_batch("PRAGMA foreign_keys = OFF")?;
+                let guard = Guard(self);
                 let result = f();
+                std::mem::forget(guard);
                 self.execute_batch("PRAGMA foreign_keys = ON")?;
                 result
             }

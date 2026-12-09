@@ -482,6 +482,9 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks +
     /// `Post.update_counters(id, comments_count: 1)`: adds to each counter
     /// in one UPDATE, skipping validations, callbacks and `updated_at`.
     fn update_counters(id: i64, counters: &[(&str, i64)]) -> Result<usize> {
+        if counters.is_empty() {
+            return Ok(0);
+        }
         let mut sets = vec![];
         let mut binds = vec![];
         for (column, by) in counters {
@@ -1041,15 +1044,25 @@ impl<M: Model> Relation<M> {
     }
 
     pub fn where_eq(mut self, column: &str, value: impl ToValue) -> Self {
-        self.wheres.push(format!("{}.{} = ?", quote_ident(M::TABLE), quote_ident(column)));
-        self.binds.push((column.to_string(), value.to_value()));
+        match value.to_value() {
+            Value::Null => self.wheres.push(format!("{}.{} IS NULL", quote_ident(M::TABLE), quote_ident(column))),
+            val => {
+                self.wheres.push(format!("{}.{} = ?", quote_ident(M::TABLE), quote_ident(column)));
+                self.binds.push((column.to_string(), val));
+            }
+        }
         self
     }
 
     /// `Post.where.not(title: "Hello")`
     pub fn where_not(mut self, column: &str, value: impl ToValue) -> Self {
-        self.wheres.push(format!("NOT ({}.{} = ?)", quote_ident(M::TABLE), quote_ident(column)));
-        self.binds.push((column.to_string(), value.to_value()));
+        match value.to_value() {
+            Value::Null => self.wheres.push(format!("{}.{} IS NOT NULL", quote_ident(M::TABLE), quote_ident(column))),
+            val => {
+                self.wheres.push(format!("NOT ({}.{} = ?)", quote_ident(M::TABLE), quote_ident(column)));
+                self.binds.push((column.to_string(), val));
+            }
+        }
         self
     }
 
@@ -1358,6 +1371,9 @@ impl<M: Model> Relation<M> {
     /// validations, callbacks and `updated_at`. Returns the number of rows
     /// updated.
     pub fn update_all(self, updates: &[(&str, &dyn ToValue)]) -> Result<usize> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
         let mut sets = vec![];
         let mut binds = vec![];
         for (column, value) in updates {

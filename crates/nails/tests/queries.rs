@@ -417,4 +417,36 @@ fn associations_and_includes() {
     assert_eq!(forum("rails").topics_count, 0);
     Forum::reset_counters(rust.id, Forum::TOPICS).unwrap();
     assert_eq!(forum("rust").topics_count, 0);
+
+    // where_eq / where_not with None emit IS NULL / IS NOT NULL
+    let mut null_att = Attachment::default();
+    null_att.save().unwrap();
+    let mut typed_att = Attachment { attachable_type: Some("Post".into()), ..Default::default() };
+    typed_att.save().unwrap();
+    assert!(Attachment::where_eq("attachable_type", None::<String>).load().unwrap().iter().any(|a| a.id == null_att.id));
+    assert!(!Attachment::where_eq("attachable_type", None::<String>).load().unwrap().iter().any(|a| a.id == typed_att.id));
+    assert!(Attachment::where_not("attachable_type", None::<String>).load().unwrap().iter().any(|a| a.id == typed_att.id));
+    assert!(!Attachment::where_not("attachable_type", None::<String>).load().unwrap().iter().any(|a| a.id == null_att.id));
+
+    // empty update_all / update_counters are no-ops
+    assert_eq!(Forum::update_all(&[]).unwrap(), 0);
+    assert_eq!(Forum::update_counters(rust.id, &[]).unwrap(), 0);
+
+    // Loaded<M> serializes preloaded associations lazily so view metadata is preserved
+    let mut u = User { name: "Ada".into(), ..Default::default() };
+    u.save().unwrap();
+    let mut post = Post { user_id: u.id, title: "Hello".into(), ..Default::default() };
+    post.save().unwrap();
+    let mut comment = Comment { post_id: post.id, body: "Nice".into(), ..Default::default() };
+    comment.save().unwrap();
+    let loaded = Post::where_eq("id", post.id).includes(Post::COMMENTS).load_included().unwrap();
+    let view_val = minijinja::Value::from_serialize(&loaded[0]);
+    let first_comment = view_val.get_attr("comments").unwrap().get_item(&minijinja::Value::from(0)).unwrap();
+    assert_eq!(first_comment.get_attr("__nails_model").unwrap().as_str(), Some("comment"));
+
+    // without_foreign_keys restores PRAGMA foreign_keys = ON even on panic
+    let panicked = std::panic::catch_unwind(|| nails::record::with_connection(|c| c.without_foreign_keys(|| -> Result<()> { panic!("boom") })));
+    assert!(panicked.is_err());
+    let fk_enabled: i64 = nails::record::with_connection(|c| c.query_row("PRAGMA foreign_keys", &[])).unwrap();
+    assert_eq!(fk_enabled, 1);
 }

@@ -832,9 +832,9 @@ fn process(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
         params.wrap(&wrapper, &json_keys);
     }
 
+    let cookies = crate::cookies::Cookies::new(request.cookie_header().as_deref(), app.cookie_signing_key(), app.cookie_encryption_key());
     let mut session =
-        if app.api_only { Session::default() } else { Session::load(request.header("cookie"), &app.session_cookie_name(), &app.cookie_encryption_key()) };
-    let cookies = crate::cookies::Cookies::new(request.header("cookie"), app.cookie_signing_key(), app.cookie_encryption_key());
+        if app.api_only { Session::default() } else { Session::load_from_cookies(&cookies, &app.session_cookie_name(), &app.cookie_encryption_key()) };
     let flash_now: BTreeMap<String, String> = session.remove("_flash").and_then(|f| serde_json::from_str(&f).ok()).unwrap_or_default();
 
     let accepts = if format == "json" {
