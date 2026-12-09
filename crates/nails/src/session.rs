@@ -61,13 +61,19 @@ impl Session {
         }
     }
 
-    pub(crate) fn load(cookie_header: Option<&str>, name: &str, key: &[u8; 32]) -> Self {
-        let data = crate::cookies::parse(cookie_header)
-            .remove(name)
-            .and_then(|raw| crate::credentials::decrypt_256(&raw, key, crate::cookies::purpose(name).as_bytes()))
+    pub(crate) fn load_from_cookies(cookies: &crate::cookies::Cookies, name: &str, key: &[u8; 32]) -> Self {
+        let data = cookies
+            .get(name)
+            .and_then(|raw| crate::credentials::decrypt_256(raw, key, crate::cookies::purpose(name).as_bytes()))
             .and_then(|plain| serde_json::from_slice(&plain).ok())
             .unwrap_or_default();
         Self { data, changed: false }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn load(cookie_header: Option<&str>, name: &str, key: &[u8; 32]) -> Self {
+        let cookies = crate::cookies::Cookies::new(cookie_header, [0u8; 32], *key);
+        Self::load_from_cookies(&cookies, name, key)
     }
 
     pub(crate) fn to_cookie(&self, name: &str, key: &[u8; 32]) -> String {
