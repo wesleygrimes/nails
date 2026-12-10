@@ -1,0 +1,47 @@
+# Used by release-plz to update CHANGELOG.md and by GitHub releases for notes.
+
+[changelog]
+header = """
+# Changelog
+
+All notable changes to Nails are documented in this file.
+
+"""
+body = """
+{% if version %}\
+    ## [{{ version | trim_start_matches(pat="v") }}] - {{ timestamp | date(format="%Y-%m-%d") }}
+{% else %}\
+    ## [Unreleased]
+{% endif %}\
+{% for group, commits in commits | group_by(attribute="group") %}
+    ### {{ group | striptags | trim }}
+    {% for commit in commits %}
+        - {% if commit.scope %}**{{ commit.scope }}:** {% endif %}{{ commit.message | upper_first }}\
+    {% endfor %}
+{% endfor %}
+"""
+footer = ""
+trim = true
+
+[git]
+conventional_commits = true
+filter_unconventional = true
+split_commits = false
+commit_preprocessors = [
+    # Remove trailing whitespace so release notes stay clean.
+    { pattern = '\s+$', replace = "" },
+]
+commit_parsers = [
+    # Catch breaking changes before skipping build/chore/ci commits.
+    { message = "^[a-z]+(?:\\([^)]+\\))?!:", group = "<!-- 0 -->Breaking changes" },
+    { footer = "^BREAKING[ -]CHANGE:", group = "<!-- 0 -->Breaking changes" },
+    { message = "^feat", group = "<!-- 1 -->Features" },
+    { message = "^fix", group = "<!-- 2 -->Bug fixes" },
+    { message = "^perf", group = "<!-- 3 -->Performance" },
+    { message = "^docs", group = "<!-- 4 -->Documentation" },
+    { message = "^refactor", group = "<!-- 5 -->Refactoring" },
+    { message = "^(chore|ci|test|style|build|revert)", skip = true },
+]
+filter_commits = true
+topo_order = false
+sort_commits = "newest"
