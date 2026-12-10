@@ -237,7 +237,7 @@ fn empty_batch_finishes_immediately_and_sweeper_plus_cleanup_work() {
 
         // 2. sweep_stalled repairs a batch that crashed before setting enqueued_at.
         let now = nails::now();
-        let old = now - chrono::TimeDelta::minutes(10);
+        let old = now - jiff::SignedDuration::from_mins(10);
         let stalled_id: i64 = with_connection(|c| {
             c.query_row(
                 "INSERT INTO nails_job_batches (active_job_batch_id, description, metadata, created_at, updated_at)

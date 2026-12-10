@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use chrono::TimeDelta;
+use jiff::SignedDuration;
 use serde::{Deserialize, Serialize};
 
 use crate::batch;
@@ -82,7 +82,7 @@ impl Queue {
         let oldest: Option<DateTime> = with_connection(|c| {
             c.query_row(&format!("SELECT MIN(scheduled_at) FROM nails_jobs WHERE queue = ? AND {WHERE_READY}"), &[queue_name.to_value(), now.to_value()])
         })?;
-        Ok(oldest.map_or(0, |t| (now - t).num_seconds().max(0) as u64))
+        Ok(oldest.map_or(0, |t| t.duration_until(now).as_secs().max(0) as u64))
     }
 
     /// Cancels all ready (due, unblocked, unclaimed) jobs in `queue_name`, releasing
@@ -348,7 +348,7 @@ pub fn cancel_job(job_id: i64) -> Result<bool> {
 pub fn clear_finished_before(older_than: Duration, batch_size: usize) -> Result<usize> {
     ensure_table()?;
     let limit = batch_size.max(1) as i64;
-    let before = nails::now() - TimeDelta::from_std(older_than).unwrap_or_else(|_| TimeDelta::days(1));
+    let before = nails::now() - SignedDuration::try_from(older_than).unwrap_or_else(|_| SignedDuration::from_hours(24));
     let mut total = 0usize;
     loop {
         let deleted = with_connection(|c| {
@@ -369,7 +369,7 @@ pub fn clear_finished_before(older_than: Duration, batch_size: usize) -> Result<
 pub fn clear_failed_before(older_than: Duration, batch_size: usize) -> Result<usize> {
     ensure_table()?;
     let limit = batch_size.max(1) as i64;
-    let before = nails::now() - TimeDelta::from_std(older_than).unwrap_or_else(|_| TimeDelta::days(30));
+    let before = nails::now() - SignedDuration::try_from(older_than).unwrap_or_else(|_| SignedDuration::from_hours(30 * 24));
     let mut total = 0usize;
     loop {
         let deleted = with_connection(|c| {
@@ -612,7 +612,7 @@ pub fn queue_stats() -> Result<Vec<QueueStats>> {
         let failed: i64 = r.get_index(5)?;
         let finished: i64 = r.get_index(6)?;
         let oldest: Option<DateTime> = r.get_index(7)?;
-        let age = oldest.map_or(0, |t| (now - t).num_seconds().max(0) as u64);
+        let age = oldest.map_or(0, |t| t.duration_until(now).as_secs().max(0) as u64);
         let entry =
             map.entry(queue.clone()).or_insert_with(|| QueueStats { queue: queue.clone(), paused: paused.iter().any(|p| p == &queue), ..Default::default() });
         entry.ready = ready.max(0) as u64;
@@ -644,7 +644,7 @@ pub struct ProcessInfo {
 /// Lists registered supervisor/worker/scheduler processes with online status and busy job counts.
 pub fn list_processes(alive_threshold: Duration) -> Result<Vec<ProcessInfo>> {
     ensure_table()?;
-    let cutoff = nails::now() - TimeDelta::from_std(alive_threshold).unwrap_or_else(|_| TimeDelta::minutes(5));
+    let cutoff = nails::now() - SignedDuration::try_from(alive_threshold).unwrap_or_else(|_| SignedDuration::from_mins(5));
     let busy: BTreeMap<i64, u64> = with_connection(|c| {
         let rows = c.query(
             "SELECT process_id, COUNT(*) FROM nails_jobs WHERE process_id IS NOT NULL AND claimed_at IS NOT NULL AND finished_at IS NULL AND failed_at IS NULL GROUP BY process_id",
@@ -705,7 +705,7 @@ struct PrunedClaimRow {
 pub fn prune_dead_processes(alive_threshold: Duration) -> Result<usize> {
     ensure_table()?;
     let now = nails::now();
-    let cutoff = now - TimeDelta::from_std(alive_threshold).unwrap_or_else(|_| TimeDelta::minutes(5));
+    let cutoff = now - SignedDuration::try_from(alive_threshold).unwrap_or_else(|_| SignedDuration::from_mins(5));
     let (pruned, unblock_keys, affected_batches) = write_transaction(|| -> Result<(usize, Vec<String>, Vec<i64>)> {
         let dead_ids: Vec<i64> = with_connection(|c| {
             c.query("SELECT id FROM nails_job_processes WHERE last_heartbeat_at <= ?", &[cutoff.to_value()])?.iter().map(|r| r.get_index(0)).collect()

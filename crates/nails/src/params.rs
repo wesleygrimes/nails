@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-use chrono::{NaiveDate, NaiveDateTime};
+use crate::{Date, DateTime};
 use rust_decimal::Decimal;
 use serde::Serialize;
 
@@ -253,17 +253,19 @@ impl FromParam for bool {
     }
 }
 
-impl FromParam for NaiveDateTime {
+impl FromParam for DateTime {
     fn from_param(value: &str) -> Option<Self> {
-        ["%Y-%m-%dT%H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M:%S%.f"]
-            .iter()
-            .find_map(|fmt| NaiveDateTime::parse_from_str(value.trim(), fmt).ok())
+        let s = value.trim();
+        if !s.contains(':') {
+            return None;
+        }
+        s.parse().ok()
     }
 }
 
-impl FromParam for NaiveDate {
+impl FromParam for Date {
     fn from_param(value: &str) -> Option<Self> {
-        NaiveDate::parse_from_str(value.trim(), "%Y-%m-%d").ok()
+        value.trim().parse().ok()
     }
 }
 

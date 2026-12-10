@@ -13,8 +13,8 @@ keywords = ["rails", "generator", "scaffold", "cli", "nails"]
 categories = ["command-line-utilities", "web-programming"]
 
 [dependencies]
-chrono = "0.4.45"
 cruet = "1.0.0"
+jiff = "1"
 nails = { package = "nails-framework", version = "0.1.0", path = "../nails" }
 
 [dev-dependencies]

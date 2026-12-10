@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
-use chrono::TimeDelta;
+use jiff::SignedDuration;
 use serde::{Deserialize, Serialize};
 
 use crate::adapter::enqueue_batch_callback_envelope;
@@ -475,7 +475,7 @@ impl Batch {
         }
 
         // 3. Start batches that crashed before setting `enqueued_at`.
-        let cutoff = nails::now() - TimeDelta::from_std(stalled_for).unwrap_or_else(|_| TimeDelta::minutes(5));
+        let cutoff = nails::now() - SignedDuration::try_from(stalled_for).unwrap_or_else(|_| SignedDuration::from_mins(5));
         let unstarted: Vec<i64> = with_connection(|c| {
             c.query(
                 "SELECT id FROM nails_job_batches WHERE finished_at IS NULL AND enqueued_at IS NULL AND created_at < ? LIMIT ?",
@@ -497,7 +497,7 @@ impl Batch {
     pub fn clear_finished(older_than: Duration, batch_size: usize) -> Result<usize> {
         ensure_table()?;
         let limit = batch_size.max(1) as i64;
-        let before = nails::now() - TimeDelta::from_std(older_than).unwrap_or_else(|_| TimeDelta::days(1));
+        let before = nails::now() - SignedDuration::try_from(older_than).unwrap_or_else(|_| SignedDuration::from_hours(24));
         let mut total = 0usize;
         loop {
             let deleted = with_connection(|c| {

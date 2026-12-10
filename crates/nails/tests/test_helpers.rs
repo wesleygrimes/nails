@@ -6,7 +6,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use chrono::{NaiveDate, TimeDelta};
+use jiff::SignedDuration;
 use nails::Jobs;
 use nails::jobs::{Callback, TestAdapter};
 use nails::mailer::{MailDeliveryJob, Message};
@@ -15,8 +15,8 @@ use nails::record::with_connection;
 use nails::testing::*;
 use serde::{Deserialize, Serialize};
 
-fn at(day: u32) -> DateTime {
-    NaiveDate::from_ymd_opt(2030, 1, day).unwrap().and_hms_opt(12, 0, 0).unwrap()
+fn at(day: i8) -> DateTime {
+    jiff::civil::date(2030, 1, day).at(12, 0, 0, 0)
 }
 
 fn fails(block: impl FnOnce()) -> bool {
@@ -234,7 +234,7 @@ fn test_job_filter_helpers() {
 
     // assert_enqueued_jobs_with / assert_no_enqueued_jobs_with: only, except, queue, at.
     travel_to(at(10), || {
-        let later = at(10) + TimeDelta::hours(2);
+        let later = at(10) + SignedDuration::from_hours(2);
         assert_enqueued_jobs_with(1, JobFilter::new().only::<CleanupJob>(), || {
             CleanupJob { post_id: 10 }.perform_later().unwrap();
             UrgentJob { ticket_id: 20 }.perform_later().unwrap();
@@ -255,7 +255,7 @@ fn test_job_filter_helpers() {
             CleanupJob { post_id: 14 }.perform_later().unwrap();
             UrgentJob { ticket_id: 24 }.perform_later().unwrap();
         });
-        assert_no_enqueued_jobs_with(JobFilter::new().at(at(10) + TimeDelta::hours(1)), || {
+        assert_no_enqueued_jobs_with(JobFilter::new().at(at(10) + SignedDuration::from_hours(1)), || {
             CleanupJob { post_id: 15 }.set().wait_until(later).perform_later().unwrap();
         });
         assert_enqueued_jobs_with(1, JobFilter::new().at(later), || {
@@ -291,11 +291,11 @@ fn test_job_filter_helpers() {
         assert_eq!(enqueued_jobs(), 3);
 
         // Cutoff at +1h runs post_id=1 (due now) and post_id=4 (due at +1h), leaving post_id=5 (+2h).
-        assert_eq!(perform_enqueued_jobs_with(JobFilter::new().at(at(10) + TimeDelta::hours(1))), 2);
+        assert_eq!(perform_enqueued_jobs_with(JobFilter::new().at(at(10) + SignedDuration::from_hours(1))), 2);
         assert_eq!(enqueued_jobs(), 1);
 
         // Cutoff at +2h runs the last scheduled job.
-        assert_eq!(perform_enqueued_jobs_with(JobFilter::new().at(at(10) + TimeDelta::hours(2))), 1);
+        assert_eq!(perform_enqueued_jobs_with(JobFilter::new().at(at(10) + SignedDuration::from_hours(2))), 1);
         assert_eq!(enqueued_jobs(), 0);
     });
 
@@ -312,7 +312,7 @@ fn test_job_filter_helpers() {
         // Pre-existing UrgentJob (999) + non-matching CleanupJob (100) still queued.
         assert_eq!(enqueued_jobs(), 2);
 
-        let future = at(10) + TimeDelta::minutes(30);
+        let future = at(10) + SignedDuration::from_mins(30);
         assert_performed_jobs_with(1, JobFilter::new().only::<CleanupJob>().at(future), || {
             CleanupJob { post_id: 102 }.set().wait_until(future).perform_later().unwrap();
             CleanupJob { post_id: 103 }.set().wait(Duration::from_secs(7200)).perform_later().unwrap();
@@ -342,7 +342,7 @@ fn test_assert_performed_with_and_envelope_with() {
 
     // assert_enqueued_envelope_with inspects both JobEnvelope fields and typed job args.
     travel_to(at(12), || {
-        let scheduled = at(12) + TimeDelta::minutes(15);
+        let scheduled = at(12) + SignedDuration::from_mins(15);
         assert_enqueued_envelope_with(
             |env, job: &CleanupJob| {
                 job.post_id == 77

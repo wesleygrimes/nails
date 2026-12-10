@@ -8,7 +8,6 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use chrono::DateTime;
 use minijinja::Value;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Serialize;
@@ -486,17 +485,17 @@ impl Ctx {
     pub fn fresh_when(&mut self, etag: Option<&str>, last_modified: Option<crate::DateTime>) -> Option<Response> {
         let etag = etag.map(weak_etag);
         let if_none_match = self.request.header("if-none-match");
-        let if_modified_since = self.request.header("if-modified-since").and_then(|v| DateTime::parse_from_rfc2822(v).ok());
+        let if_modified_since = self.request.header("if-modified-since").and_then(|v| jiff::fmt::rfc2822::parse(v).ok());
         // RFC 9110 §13.1.3: If-None-Match takes precedence over If-Modified-Since.
         let fresh = self.request.is_get()
             && if let Some(validators) = if_none_match {
                 etag.as_deref().is_some_and(|etag| validators.split(',').map(str::trim).any(|v| v == etag || v == "*"))
             } else if let Some(since) = if_modified_since {
-                last_modified.is_some_and(|t| t.and_utc().timestamp() <= since.timestamp())
+                last_modified.is_some_and(|t| jiff::tz::Offset::UTC.to_timestamp(t).is_ok_and(|ts| ts.as_second() <= since.timestamp().as_second()))
             } else {
                 false
             };
-        let last_modified = last_modified.map(|t| t.format("%a, %d %b %Y %H:%M:%S GMT").to_string());
+        let last_modified = last_modified.map(|t| t.strftime("%a, %d %b %Y %H:%M:%S GMT").to_string());
         self.validators = etag.map(|v| ("etag".to_string(), v)).into_iter().chain(last_modified.map(|v| ("last-modified".to_string(), v))).collect();
         fresh.then(|| head(304))
     }

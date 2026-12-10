@@ -7,7 +7,7 @@
 
 use std::rc::Rc;
 
-use chrono::{NaiveDate, NaiveDateTime};
+use jiff::civil::{Date, DateTime};
 use rust_decimal::Decimal;
 
 use crate::error::{Error, Result};
@@ -29,8 +29,8 @@ pub enum Value {
     Text(String),
     Blob(Vec<u8>),
     Bool(bool),
-    DateTime(NaiveDateTime),
-    Date(NaiveDate),
+    DateTime(DateTime),
+    Date(Date),
 }
 
 /// Anything that can be bound as a query parameter: `where_("id = ?", &[&id])`.
@@ -177,7 +177,7 @@ impl FromValue for String {
             Value::Decimal(d) => Ok(d.to_string()),
             Value::Bool(b) => Ok(b.to_string()),
             Value::DateTime(t) => Ok(format_datetime(t)),
-            Value::Date(d) => Ok(d.format("%F").to_string()),
+            Value::Date(d) => Ok(d.to_string()),
             other => Err(format!("expected text, got {other:?}")),
         }
     }
@@ -213,45 +213,45 @@ pub(crate) fn quote_ident(name: &str) -> String {
 
 /// How timestamps are written as text (SQLite): what rusqlite used, so
 /// existing databases and string comparisons keep working.
-pub(crate) fn format_datetime(t: &NaiveDateTime) -> String {
-    t.format("%F %T%.f").to_string()
+pub(crate) fn format_datetime(t: &DateTime) -> String {
+    t.strftime("%F %T%.f").to_string()
 }
 
-impl ToValue for NaiveDateTime {
+impl ToValue for DateTime {
     fn to_value(&self) -> Value {
         Value::DateTime(*self)
     }
 }
 
-impl FromValue for NaiveDateTime {
+impl FromValue for DateTime {
     fn from_value(value: &Value) -> std::result::Result<Self, String> {
         match value {
             Value::DateTime(t) => Ok(*t),
-            Value::Date(d) => Ok(d.and_hms_opt(0, 0, 0).expect("midnight")),
+            Value::Date(d) => Ok(d.at(0, 0, 0, 0)),
             Value::Text(s) => {
                 let s = s.trim().trim_end_matches('Z');
-                ["%F %T%.f", "%FT%T%.f", "%F %R", "%FT%R"]
-                    .iter()
-                    .find_map(|f| NaiveDateTime::parse_from_str(s, f).ok())
-                    .ok_or_else(|| format!("invalid timestamp {s:?}"))
+                s.parse::<DateTime>().ok().filter(|_| s.contains(':')).ok_or_else(|| format!("invalid timestamp {s:?}"))
             }
             other => Err(format!("expected a timestamp, got {other:?}")),
         }
     }
 }
 
-impl ToValue for NaiveDate {
+impl ToValue for Date {
     fn to_value(&self) -> Value {
         Value::Date(*self)
     }
 }
 
-impl FromValue for NaiveDate {
+impl FromValue for Date {
     fn from_value(value: &Value) -> std::result::Result<Self, String> {
         match value {
             Value::Date(d) => Ok(*d),
             Value::DateTime(t) => Ok(t.date()),
-            Value::Text(s) => NaiveDate::parse_from_str(s.trim().get(..10).unwrap_or(s), "%F").map_err(|_| format!("invalid date {s:?}")),
+            Value::Text(s) => {
+                let trimmed = s.trim();
+                trimmed.get(..10).unwrap_or(trimmed).parse().map_err(|_| format!("invalid date {s:?}"))
+            }
             other => Err(format!("expected a date, got {other:?}")),
         }
     }
@@ -378,7 +378,7 @@ fn to_sqlite(value: &Value) -> rusqlite::types::Value {
         Value::Blob(b) => S::Blob(b.clone()),
         Value::Bool(b) => S::Integer(i64::from(*b)),
         Value::DateTime(t) => S::Text(format_datetime(t)),
-        Value::Date(d) => S::Text(d.format("%F").to_string()),
+        Value::Date(d) => S::Text(d.to_string()),
     }
 }
 
@@ -662,7 +662,7 @@ mod tests {
     fn round_trips_through_sqlite() {
         let c = Connection::open_sqlite(std::path::Path::new(":memory:")).unwrap();
         c.execute_batch("CREATE TABLE t (n integer, f float, s varchar, b boolean, at datetime(6), d date, bin blob, missing varchar)").unwrap();
-        let at = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap().and_hms_micro_opt(13, 4, 5, 123_456).unwrap();
+        let at = jiff::civil::date(2026, 12, 1).at(13, 4, 5, 123_456_000);
         let d = at.date();
         let params = [
             7i64.to_value(),
@@ -680,8 +680,8 @@ mod tests {
         assert_eq!(row.get::<f64>("f").unwrap(), 1.5);
         assert_eq!(row.get::<String>("s").unwrap(), "hi");
         assert!(row.get::<bool>("b").unwrap());
-        assert_eq!(row.get::<NaiveDateTime>("at").unwrap(), at);
-        assert_eq!(row.get::<NaiveDate>("d").unwrap(), d);
+        assert_eq!(row.get::<DateTime>("at").unwrap(), at);
+        assert_eq!(row.get::<Date>("d").unwrap(), d);
         assert_eq!(row.get::<Vec<u8>>("bin").unwrap(), [1, 2]);
         assert_eq!(row.get::<Option<String>>("missing").unwrap(), None);
         assert!(row.get::<i64>("nope").is_err());

@@ -177,9 +177,9 @@ impl Field {
             "integer" => "1".into(),
             "float" | "decimal" => "9.99".into(),
             "boolean" => "false".into(),
-            "date" => chrono::Utc::now().format("%Y-%m-%d").to_string(),
+            "date" => jiff::Timestamp::now().strftime("%Y-%m-%d").to_string(),
             // Whole minutes, so system tests can enter it in a datetime-local input.
-            "datetime" | "timestamp" => chrono::Utc::now().format("%Y-%m-%d %H:%M:00").to_string(),
+            "datetime" | "timestamp" => jiff::Timestamp::now().strftime("%Y-%m-%d %H:%M:00").to_string(),
             _ => "MyString".into(),
         };
         format!("  {}: {value}\n", self.name)
@@ -203,7 +203,7 @@ impl Field {
             return format!("    if {record}.{} {{\n        t.check({label:?});\n    }}\n", self.column());
         }
         let value = match self.kind.as_str() {
-            "datetime" | "timestamp" => format!("{record}.{}.map(|v| v.format(\"%Y-%m-%dT%H:%M\").to_string()).unwrap_or_default()", self.column()),
+            "datetime" | "timestamp" => format!("{record}.{}.map(|v| v.strftime(\"%Y-%m-%dT%H:%M\").to_string()).unwrap_or_default()", self.column()),
             _ => self.test_param(record),
         };
         let value = value.strip_suffix(".clone()").unwrap_or(&value);
@@ -223,7 +223,7 @@ impl Field {
 }
 
 fn timestamp(root: &Path) -> String {
-    let mut ts: u64 = chrono::Utc::now().format("%Y%m%d%H%M%S").to_string().parse().unwrap();
+    let mut ts: u64 = jiff::Timestamp::now().strftime("%Y%m%d%H%M%S").to_string().parse().unwrap();
     // Two migrations generated in the same second still get distinct versions.
     let taken = |v: u64| {
         std::fs::read_dir(root.join("db/migrate")).into_iter().flatten().flatten().any(|e| e.file_name().to_string_lossy().starts_with(&v.to_string()))

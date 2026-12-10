@@ -5,7 +5,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
-use chrono::TimeDelta;
+use jiff::SignedDuration;
 
 use crate::DateTime;
 use crate::error::{Error, Result};
@@ -703,7 +703,7 @@ impl<'a> ExecContext<'a> {
             Err(panic) => return self.fail(Error::Other(panic_message(panic))),
         };
 
-        let wait_delta = TimeDelta::from_std(cfg.resume_wait).unwrap_or_else(|_| TimeDelta::seconds(5));
+        let wait_delta = SignedDuration::try_from(cfg.resume_wait).unwrap_or_else(|_| SignedDuration::from_secs(5));
         let scheduled_at = crate::now() + wait_delta;
         self.envelope.arguments = serialized_args;
         self.envelope.continuation = Some(self.ctx.continuation.state());
@@ -750,7 +750,7 @@ impl<'a> ExecContext<'a> {
         }
 
         let delay = retry.wait.compute(bucket_count);
-        let wait_delta = TimeDelta::from_std(delay).unwrap_or_else(|_| TimeDelta::seconds(3));
+        let wait_delta = SignedDuration::try_from(delay).unwrap_or_else(|_| SignedDuration::from_secs(3));
         let scheduled_at = crate::now() + wait_delta;
 
         // Restore both arguments and continuation from the same pre-execution snapshot.
@@ -853,7 +853,7 @@ fn run_job_callbacks<J: Job>(job: &mut J, ctx: &mut JobCtx) -> Result<Callback> 
 fn log_enqueued(adapter_name: &str, envelope: &JobEnvelope, log_arguments: bool) {
     let now = crate::now();
     let when = match envelope.scheduled_at {
-        Some(at) if at > now => format!(" at {}", at.format("%Y-%m-%d %H:%M:%S UTC")),
+        Some(at) if at > now => format!(" at {}", at.strftime("%Y-%m-%d %H:%M:%S UTC")),
         _ => String::new(),
     };
     let args = if log_arguments { format!(" with arguments: {}", preview(&envelope.job_class, &envelope.arguments.to_string())) } else { String::new() };
@@ -861,7 +861,7 @@ fn log_enqueued(adapter_name: &str, envelope: &JobEnvelope, log_arguments: bool)
 }
 
 fn log_perform_start(tag: &str, envelope: &JobEnvelope, adapter_name: &str, log_arguments: bool) {
-    let enqueued = envelope.enqueued_at.map_or_default(|t| format!(" enqueued at {}", t.format("%Y-%m-%dT%H:%M:%SZ")));
+    let enqueued = envelope.enqueued_at.map_or_default(|t| format!(" enqueued at {}", t.strftime("%Y-%m-%dT%H:%M:%SZ")));
     let args = if log_arguments { format!(" with arguments: {}", preview(&envelope.job_class, &envelope.arguments.to_string())) } else { String::new() };
     crate::log(format!("{tag} Performing {} (Job ID: {}) from {adapter_name}({}){enqueued}{args}", envelope.job_class, envelope.job_id, envelope.queue_name));
 }
