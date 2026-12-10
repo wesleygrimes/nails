@@ -40,8 +40,6 @@ changelog_include = [
 ]
 git_tag_enable = true
 git_tag_name = "v{{ version }}"
-git_release_enable = true
-git_release_name = "v{{ version }}"
-# Marks 0.y.0-alpha.N / -beta.N as GitHub pre-releases and 0.y.z as full releases.
-git_release_type = "auto"
-git_release_latest = true
+# GitHub releases (including pre-release detection and changelog notes) are
+# created by cargo-dist when this tag is pushed, with prebuilt binaries attached.
+git_release_enable = false
