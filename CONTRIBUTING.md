@@ -203,7 +203,8 @@ Rulesets on `main` enforce this:
 By contributing, you agree that your contributions are dual-licensed under
 the MIT and Apache 2.0 licenses, as described in the README.
 
-This project follows the [Code of Conduct](CODE_OF_CONDUCT.md).
+This project follows the [Code of Conduct](CODE_OF_CONDUCT.md). Maintainers
+cutting a release should follow [RELEASING.md](RELEASING.md).
 
 ## Contributor credit
 
