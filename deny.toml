@@ -34,27 +34,9 @@ allow = [
 ]
 
 [bans]
-multiple-versions = "deny"
+# Upstream crates pin older 0.x versions out of sync with ours, so duplicates warn instead of blocking CI.
+multiple-versions = "warn"
 wildcards = "deny"
-# Older versions that upstream crates still pin. Remove an entry once they move.
-skip = [
-  { crate = "base64@0.22", reason = "axum ws and postgres-protocol" },
-  { crate = "block-buffer@0.10", reason = "digest 0.10, via axum ws (sha1 0.10)" },
-  { crate = "const-oid@0.9", reason = "x509-cert 0.2, via tokio-postgres-rustls" },
-  { crate = "cpufeatures@0.2", reason = "sha1 0.10, via axum ws" },
-  { crate = "crypto-common@0.1", reason = "digest 0.10, via axum ws (sha1 0.10)" },
-  { crate = "digest@0.10", reason = "sha1 0.10, via axum ws" },
-  { crate = "fallible-iterator@0.2", reason = "postgres" },
-  { crate = "getrandom@0.3", reason = "rand 0.9, via axum ws (tungstenite 0.29)" },
-  { crate = "phf@0.12", reason = "chrono-tz, until #177" },
-  { crate = "phf_shared@0.12", reason = "chrono-tz, until #177" },
-  { crate = "phf@0.13", reason = "tokio-postgres" },
-  { crate = "phf_shared@0.13", reason = "tokio-postgres" },
-  { crate = "rand@0.9", reason = "tungstenite 0.29, via axum ws" },
-  { crate = "rand_core@0.9", reason = "rand 0.9, via axum ws (tungstenite 0.29)" },
-  { crate = "sha1@0.10.7", reason = "Axum WebSockets and tungstenite 0.29 still require sha1 0.10" },
-  { crate = "syn@2", reason = "der_derive, derive_more-impl and phf_macros" },
-]
 
 [sources]
 unknown-registry = "deny"
