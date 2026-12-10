@@ -33,6 +33,12 @@ body:
     validations:
       required: true
   - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Which crate is affected, if you know.
+      options: [nails, nails-cli, nails-macros, nails-queue, nails-cable, Not sure]
+  - type: dropdown
     id: database
     attributes:
       label: Database
@@ -41,4 +47,4 @@ body:
     id: platform
     attributes:
       label: OS and Rust version
-      placeholder: macOS 15, rustc 1.92
+      placeholder: macOS 15, rustc 1.100
