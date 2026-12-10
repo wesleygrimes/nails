@@ -36,7 +36,9 @@ have less information about local variables.
 Open an issue first if you propose a new or changed public API, a change to
 the shape of a generated app (such as its file layout), or a deliberate
 departure from Rails behavior. A small bug fix that restores clearly expected
-behavior can go straight to a pull request with a regression test.
+behavior can go straight to a pull request with a regression test. For a
+step-by-step contributor guide, see
+[How to add a Rails feature](docs/adding-a-rails-feature.md).
 
 ## Issues and labels
 
