@@ -414,7 +414,7 @@ pub fn tick_recurring_tasks(now: DateTime) -> Result<usize> {
     let tasks = list_recurring_tasks(None)?;
     let default_tz = crate::active_config().configured_time_zone().map(str::to_string);
     let mut enqueued = 0usize;
-    let probe = now - chrono::TimeDelta::seconds(1);
+    let probe = now - jiff::SignedDuration::from_secs(1);
     for task in &tasks {
         let schedule = match Schedule::parse(&task.schedule, default_tz.as_deref()) {
             Ok(s) => s,

@@ -9,7 +9,7 @@ pub const DEFAULT_JITTER: f64 = 0.15;
 pub const DEFAULT_RETRY_WAIT: Duration = Duration::from_secs(3);
 
 /// Cap computed retry delays at 30 days so `Attempts::Unlimited` + polynomial
-/// or exponential backoff can never overflow `i64` / `chrono::TimeDelta`.
+/// or exponential backoff can never overflow `i64` / `jiff::SignedDuration`.
 const MAX_RETRY_DELAY_SECS: f64 = 30.0 * 86_400.0;
 
 /// What to do when `Job::perform` returns an `Err`.

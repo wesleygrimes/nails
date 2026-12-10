@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use chrono::TimeDelta;
+use jiff::SignedDuration;
 use nails::db::ToValue;
 use nails::jobs::{
     Attempts, Backoff, Callback, EnqueueAfterCommit, EnqueueCtx, EnqueueResult, EnqueueStatus, InlineAdapter, Job, JobCtx, JobEnvelope, JobError, Jobs,
@@ -608,10 +608,10 @@ fn set_builder_dynamic_queue_priority_and_prefixes() {
             .unwrap();
         assert_eq!(j3.queue_name, "prod:mailers");
         assert_eq!(j3.priority, 0);
-        assert_eq!(j3.scheduled_at, Some(base_time + TimeDelta::seconds(60)));
+        assert_eq!(j3.scheduled_at, Some(base_time + SignedDuration::from_secs(60)));
 
         // .set().wait_until()
-        let target = base_time + TimeDelta::seconds(3600);
+        let target = base_time + SignedDuration::from_secs(3600);
         let j4 = DynamicJob { tier: "std".into(), custom_priority: None }.set().wait_until(target).perform_later().unwrap();
         assert_eq!(j4.scheduled_at, Some(target));
 

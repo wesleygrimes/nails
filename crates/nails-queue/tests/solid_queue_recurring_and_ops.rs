@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use chrono::NaiveDate;
+use jiff::SignedDuration;
 use nails::db::ToValue;
 use nails::jobs::{Attempts, Backoff, ConcurrencyLimit, EnqueueAfterCommit, Jobs, OnConflict, OnError, RetryPolicy};
 use nails::prelude::*;
@@ -234,7 +234,7 @@ staging:
     assert_eq!(persisted.len(), 3);
 
     // Deduplication: enqueueing the exact same (task_key, run_at) twice inserts only 1 job.
-    let run_at = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap().and_hms_opt(10, 5, 0).unwrap();
+    let run_at = jiff::civil::date(2026, 6, 1).at(10, 5, 0, 0);
     let maint = persisted.iter().find(|t| t.key == "maint_task").unwrap();
     assert!(enqueue_recurring_task(maint, run_at).unwrap());
     assert!(!enqueue_recurring_task(maint, run_at).unwrap(), "duplicate (task_key, run_at) must be skipped");
@@ -257,7 +257,7 @@ staging:
     create_dynamic_task(dyn_cfg).unwrap();
     assert_eq!(list_recurring_tasks(Some(false)).unwrap().len(), 1);
 
-    let t1 = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap().and_hms_opt(10, 10, 0).unwrap();
+    let t1 = jiff::civil::date(2026, 6, 1).at(10, 10, 0, 0);
     travel_to(t1, || {
         assert!(tick_recurring_tasks(t1).unwrap() >= 1);
         assert_eq!(tick_recurring_tasks(t1).unwrap(), 0, "second tick at same instant must enqueue 0");
@@ -271,7 +271,7 @@ staging:
     // Deferred (EnqueueAfterCommit::Always) recurring jobs must still deduplicate atomically.
     let def_cfg = RecurringTaskConfig::for_job("def_task", "every 5 minutes", &DeferredRecurringJob { tag: "t1".into() }).unwrap();
     let def_persisted = create_dynamic_task(def_cfg).unwrap();
-    let slot = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap().and_hms_opt(11, 0, 0).unwrap();
+    let slot = jiff::civil::date(2026, 6, 1).at(11, 0, 0, 0);
     assert!(enqueue_recurring_task(&def_persisted, slot).unwrap());
     assert!(!enqueue_recurring_task(&def_persisted, slot).unwrap(), "deferred recurring job must still dedupe on (task_key, run_at)");
     assert_eq!(work_off().unwrap(), 1);
@@ -359,7 +359,7 @@ production:
 
     // Dead process pruning removes stale rows, fails jobs still claimed by that dead
     // process, releases their held concurrency semaphore, and unblocks waiting jobs.
-    let stale_ts = nails::now() - chrono::TimeDelta::minutes(10);
+    let stale_ts = nails::now() - SignedDuration::from_mins(10);
     let dead_proc_id: i64 = with_connection(|c| {
         c.query_row(
             "INSERT INTO nails_job_processes (kind, name, pid, last_heartbeat_at, created_at) VALUES ('Worker', 'dead-1', 99999, ?, ?) RETURNING id",

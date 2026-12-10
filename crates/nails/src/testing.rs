@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use chrono::TimeDelta;
+use jiff::SignedDuration;
 
 use crate::DateTime;
 use crate::db::{Connection, Value};
@@ -109,7 +109,7 @@ pub fn travel_to<T>(time: DateTime, block: impl FnOnce() -> T) -> T {
 
 /// `travel(1.day) { ... }`
 pub fn travel<T>(duration: Duration, block: impl FnOnce() -> T) -> T {
-    travel_to(crate::now() + TimeDelta::from_std(duration).expect("travel duration out of range"), block)
+    travel_to(crate::now() + SignedDuration::try_from(duration).expect("travel duration out of range"), block)
 }
 
 /// `freeze_time { ... }`
@@ -191,11 +191,11 @@ fn placeholder(expr: &str) -> std::result::Result<String, String> {
         [n, unit, direction @ ("ago" | "from_now")] => {
             let n: i64 = n.parse().map_err(|_| unknown())?;
             let delta = match unit.trim_end_matches('s') {
-                "second" => TimeDelta::seconds(n),
-                "minute" => TimeDelta::minutes(n),
-                "hour" => TimeDelta::hours(n),
-                "day" => TimeDelta::days(n),
-                "week" => TimeDelta::weeks(n),
+                "second" => SignedDuration::from_secs(n),
+                "minute" => SignedDuration::from_mins(n),
+                "hour" => SignedDuration::from_hours(n),
+                "day" => SignedDuration::from_hours(n.saturating_mul(24)),
+                "week" => SignedDuration::from_hours(n.saturating_mul(24 * 7)),
                 _ => return Err(unknown()),
             };
             if direction == "ago" { now - delta } else { now + delta }

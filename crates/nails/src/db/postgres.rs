@@ -7,8 +7,10 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use hashlink::LruCache;
+use jiff::Timestamp;
+use jiff::civil::{Date, DateTime};
+use jiff::tz::Offset;
 use postgres::error::SqlState;
 use postgres::types::{FromSql, IsNull, ToSql, Type, to_sql_checked};
 use postgres::{Client, Statement};
@@ -223,7 +225,7 @@ fn read(row: &postgres::Row, i: usize) -> Result<Value> {
         Type::FLOAT8 => get(row, i, Value::Real),
         Type::NUMERIC => get(row, i, Value::Decimal),
         Type::TIMESTAMP => get(row, i, Value::DateTime),
-        Type::TIMESTAMPTZ => get(row, i, |t: DateTime<Utc>| Value::DateTime(t.naive_utc())),
+        Type::TIMESTAMPTZ => get(row, i, |t: Timestamp| Value::DateTime(Offset::UTC.to_datetime(t))),
         Type::DATE => get(row, i, Value::Date),
         Type::BYTEA => get(row, i, Value::Blob),
         _ => get(row, i, |t: RawText| Value::Text(t.0)),
@@ -265,9 +267,9 @@ impl ToSql for Param<'_> {
             Type::FLOAT4 => f32::from_value(v).map_err(convert)?.to_sql(ty, out),
             Type::FLOAT8 => f64::from_value(v).map_err(convert)?.to_sql(ty, out),
             Type::NUMERIC => Decimal::from_value(v).map_err(convert)?.to_sql(ty, out),
-            Type::TIMESTAMP => NaiveDateTime::from_value(v).map_err(convert)?.to_sql(ty, out),
-            Type::TIMESTAMPTZ => NaiveDateTime::from_value(v).map_err(convert)?.and_utc().to_sql(ty, out),
-            Type::DATE => NaiveDate::from_value(v).map_err(convert)?.to_sql(ty, out),
+            Type::TIMESTAMP => DateTime::from_value(v).map_err(convert)?.to_sql(ty, out),
+            Type::TIMESTAMPTZ => Offset::UTC.to_timestamp(DateTime::from_value(v).map_err(convert)?).map_err(|e| convert(e.to_string()))?.to_sql(ty, out),
+            Type::DATE => Date::from_value(v).map_err(convert)?.to_sql(ty, out),
             Type::BYTEA => Vec::<u8>::from_value(v).map_err(convert)?.to_sql(ty, out),
             Type::JSONB => {
                 out.extend_from_slice(&[1]);

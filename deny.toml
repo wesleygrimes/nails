@@ -12,10 +12,6 @@ targets = [
 [advisories]
 version = 2
 yanked = "deny"
-ignore = [
-  { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; moving to jiff in #177" },
-  { id = "RUSTSEC-2026-0555", reason = "chrono-tz is unmaintained; moving to jiff in #177" },
-]
 
 [licenses]
 version = 2

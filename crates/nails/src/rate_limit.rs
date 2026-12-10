@@ -5,7 +5,7 @@
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
-use chrono::TimeDelta;
+use jiff::SignedDuration;
 
 use crate::DateTime;
 use crate::db::{Dialect, ToValue};
@@ -43,7 +43,7 @@ pub(crate) fn ensure_table() -> Result<()> {
 pub fn hit(key: &str, within: Duration) -> Result<i64> {
     ensure_table()?;
     let now = crate::now();
-    let expires_at = now + TimeDelta::from_std(within).unwrap_or_default();
+    let expires_at = now + SignedDuration::try_from(within).unwrap_or_default();
     prune(now)?;
     with_connection(|c| {
         c.query_row(
@@ -60,7 +60,7 @@ pub fn hit(key: &str, within: Duration) -> Result<i64> {
 /// Deletes expired windows, at most once a minute per process.
 fn prune(now: DateTime) -> Result<()> {
     static LAST: AtomicI64 = AtomicI64::new(0);
-    let secs = now.and_utc().timestamp();
+    let secs = jiff::tz::Offset::UTC.to_timestamp(now).map_or(0, jiff::Timestamp::as_second);
     let last = LAST.load(Ordering::Relaxed);
     if secs - last < 60 || LAST.compare_exchange(last, secs, Ordering::Relaxed, Ordering::Relaxed).is_err() {
         return Ok(());

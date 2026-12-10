@@ -7,7 +7,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use chrono::TimeDelta;
+use jiff::SignedDuration;
 
 use crate::batch;
 use crate::concurrency::{self, ConcurrencyParams, SlotResolution};
@@ -95,13 +95,13 @@ struct Claimed {
     envelope: JobEnvelope,
 }
 
-fn claim_timeout() -> TimeDelta {
+fn claim_timeout() -> SignedDuration {
     let secs = std::env::var("NAILS_JOB_CLAIM_TIMEOUT").ok().and_then(|s| s.parse::<u32>().ok()).filter(|&s| s > 0).unwrap_or(600);
-    TimeDelta::seconds(secs.into())
+    SignedDuration::from_secs(secs.into())
 }
 
 fn heartbeat(id: i64, claim_generation: i64, claim_lost: Arc<AtomicBool>, stop: &Receiver<()>) {
-    let interval = (claim_timeout() / 3).to_std().unwrap_or(Duration::from_secs(1));
+    let interval = Duration::try_from(claim_timeout() / 3).unwrap_or(Duration::from_secs(1));
     while stop.recv_timeout(interval) == Err(RecvTimeoutError::Timeout) {
         match with_connection(|c| {
             c.execute(

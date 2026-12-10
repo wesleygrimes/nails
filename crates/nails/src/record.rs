@@ -235,7 +235,7 @@ fn show_value(v: &Value) -> String {
         Value::Blob(b) => format!("<{} bytes of binary data>", b.len()),
         Value::Bool(b) => b.to_string(),
         Value::DateTime(t) => format!("{:?}", crate::db::format_datetime(t)),
-        Value::Date(d) => format!("{:?}", d.format("%F").to_string()),
+        Value::Date(d) => format!("{:?}", d.to_string()),
     }
 }
 

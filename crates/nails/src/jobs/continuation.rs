@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use chrono::NaiveDate;
+use crate::Date;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -75,9 +75,9 @@ impl Advanceable for usize {
     }
 }
 
-impl Advanceable for NaiveDate {
+impl Advanceable for Date {
     fn next_cursor(&self) -> Option<Self> {
-        self.succ_opt()
+        self.tomorrow().ok()
     }
 }
 
@@ -360,9 +360,9 @@ mod tests {
         assert_eq!(0usize.next_cursor(), Some(1));
         assert_eq!(usize::MAX.next_cursor(), None);
 
-        let d = NaiveDate::from_ymd_opt(2026, 7, 6).unwrap();
-        assert_eq!(d.next_cursor(), NaiveDate::from_ymd_opt(2026, 7, 7));
-        assert_eq!(NaiveDate::MAX.next_cursor(), None);
+        let d = jiff::civil::date(2026, 7, 6);
+        assert_eq!(d.next_cursor(), Some(jiff::civil::date(2026, 7, 7)));
+        assert_eq!(Date::MAX.next_cursor(), None);
 
         assert_eq!(None::<i64>.next_cursor(), None);
         assert_eq!(Some(10i64).next_cursor(), Some(Some(11)));

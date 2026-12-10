@@ -63,17 +63,17 @@ pub type Json = serde_json::Value;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Timestamps are stored as UTC `datetime(6)` columns.
-pub type DateTime = chrono::NaiveDateTime;
-pub type Date = chrono::NaiveDate;
+pub type DateTime = jiff::civil::DateTime;
+pub type Date = jiff::civil::Date;
 /// `decimal` columns: exact, like Rails' `BigDecimal`. JSON gets a string, `"9.99"`.
 pub use rust_decimal::Decimal;
 
 /// `Time.current`, truncated to microseconds like Rails stores it. Tests
 /// can move it with [`testing::travel_to`].
 pub fn now() -> DateTime {
-    use chrono::{DurationRound, TimeDelta};
-    let now = testing::travelled_now().unwrap_or_else(|| chrono::Utc::now().naive_utc());
-    now.duration_trunc(TimeDelta::microseconds(1)).unwrap_or(now)
+    use jiff::{RoundMode, Unit, civil::DateTimeRound, tz::Offset};
+    let now = testing::travelled_now().unwrap_or_else(|| Offset::UTC.to_datetime(jiff::Timestamp::now()));
+    now.round(DateTimeRound::new().smallest(Unit::Microsecond).mode(RoundMode::Trunc)).unwrap_or(now)
 }
 
 static LOG_FILE: std::sync::OnceLock<std::sync::Mutex<std::fs::File>> = std::sync::OnceLock::new();

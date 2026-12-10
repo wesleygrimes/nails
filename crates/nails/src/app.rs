@@ -759,7 +759,7 @@ fn process(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
         request.path,
         if request.query_string.is_empty() { String::new() } else { format!("?{}", request.query_string) },
         request.remote_ip,
-        chrono::Local::now().format("%Y-%m-%d %H:%M:%S %z")
+        jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S %z")
     ));
 
     let mut params = Params::new();
@@ -1368,7 +1368,7 @@ pub(crate) mod tests {
     #[test]
     fn fresh_when_answers_a_matching_conditional_get_with_304() {
         let mut routes = Routes::new();
-        let updated_at = chrono::NaiveDate::from_ymd_opt(2026, 1, 2).unwrap().and_hms_opt(3, 4, 5).unwrap();
+        let updated_at = jiff::civil::date(2026, 1, 2).at(3, 4, 5, 0);
         let show = move |c: &mut Ctx| Ok(c.fresh_when(Some("posts/1-20260102"), Some(updated_at)).unwrap_or_else(|| Response::text(200, "post")));
         routes.get("/posts/:id", show);
         routes.patch("/posts/:id", show);

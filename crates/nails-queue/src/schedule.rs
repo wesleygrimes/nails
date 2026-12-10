@@ -1,11 +1,12 @@
 //! Recurring schedule parser (5-field cron + Solid Queue / Fugit natural English
-//! phrases) backed by `croner`, `chrono`, and `chrono-tz`.
+//! phrases) backed by `croner` and `jiff`.
 
 use std::time::Duration;
 
-use chrono::{FixedOffset, LocalResult, NaiveDate, Offset, TimeDelta, TimeZone as ChronoTimeZone};
 use croner::Cron;
 use croner::parser::{CronParser, FixedTimeRule, Seconds, Year};
+use jiff::Timestamp;
+use jiff::tz::Offset;
 
 use nails::DateTime;
 use nails::error::{Error, Result};
@@ -81,23 +82,13 @@ impl Schedule {
         match self {
             Schedule::Interval { secs, .. } => {
                 let s = (*secs).max(1) as i64;
-                let ts = after_utc.and_utc().timestamp();
+                let ts = Offset::UTC.to_timestamp(after_utc).ok()?.as_second();
                 let next_ts = ts.div_euclid(s).checked_add(1)?.checked_mul(s)?;
-                chrono::DateTime::from_timestamp(next_ts, 0).map(|dt| dt.naive_utc())
+                Timestamp::from_second(next_ts).ok().map(|dt| Offset::UTC.to_datetime(dt))
             }
             Schedule::Cron { cron, timezone, .. } => {
-                let utc = after_utc.and_utc();
-                match timezone {
-                    TimeZone::Utc => cron.find_next_occurrence(&utc, false).ok().map(|dt| dt.naive_utc()),
-                    TimeZone::FixedOffset(off) => {
-                        let local = utc.with_timezone(off);
-                        cron.find_next_occurrence(&local, false).ok().map(|dt| dt.naive_utc())
-                    }
-                    TimeZone::Iana(tz) => {
-                        let local = utc.with_timezone(tz);
-                        cron.find_next_occurrence(&local, false).ok().map(|dt| dt.naive_utc())
-                    }
-                }
+                let local = Offset::UTC.to_timestamp(after_utc).ok()?.to_zoned_datetime(timezone.0.clone());
+                cron.find_next_occurrence(&local, false).ok().map(|dt| Offset::UTC.to_datetime(dt.timestamp()))
             }
         }
     }
@@ -113,7 +104,7 @@ impl Schedule {
 fn parse_cron_fields(expr: &str, tz_name: Option<&str>, raw: String) -> Result<Schedule> {
     let timezone = match tz_name {
         Some(name) if !name.trim().is_empty() => TimeZone::load(name)?,
-        _ => TimeZone::Utc,
+        _ => TimeZone::UTC,
     };
     let cron = CronParser::builder()
         .seconds(Seconds::Disallowed)
@@ -125,7 +116,7 @@ fn parse_cron_fields(expr: &str, tz_name: Option<&str>, raw: String) -> Result<S
 
     let schedule = Schedule::Cron { cron: Box::new(cron), timezone, raw: raw.clone() };
     // Reject calendar-impossible schedules (e.g. Feb 31, Apr 31) at parse time.
-    let probe = NaiveDate::from_ymd_opt(2024, 1, 1).expect("valid date").and_hms_opt(0, 0, 0).expect("valid time");
+    let probe = jiff::civil::date(2024, 1, 1).at(0, 0, 0, 0);
     if schedule.try_next_after(probe).is_none() {
         return Err(Error::Other(format!("recurring schedule has no valid calendar dates: {raw}")));
     }
@@ -277,100 +268,81 @@ fn parse_weekday_name(s: &str) -> Option<u32> {
 }
 
 // ---------------------------------------------------------------------------
-// Timezone resolver backed by `chrono` + `chrono-tz` (embedded IANA TZDB)
+// Timezone resolver backed by `jiff` (embedded IANA TZDB)
 // ---------------------------------------------------------------------------
 
 /// Timezone for recurring schedules: UTC, a fixed UTC offset (`+05:30`), or an
 /// embedded IANA timezone (`America/Toronto`, `Australia/Sydney`, etc.).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TimeZone {
-    Utc,
-    FixedOffset(FixedOffset),
-    Iana(chrono_tz::Tz),
-}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimeZone(jiff::tz::TimeZone);
 
 impl TimeZone {
+    pub const UTC: Self = Self(jiff::tz::TimeZone::UTC);
+
     pub fn load(name: &str) -> Result<Self> {
         let trimmed = name.trim();
         match trimmed.to_ascii_uppercase().as_str() {
-            "UTC" | "GMT" | "Z" | "ETC/UTC" | "ETC/GMT" => return Ok(TimeZone::Utc),
+            "UTC" | "GMT" | "Z" | "ETC/UTC" | "ETC/GMT" => return Ok(Self::UTC),
             _ => {}
         }
-        if let Ok(offset) = trimmed.parse::<FixedOffset>() {
-            return Ok(TimeZone::FixedOffset(offset));
+        if let Some(offset) = parse_fixed_offset(trimmed) {
+            return Ok(Self(jiff::tz::TimeZone::fixed(offset)));
         }
-        // Also accept short hour-only offsets like `+5` or `-8` that `FixedOffset::from_str` rejects.
-        if let Some(offset) = parse_short_hour_offset(trimmed) {
-            return Ok(TimeZone::FixedOffset(offset));
-        }
-        let tz: chrono_tz::Tz = trimmed.parse().map_err(|_| Error::Other(format!("unknown timezone '{trimmed}'")))?;
-        Ok(TimeZone::Iana(tz))
+        let tz = jiff::tz::TimeZone::get(trimmed).map_err(|_| Error::Other(format!("unknown timezone '{trimmed}'")))?;
+        Ok(Self(tz))
     }
 
     pub fn offset_at_utc(&self, utc_ts: i64) -> i32 {
-        match self {
-            TimeZone::Utc => 0,
-            TimeZone::FixedOffset(off) => off.local_minus_utc(),
-            TimeZone::Iana(tz) => chrono::DateTime::from_timestamp(utc_ts, 0).map_or(0, |dt| dt.with_timezone(tz).offset().fix().local_minus_utc()),
-        }
+        Timestamp::from_second(utc_ts).map_or(0, |ts| self.0.to_offset(ts).seconds())
     }
 
     pub fn utc_to_local(&self, utc: DateTime) -> DateTime {
-        match self {
-            TimeZone::Utc => utc,
-            TimeZone::FixedOffset(off) => utc.and_utc().with_timezone(off).naive_local(),
-            TimeZone::Iana(tz) => utc.and_utc().with_timezone(tz).naive_local(),
-        }
+        Offset::UTC.to_timestamp(utc).map_or(utc, |ts| self.0.to_datetime(ts))
     }
 
     /// Converts a local wall-clock time to UTC. During DST spring-forward gaps,
     /// shifts forward by the transition delta; during fall-back folds, picks the
     /// earlier (first) occurrence.
     pub fn local_to_utc(&self, local: DateTime) -> DateTime {
-        match self {
-            TimeZone::Utc => local,
-            TimeZone::FixedOffset(off) => match off.from_local_datetime(&local) {
-                LocalResult::Single(dt) | LocalResult::Ambiguous(dt, _) => dt.naive_utc(),
-                LocalResult::None => local - TimeDelta::seconds(i64::from(off.local_minus_utc())),
-            },
-            TimeZone::Iana(tz) => match tz.from_local_datetime(&local) {
-                LocalResult::Single(dt) | LocalResult::Ambiguous(dt, _) => dt.naive_utc(),
-                LocalResult::None => {
-                    let probe = local - TimeDelta::hours(3);
-                    let pre_offset_secs = match tz.from_local_datetime(&probe) {
-                        LocalResult::Single(dt) | LocalResult::Ambiguous(dt, _) => dt.offset().fix().local_minus_utc(),
-                        LocalResult::None => 0,
-                    };
-                    local - TimeDelta::seconds(i64::from(pre_offset_secs))
-                }
-            },
-        }
+        self.0.to_ambiguous_timestamp(local).compatible().map_or(local, |ts| Offset::UTC.to_datetime(ts))
     }
 }
 
-fn parse_short_hour_offset(s: &str) -> Option<FixedOffset> {
+fn parse_fixed_offset(s: &str) -> Option<Offset> {
     let (sign, rest) = if let Some(r) = s.strip_prefix('+') { (1, r) } else { (-1, s.strip_prefix('-')?) };
-    if rest.is_empty() || rest.len() > 2 {
+    let (h, m): (i32, i32) = if let Some((hs, ms)) = rest.split_once(':') {
+        if hs.is_empty() || hs.len() > 2 || ms.len() != 2 {
+            return None;
+        }
+        (hs.parse().ok()?, ms.parse().ok()?)
+    } else if rest.len() == 4 {
+        (rest[..2].parse().ok()?, rest[2..].parse().ok()?)
+    } else if !rest.is_empty() && rest.len() <= 2 {
+        (rest.parse().ok()?, 0)
+    } else {
+        return None;
+    };
+    if h > 14 || m > 59 {
         return None;
     }
-    let h: i32 = rest.parse().ok()?;
-    if h > 14 {
-        return None;
-    }
-    FixedOffset::east_opt(sign * h * 3600)
+    Offset::from_seconds(sign * (h * 3600 + m * 60)).ok()
 }
 
 /// Convenience helper for sub-minute or cron minimum sleep duration.
 pub(crate) fn duration_until(now: DateTime, target: DateTime) -> Duration {
-    (target - now).to_std().unwrap_or(Duration::ZERO)
+    Duration::try_from(now.duration_until(target)).unwrap_or(Duration::ZERO)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn dt(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> DateTime {
-        NaiveDate::from_ymd_opt(y, mo, d).unwrap().and_hms_opt(h, mi, s).unwrap()
+    fn dt(y: i16, mo: i8, d: i8, h: i8, mi: i8, s: i8) -> DateTime {
+        jiff::civil::date(y, mo, d).at(h, mi, s, 0)
+    }
+
+    fn utc_ts(dt: DateTime) -> i64 {
+        Offset::UTC.to_timestamp(dt).unwrap().as_second()
     }
 
     #[test]
@@ -423,12 +395,12 @@ mod tests {
         assert_eq!(toronto.next_after(dt(2040, 1, 15, 7, 0, 0)), dt(2040, 1, 15, 8, 0, 0));
 
         let sydney = TimeZone::load("Australia/Sydney").unwrap();
-        assert_eq!(sydney.offset_at_utc(dt(2026, 1, 15, 12, 0, 0).and_utc().timestamp()), 39_600);
-        assert_eq!(sydney.offset_at_utc(dt(2026, 7, 15, 12, 0, 0).and_utc().timestamp()), 36_000);
-        assert_eq!(sydney.offset_at_utc(dt(2040, 11, 15, 12, 0, 0).and_utc().timestamp()), 39_600);
+        assert_eq!(sydney.offset_at_utc(utc_ts(dt(2026, 1, 15, 12, 0, 0))), 39_600);
+        assert_eq!(sydney.offset_at_utc(utc_ts(dt(2026, 7, 15, 12, 0, 0))), 36_000);
+        assert_eq!(sydney.offset_at_utc(utc_ts(dt(2040, 11, 15, 12, 0, 0))), 39_600);
 
         let fixed = TimeZone::load("+05:30").unwrap();
-        assert_eq!(fixed.offset_at_utc(dt(2026, 6, 1, 0, 0, 0).and_utc().timestamp()), 19_800);
+        assert_eq!(fixed.offset_at_utc(utc_ts(dt(2026, 6, 1, 0, 0, 0))), 19_800);
         assert_eq!(TimeZone::load("-5").unwrap().offset_at_utc(0), -18_000);
         assert!(TimeZone::load("Not/A_Zone").is_err());
     }

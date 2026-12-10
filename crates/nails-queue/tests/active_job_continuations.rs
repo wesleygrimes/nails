@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use chrono::NaiveDate;
+use jiff::SignedDuration;
+use nails::Date;
 use nails::Jobs;
 use nails::db::ToValue;
 use nails::jobs::backend::{ExecutionOutcome, execute_envelope};
@@ -727,7 +728,7 @@ fn max_resumptions_enforced_with_resume_limit_error_and_after_discard() {
             assert!(is_resume);
             assert_eq!(envelope.queue_name, "resumed_q");
             assert_eq!(envelope.priority, -5);
-            assert!(scheduled_at >= before + chrono::TimeDelta::seconds(7));
+            assert!(scheduled_at >= before + SignedDuration::from_secs(7));
             envelope
         }
         other => panic!("expected 1st reschedule, got {other:?}"),
@@ -989,14 +990,14 @@ fn corrupted_persisted_cursor_returns_deserialization_error_cleanly() {
 }
 
 // ---------------------------------------------------------------------------
-// 11: Advanceable with NaiveDate, integers, and Option<i64>
+// 11: Advanceable with Date, integers, and Option<i64>
 // ---------------------------------------------------------------------------
 
 #[derive(Serialize, Deserialize)]
 struct DateCursorJob {
     run: usize,
-    from: NaiveDate,
-    to: NaiveDate,
+    from: Date,
+    to: Date,
 }
 
 impl Job for DateCursorJob {
@@ -1017,8 +1018,8 @@ impl Job for DateCursorJob {
 fn advanceable_naive_date_interrupts_and_resumes_cleanly() {
     setup();
     let run = next_run();
-    let from = NaiveDate::from_ymd_opt(2026, 7, 6).unwrap();
-    let to = NaiveDate::from_ymd_opt(2026, 7, 9).unwrap();
+    let from = jiff::civil::date(2026, 7, 6);
+    let to = jiff::civil::date(2026, 7, 9);
     let env = make_envelope(&DateCursorJob { run, from, to });
 
     let env2 = match execute_envelope(env, "Test", Some(stop_during_step("iterate_dates", serde_json::json!("2026-07-08"), "stopping"))) {

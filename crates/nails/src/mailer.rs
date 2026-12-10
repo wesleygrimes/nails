@@ -174,9 +174,9 @@ impl Mail {
         }
         let (mailer, action) = self.template.rsplit_once('/').unwrap_or(("", &self.template));
         let host = crate::app::current().map_or_else(|| "localhost".into(), |a| a.default_host.clone());
-        let now = crate::now().and_utc();
+        let now = jiff::tz::Offset::UTC.to_timestamp(crate::now()).expect("UTC datetime");
         Ok(Message {
-            id: message_id(now.timestamp_micros(), host.split(':').next().unwrap_or("localhost")),
+            id: message_id(now.as_microsecond(), host.split(':').next().unwrap_or("localhost")),
             mailer: format!("{}#{action}", cruet::to_pascal_case(mailer)),
             from: self.from.clone().or_else(|| std::env::var("MAIL_FROM").ok()).unwrap_or_else(|| "from@example.com".into()),
             to: self.to.clone(),
@@ -186,7 +186,7 @@ impl Mail {
             subject: self.subject.clone().unwrap_or_else(|| crate::record::humanize(action)),
             html,
             text,
-            date: now.to_rfc2822(),
+            date: jiff::fmt::rfc2822::to_string(&now.to_zoned_datetime(jiff::tz::TimeZone::UTC)).expect("RFC 2822 date"),
             attachments: self.attachments.clone(),
         })
     }
@@ -294,8 +294,10 @@ impl Message {
     pub fn to_lettre(&self) -> Result<lettre::Message> {
         let addr = |a: &str| a.parse().map_err(|e| Error::Other(format!("invalid address {a:?}: {e}")));
         let mut b = lettre::Message::builder().message_id(Some(format!("<{}>", self.id))).from(addr(&self.from)?).subject(self.subject.clone());
-        if let Ok(date) = chrono::DateTime::parse_from_rfc2822(&self.date) {
-            b = b.date(date.into());
+        if let Ok(date) = jiff::fmt::rfc2822::parse(&self.date)
+            && let Ok(sys) = std::time::SystemTime::try_from(date.timestamp())
+        {
+            b = b.date(sys);
         }
         for a in &self.to {
             b = b.to(addr(a)?);
