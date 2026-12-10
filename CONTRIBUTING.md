@@ -149,6 +149,8 @@ Stop the disposable container afterward with `docker stop nails-dev-postgres`.
 
 ## Style
 
+- Follow the [Rust style and patterns guide](docs/rust-style.md) for error
+  types, builders, sync/async boundaries, macros, and trusted Rust references.
 - Run `mise format` to apply the formatting rules in `rustfmt.toml`.
 - Match Rails where you can, as [the scope doc](docs/scope.md) defines
   (`find_by`, `assert_redirected_to`, `db:migrate`), and add a row to the [Rails → Nails tables](docs/rails-to-nails.md) for
