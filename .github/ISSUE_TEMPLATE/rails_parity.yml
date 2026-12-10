@@ -1,0 +1,35 @@
+name: Rails parity gap
+description: Report a Rails 8.1 feature or convention that Nails doesn't match yet.
+labels: ["rails parity", enhancement]
+body:
+  - type: input
+    id: rails_feature
+    attributes:
+      label: Rails 8.1 feature
+      description: Name the Rails method, command, or behavior (for example `ActiveRecord::Base#upsert_all`).
+    validations:
+      required: true
+  - type: input
+    id: rails_ref
+    attributes:
+      label: Rails guide or API reference
+      description: Link to the Rails 8.1 guide, API doc, or source.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options: [nails, nails-cli, nails-macros, nails-queue, nails-cable, Not sure]
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Nails behavior
+      description: Describe how this should look in Nails, noting any Rust-specific syntax from docs/scope.md.
+    validations:
+      required: true
+  - type: textarea
+    id: done_when
+    attributes:
+      label: Done when
+      description: Optional. What test or generated-app check proves parity is complete.

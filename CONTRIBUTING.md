@@ -38,6 +38,21 @@ the shape of a generated app (such as its file layout), or a deliberate
 departure from Rails behavior. A small bug fix that restores clearly expected
 behavior can go straight to a pull request with a regression test.
 
+## Issues and labels
+
+Every issue template applies default labels (`bug`, `enhancement`, or
+`rails parity`). Maintainers triage issues using this label set:
+
+- **Kind:** `bug`, `enhancement`, `rails parity`, `documentation`, `tests`, `production`
+- **Area:** `area:nails`, `area:cli`, `area:macros`, `area:queue`, `area:cable`
+- **Entry points:** `good first issue` (self-contained, clear "Done when", no
+  cross-crate API design needed) and `help wanted`
+- **CI:** `ci-failure` (opened automatically when `main` breaks; takes priority
+  over new work)
+
+To pick up a `good first issue`, comment on the issue so two people don't work
+on it at once.
+
 ## Testing
 
 Keep tests lean: one focused test per behavior, at the lowest layer that can
