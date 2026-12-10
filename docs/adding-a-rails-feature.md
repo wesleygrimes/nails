@@ -43,8 +43,8 @@ Pick the lowest test layer that proves the behavior ([Testing](../CONTRIBUTING.m
 - **Generator snapshot + e2e check** if you changed `nails new` or any
   `nails generate` template.
 
-Cite the Rails 8.1 method or guide in the test comment so reviewers can check
-the expected behavior quickly.
+Follow the [Rails parity test style](../CONTRIBUTING.md#rails-parity-test-style)
+so every parity test cites the Rails 8.1 method or guide it matches.
 
 ## 5. Implement the feature
 

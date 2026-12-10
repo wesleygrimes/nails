@@ -90,6 +90,23 @@ show it.
   generator, add a line there. `mise e2e`, `mise e2e:api` and `mise e2e:postgres`
   run it.
 
+### Rails parity test style
+
+When a test checks behavior matched to Rails 8.1, add a `// Rails:` comment
+right above `#[test]` naming the Rails class, method, or guide and linking its
+Rails 8.1 reference:
+
+```rust
+// Rails: ActionController::Parameters#require and #permit
+// https://api.rubyonrails.org/v8.1.0/classes/ActionController/Parameters.html
+#[test]
+fn require_and_permit() { ... }
+```
+
+Include a second line only if the test checks a specific edge case or deliberate
+Rust departure from [scope](docs/scope.md). See [params.rs](crates/nails/src/params.rs)
+and [secure_password.rs](crates/nails/tests/secure_password.rs) for examples.
+
 ## Before a pull request
 
 Run `mise check` for formatting, Clippy, the API docs, and workspace tests,
