@@ -1,0 +1,80 @@
+---
+source: crates/nails-cli/tests/snapshots.rs
+expression: "diff_generator(&[], &[\"channel\", \"Chat\", \"speak\"])"
+---
+=== app/channels/chat_channel.rs ===
+use nails::prelude::*;
+
+#[derive(Default)]
+pub struct ChatChannel;
+
+// Public methods with an action signature in this block are callable over the WebSocket.
+#[nails::channel]
+impl ChatChannel {
+    fn subscribed(&mut self, _ctx: &mut ChannelCtx) -> Result<()> {
+        // ctx.stream_from("some_channel")?;
+        Ok(())
+    }
+
+    fn unsubscribed(&mut self, _ctx: &mut ChannelCtx) {
+        // Any cleanup needed when channel is unsubscribed
+    }
+
+    pub fn speak(&mut self, _data: ActionData, _ctx: &mut ChannelCtx) -> Result<()> {
+        Ok(())
+    }
+}
+
+=== app/channels/mod.rs ===
+// Action Cable connection and channels. Channels are added here by
+// `nails generate channel`.
+use nails::prelude::*;
+
+#[derive(Default)]
+pub struct ApplicationConnection;
+
+impl Connection for ApplicationConnection {
+    fn connect(&mut self, _ctx: &mut ConnectionCtx) -> Result<()> {
+        Ok(())
+    }
+}
+
+pub fn register(c: &mut Cable) {
+    c.channel::<ChatChannel>();
+    nails_cable::install(c);
+    c.connection::<ApplicationConnection>();
+}
+pub mod chat_channel;
+pub use chat_channel::ChatChannel;
+
+=== public/assets/channels/chat_channel.js ===
+import consumer from "./consumer.js"
+
+consumer.subscriptions.create("ChatChannel", {
+  connected() {},
+  disconnected() {},
+  received(data) {},
+  speak(data) {
+    return this.perform("speak", data)
+  },
+})
+
+=== public/assets/channels/index.js ===
+// Nails Action Cable client channels (imported by public/assets/application.js).
+import "./consumer.js"
+import "./chat_channel.js"
+
+=== test/channels/chat_channel_test.rs ===
+use crate::test_helper::*;
+
+#[test]
+fn subscribes() {
+    let _db = setup();
+    let mut channel = ChannelTest::<ChatChannel>::new();
+    channel.subscribe_empty();
+    channel.assert_confirmed();
+}
+
+=== test/channels/mod.rs ===
+// Channel tests are added here by `nails generate channel`.
+mod chat_channel_test;

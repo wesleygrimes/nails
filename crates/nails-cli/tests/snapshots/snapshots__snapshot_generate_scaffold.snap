@@ -1,0 +1,576 @@
+---
+source: crates/nails-cli/tests/snapshots.rs
+expression: "diff_generator(&[],\n&[\"scaffold\", \"Post\", \"title:string\", \"body:text\", \"published:boolean\",\n\"price:decimal{10,2}\", \"published_at:datetime\", \"publish_on:date\",\n\"author:references\"])"
+---
+=== Cargo.toml ===
+[package]
+name = "blog"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+nails = { package = "nails-framework", path = "/workspace/crates/nails" }
+nails-cable = { package = "nails-framework-cable", path = "/workspace/crates/nails-cable" }
+nails-queue = { package = "nails-framework-queue", path = "/workspace/crates/nails-queue" }
+serde = { version = "1", features = ["derive"] }
+
+# `nails test` runs the suite in test/, like Rails' test directory.
+[[test]]
+name = "test"
+path = "test/main.rs"
+
+# System tests drive headless Chrome; the feature stays out of the app binary.
+[dev-dependencies]
+nails = { package = "nails-framework", path = "/workspace/crates/nails", features = ["system-tests"] }
+
+# `nails test:system` runs test/system, one test at a time.
+[[test]]
+name = "system"
+path = "test/system/main.rs"
+
+# Keeps this app out of any enclosing Cargo workspace.
+[workspace]
+
+=== app/controllers/mod.rs ===
+// Controllers are added here by `nails generate`.
+pub mod posts_controller;
+pub use posts_controller::PostsController;
+
+=== app/controllers/posts_controller.rs ===
+use nails::prelude::*;
+
+use crate::app::models::Post;
+
+pub struct PostsController;
+
+impl Controller for PostsController {
+    // GET /posts
+    fn index(c: &mut Ctx) -> Result<Response> {
+        let posts = Post::all()?;
+        c.render(context! { posts })
+    }
+
+    // GET /posts/1
+    fn show(c: &mut Ctx) -> Result<Response> {
+        let post = set_post(c)?;
+        c.render(context! { post })
+    }
+
+    // GET /posts/new
+    fn new(c: &mut Ctx) -> Result<Response> {
+        let post = Post::default();
+        c.render(context! { post })
+    }
+
+    // GET /posts/1/edit
+    fn edit(c: &mut Ctx) -> Result<Response> {
+        let post = set_post(c)?;
+        c.render(context! { post })
+    }
+
+    // POST /posts or /posts.json
+    fn create(c: &mut Ctx) -> Result<Response> {
+        let mut post = Post::new(&post_params(c)?);
+
+        match post.save() {
+            Ok(()) => c.respond_to(
+                |c| {
+                    c.flash("notice", "Post was successfully created.");
+                    c.redirect_to(c.path_for("post", &post))
+                },
+                |c| Ok(c.render_status("show", 201, context! { post })?.location(&c.url_for("post", &post))),
+            ),
+            Err(Error::RecordInvalid(errors)) => c.respond_to(
+                |c| c.render_status("new", 422, context! { post, errors }),
+                |c| c.render_json(422, &errors.as_json()),
+            ),
+            Err(e) => Err(e),
+        }
+    }
+
+    // PATCH/PUT /posts/1 or /posts/1.json
+    fn update(c: &mut Ctx) -> Result<Response> {
+        let mut post = set_post(c)?;
+
+        match post.update(&post_params(c)?) {
+            Ok(()) => c.respond_to(
+                |c| {
+                    c.flash("notice", "Post was successfully updated.");
+                    c.redirect_to_status(c.path_for("post", &post), 303)
+                },
+                |c| Ok(c.render_status("show", 200, context! { post })?.location(&c.url_for("post", &post))),
+            ),
+            Err(Error::RecordInvalid(errors)) => c.respond_to(
+                |c| c.render_status("edit", 422, context! { post, errors }),
+                |c| c.render_json(422, &errors.as_json()),
+            ),
+            Err(e) => Err(e),
+        }
+    }
+
+    // DELETE /posts/1 or /posts/1.json
+    fn destroy(c: &mut Ctx) -> Result<Response> {
+        let post = set_post(c)?;
+        post.destroy()?;
+
+        c.respond_to(
+            |c| {
+                c.flash("notice", "Post was successfully destroyed.");
+                c.redirect_to_status(c.path("posts"), 303)
+            },
+            |c| c.head(204),
+        )
+    }
+}
+
+// Use callbacks to share common setup or constraints between actions.
+fn set_post(c: &Ctx) -> Result<Post> {
+    Post::find(c.params().id()?)
+}
+
+// Only allow a list of trusted parameters through.
+fn post_params(c: &Ctx) -> Result<Params> {
+    c.params().expect("post", &["title", "body", "published", "price", "published_at", "publish_on", "author_id"])
+}
+
+=== app/models/mod.rs ===
+// Models are added here by `nails generate`.
+pub mod post;
+pub use post::Post;
+
+=== app/models/post.rs ===
+use nails::prelude::*;
+
+// Every model is in scope, like Rails autoloading.
+#[allow(unused_imports)]
+use super::*;
+
+#[nails::model]
+#[derive(Debug, Clone, Default)]
+pub struct Post {
+    pub id: i64,
+    pub title: String,
+    pub body: String,
+    pub published: bool,
+    pub price: Decimal,
+    pub published_at: Option<DateTime>,
+    pub publish_on: Option<Date>,
+    #[belongs_to(Author)]
+    pub author_id: i64,
+    pub created_at: DateTime,
+    pub updated_at: DateTime,
+}
+
+impl Validations for Post {
+    // fn validate(&self, errors: &mut Errors) {
+    //     errors.validates_presence_of("title", &self.title);
+    // }
+}
+
+=== app/views/posts/_form.html.jinja ===
+{{ form_with(model=post, scope="post") }}
+  {% if errors and errors.any %}
+    <div style="color: red">
+      <h2>{{ pluralize(errors.count, "error") }} prohibited this post from being saved:</h2>
+
+      <ul>
+        {% for message in errors.full_messages %}
+          <li>{{ message }}</li>
+        {% endfor %}
+      </ul>
+    </div>
+  {% endif %}
+
+  <div>
+    {{ label("title", style="display: block") }}
+    {{ text_field("title") }}
+  </div>
+
+  <div>
+    {{ label("body", style="display: block") }}
+    {{ text_area("body") }}
+  </div>
+
+  <div>
+    {{ label("published", style="display: block") }}
+    {{ check_box("published") }}
+  </div>
+
+  <div>
+    {{ label("price", style="display: block") }}
+    {{ text_field("price") }}
+  </div>
+
+  <div>
+    {{ label("published_at", style="display: block") }}
+    {{ datetime_field("published_at") }}
+  </div>
+
+  <div>
+    {{ label("publish_on", style="display: block") }}
+    {{ date_field("publish_on") }}
+  </div>
+
+  <div>
+    {{ label("author_id", style="display: block") }}
+    {{ text_field("author_id") }}
+  </div>
+
+  <div>
+    {{ submit() }}
+  </div>
+{{ end_form() }}
+
+=== app/views/posts/_post.html.jinja ===
+<div id="{{ dom_id(post) }}">
+  <div>
+    <strong>Title:</strong>
+    {{ post.title }}
+  </div>
+
+  <div>
+    <strong>Body:</strong>
+    {{ post.body }}
+  </div>
+
+  <div>
+    <strong>Published:</strong>
+    {{ "true" if post.published else "false" }}
+  </div>
+
+  <div>
+    <strong>Price:</strong>
+    {{ post.price }}
+  </div>
+
+  <div>
+    <strong>Published at:</strong>
+    {{ post.published_at or "" }}
+  </div>
+
+  <div>
+    <strong>Publish on:</strong>
+    {{ post.publish_on or "" }}
+  </div>
+
+  <div>
+    <strong>Author:</strong>
+    {{ post.author_id }}
+  </div>
+</div>
+
+=== app/views/posts/_post.json.jinja ===
+{
+  "id": {{ post.id }},
+  "title": {{ post.title }},
+  "body": {{ post.body }},
+  "published": {{ post.published }},
+  "price": {{ post.price }},
+  "published_at": {{ post.published_at }},
+  "publish_on": {{ post.publish_on }},
+  "author_id": {{ post.author_id }},
+  "created_at": {{ post.created_at }},
+  "updated_at": {{ post.updated_at }},
+  "url": {{ post_url(post, format="json") }}
+}
+
+=== app/views/posts/edit.html.jinja ===
+{{ content_for("title", "Editing post") }}
+
+<h1>Editing post</h1>
+
+{% include "posts/_form.html.jinja" %}
+
+<br>
+
+<div>
+  {{ link_to("Show this post", post_path(post)) }} |
+  {{ link_to("Back to posts", posts_path()) }}
+</div>
+
+=== app/views/posts/index.html.jinja ===
+<p style="color: green">{{ notice }}</p>
+
+{{ content_for("title", "Posts") }}
+
+<h1>Posts</h1>
+
+<div id="posts">
+  {% for post in posts %}
+    {% include "posts/_post.html.jinja" %}
+    <p>
+      {{ link_to("Show this post", post_path(post)) }}
+    </p>
+  {% endfor %}
+</div>
+
+{{ link_to("New post", new_post_path()) }}
+
+=== app/views/posts/index.json.jinja ===
+[{% for post in posts %}
+{% include "posts/_post.json.jinja" %}{% if not loop.last %},{% endif %}
+{% endfor %}]
+
+=== app/views/posts/new.html.jinja ===
+{{ content_for("title", "New post") }}
+
+<h1>New post</h1>
+
+{% include "posts/_form.html.jinja" %}
+
+<br>
+
+<div>
+  {{ link_to("Back to posts", posts_path()) }}
+</div>
+
+=== app/views/posts/show.html.jinja ===
+<p style="color: green">{{ notice }}</p>
+
+{% include "posts/_post.html.jinja" %}
+
+<div>
+  {{ link_to("Edit this post", edit_post_path(post)) }} |
+  {{ link_to("Back to posts", posts_path()) }}
+
+  {{ button_to("Destroy this post", post_path(post), method="delete") }}
+</div>
+
+=== app/views/posts/show.json.jinja ===
+{% include "posts/_post.json.jinja" %}
+
+=== config/routes.rs ===
+use nails::Routes;
+#[allow(unused_imports)]
+use crate::app::controllers::*;
+
+pub fn draw(r: &mut Routes) {
+    r.resources::<PostsController>("posts");
+    // Define your application routes per the DSL in the Nails routing docs.
+
+    // Reveal health status on /up that returns 200 if the app boots with no
+    // exceptions, otherwise 500. Can be used by load balancers and uptime
+    // monitors to verify that the app is live.
+    r.get("/up", nails::health::show).as_("nails_health_check");
+
+    // Defines the root path route ("/")
+    // r.root(PostsController::index);
+}
+
+=== db/migrate/00000000000001_create_posts.rs ===
+use nails::migration::*;
+
+pub fn change(m: &mut Schema) {
+    m.create_table("posts", |t| {
+        t.string("title");
+        t.text("body");
+        t.boolean("published");
+        t.decimal("price").precision(10).scale(2);
+        t.datetime("published_at");
+        t.date("publish_on");
+        t.references("author");
+        t.timestamps();
+    });
+}
+
+=== db/migrate/mod.rs ===
+// This file is regenerated by `nails generate`. It lists every migration in
+// db/migrate in version order.
+use nails::Migration;
+
+#[path = "00000000000001_create_posts.rs"]
+mod m00000000000001_create_posts;
+
+pub fn all() -> Vec<Migration> {
+    vec![
+        Migration::new("00000000000001", "CreatePosts", m00000000000001_create_posts::change),
+    ]
+}
+
+=== test/controllers/mod.rs ===
+// Controller tests are added here by `nails generate`.
+mod posts_controller_test;
+
+=== test/controllers/posts_controller_test.rs ===
+use crate::test_helper::*;
+
+fn setup() -> (IntegrationTest, Post) {
+    (app(), fixture::<Post>("one"))
+}
+
+#[test]
+fn should_get_index() {
+    let (mut t, _) = setup();
+    t.get(&t.path("posts"));
+    t.assert_response("success");
+}
+
+#[test]
+fn should_get_new() {
+    let (mut t, _) = setup();
+    t.get(&t.path("new_post"));
+    t.assert_response("success");
+}
+
+#[test]
+fn should_create_post() {
+    let (mut t, post) = setup();
+    assert_difference(|| Post::count().unwrap(), 1, || {
+        t.post(&t.path("posts"), &[("post[title]", post.title.clone()), ("post[body]", post.body.clone()), ("post[published]", post.published.to_string()), ("post[price]", post.price.to_string()), ("post[published_at]", post.published_at.map(|v| v.to_string()).unwrap_or_default()), ("post[publish_on]", post.publish_on.map(|v| v.to_string()).unwrap_or_default()), ("post[author_id]", post.author_id.to_string())]);
+    });
+    t.assert_redirected_to(&t.path_for("post", &Post::last().unwrap().unwrap()));
+}
+
+#[test]
+fn should_show_post() {
+    let (mut t, post) = setup();
+    t.get(&t.path_for("post", &post));
+    t.assert_response("success");
+}
+
+#[test]
+fn should_get_edit() {
+    let (mut t, post) = setup();
+    t.get(&t.path_for("edit_post", &post));
+    t.assert_response("success");
+}
+
+#[test]
+fn should_update_post() {
+    let (mut t, post) = setup();
+    t.patch(&t.path_for("post", &post), &[("post[title]", post.title.clone()), ("post[body]", post.body.clone()), ("post[published]", post.published.to_string()), ("post[price]", post.price.to_string()), ("post[published_at]", post.published_at.map(|v| v.to_string()).unwrap_or_default()), ("post[publish_on]", post.publish_on.map(|v| v.to_string()).unwrap_or_default()), ("post[author_id]", post.author_id.to_string())]);
+    t.assert_redirected_to(&t.path_for("post", &post));
+}
+
+#[test]
+fn should_destroy_post() {
+    let (mut t, post) = setup();
+    assert_difference(|| Post::count().unwrap(), -1, || {
+        t.delete(&t.path_for("post", &post));
+    });
+    t.assert_redirected_to(&t.path("posts"));
+}
+
+=== test/fixtures/posts.yml ===
+# Read about fixtures at https://api.rubyonrails.org/classes/ActiveRecord/FixtureSet.html
+# Load one in a test with `fixture::<Post>("one")`.
+
+one:
+  title: MyString
+  body: MyText
+  published: false
+  price: 9.99
+  published_at: <DATETIME>
+  publish_on: <DATE>
+  author: one
+
+two:
+  title: MyString
+  body: MyText
+  published: false
+  price: 9.99
+  published_at: <DATETIME>
+  publish_on: <DATE>
+  author: one
+
+=== test/models/mod.rs ===
+// Model tests are added here by `nails generate`.
+mod post_test;
+
+=== test/models/post_test.rs ===
+#[allow(unused_imports)]
+use crate::test_helper::*;
+
+// #[test]
+// fn the_truth() {
+//     let _db = setup();
+//     assert!(true);
+// }
+
+=== test/system/application_system_test_case.rs ===
+// Shared setup for system tests, like test/application_system_test_case.rb.
+#![allow(dead_code, unused_imports)]
+
+pub use blog::app::models::*;
+pub use nails::prelude::*;
+pub use nails::system_testing::*;
+pub use nails::testing::{assert_difference, assert_no_difference, deliveries, fixture, fixture_id};
+
+/// A browser session (`ApplicationSystemTestCase`) on a fresh copy of the
+/// fixtures. A failing test saves a screenshot to tmp/screenshots/.
+pub fn browser() -> SystemTest {
+    SystemTest::new(blog::application)
+}
+
+=== test/system/main.rs ===
+// System tests, run with `nails test:system`. Each drives headless Chrome
+// against the app on a random port, one test at a time.
+mod application_system_test_case;
+mod posts_test;
+
+=== test/system/posts_test.rs ===
+use crate::application_system_test_case::*;
+
+fn setup() -> (SystemTest, Post) {
+    (browser(), fixture::<Post>("one"))
+}
+
+#[test]
+fn visiting_the_index() {
+    let (t, _) = setup();
+    t.visit(&t.path("posts"));
+    t.assert_selector_with_text("h1", "Posts");
+}
+
+#[test]
+fn should_create_post() {
+    let (t, post) = setup();
+    t.visit(&t.path("posts"));
+    t.click_on("New post");
+
+    t.fill_in("Author", &post.author_id.to_string());
+    t.fill_in("Body", &post.body);
+    t.fill_in("Price", &post.price.to_string());
+    t.fill_in("Publish on", &post.publish_on.map(|v| v.to_string()).unwrap_or_default());
+    if post.published {
+        t.check("Published");
+    }
+    t.fill_in("Published at", &post.published_at.map(|v| v.strftime("%Y-%m-%dT%H:%M").to_string()).unwrap_or_default());
+    t.fill_in("Title", &post.title);
+
+    t.click_on("Create Post");
+
+    t.assert_text("Post was successfully created");
+    t.click_on("Back to posts");
+}
+
+#[test]
+fn should_update_post() {
+    let (t, post) = setup();
+    t.visit(&t.path_for("post", &post));
+    t.click_on("Edit this post");
+
+    t.fill_in("Author", &post.author_id.to_string());
+    t.fill_in("Body", &post.body);
+    t.fill_in("Price", &post.price.to_string());
+    t.fill_in("Publish on", &post.publish_on.map(|v| v.to_string()).unwrap_or_default());
+    if post.published {
+        t.check("Published");
+    }
+    t.fill_in("Published at", &post.published_at.map(|v| v.strftime("%Y-%m-%dT%H:%M").to_string()).unwrap_or_default());
+    t.fill_in("Title", &post.title);
+
+    t.click_on("Update Post");
+
+    t.assert_text("Post was successfully updated");
+    t.click_on("Back to posts");
+}
+
+#[test]
+fn should_destroy_post() {
+    let (t, post) = setup();
+    t.visit(&t.path_for("post", &post));
+    t.click_on("Destroy this post");
+
+    t.assert_text("Post was successfully destroyed");
+}

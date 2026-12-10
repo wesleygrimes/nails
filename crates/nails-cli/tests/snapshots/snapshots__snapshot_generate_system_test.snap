@@ -1,0 +1,64 @@
+---
+source: crates/nails-cli/tests/snapshots.rs
+expression: "diff_generator(&[], &[\"system_test\", \"posts\"])"
+---
+=== Cargo.toml ===
+[package]
+name = "blog"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+nails = { package = "nails-framework", path = "/workspace/crates/nails" }
+nails-cable = { package = "nails-framework-cable", path = "/workspace/crates/nails-cable" }
+nails-queue = { package = "nails-framework-queue", path = "/workspace/crates/nails-queue" }
+serde = { version = "1", features = ["derive"] }
+
+# `nails test` runs the suite in test/, like Rails' test directory.
+[[test]]
+name = "test"
+path = "test/main.rs"
+
+# System tests drive headless Chrome; the feature stays out of the app binary.
+[dev-dependencies]
+nails = { package = "nails-framework", path = "/workspace/crates/nails", features = ["system-tests"] }
+
+# `nails test:system` runs test/system, one test at a time.
+[[test]]
+name = "system"
+path = "test/system/main.rs"
+
+# Keeps this app out of any enclosing Cargo workspace.
+[workspace]
+
+=== test/system/application_system_test_case.rs ===
+// Shared setup for system tests, like test/application_system_test_case.rb.
+#![allow(dead_code, unused_imports)]
+
+pub use blog::app::models::*;
+pub use nails::prelude::*;
+pub use nails::system_testing::*;
+pub use nails::testing::{assert_difference, assert_no_difference, deliveries, fixture, fixture_id};
+
+/// A browser session (`ApplicationSystemTestCase`) on a fresh copy of the
+/// fixtures. A failing test saves a screenshot to tmp/screenshots/.
+pub fn browser() -> SystemTest {
+    SystemTest::new(blog::application)
+}
+
+=== test/system/main.rs ===
+// System tests, run with `nails test:system`. Each drives headless Chrome
+// against the app on a random port, one test at a time.
+mod application_system_test_case;
+mod posts_test;
+
+=== test/system/posts_test.rs ===
+use crate::application_system_test_case::*;
+
+// #[test]
+// fn visiting_the_index() {
+//     let t = browser();
+//     t.visit(&t.path("posts"));
+//
+//     t.assert_selector_with_text("h1", "Posts");
+// }
