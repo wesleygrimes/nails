@@ -52,6 +52,7 @@ skip = [
   { crate = "phf_shared@0.13", reason = "tokio-postgres" },
   { crate = "rand@0.9", reason = "tungstenite 0.29, via axum ws" },
   { crate = "rand_core@0.9", reason = "rand 0.9, via axum ws (tungstenite 0.29)" },
+  { crate = "sha1@0.10.7", reason = "Axum WebSockets and tungstenite 0.29 still require sha1 0.10" },
   { crate = "syn@2", reason = "der_derive, derive_more-impl and phf_macros" },
 ]
 
