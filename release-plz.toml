@@ -1,0 +1,47 @@
+[workspace]
+changelog_config = "cliff.toml"
+changelog_update = false
+dependencies_update = false
+git_tag_enable = false
+git_release_enable = false
+pr_labels = ["release"]
+pr_name = "chore: release"
+# Pre-1.0 crates release together under docs/versioning.md; semver-checks will
+# fail before the first crates.io publish and on planned 0.x minor breaks.
+semver_check = false
+release_always = false
+
+[[package]]
+name = "nails-framework-macros"
+version_group = "nails"
+
+[[package]]
+name = "nails-framework"
+version_group = "nails"
+
+[[package]]
+name = "nails-framework-queue"
+version_group = "nails"
+
+[[package]]
+name = "nails-framework-cable"
+version_group = "nails"
+
+[[package]]
+name = "nails-framework-cli"
+version_group = "nails"
+changelog_update = true
+changelog_path = "CHANGELOG.md"
+changelog_include = [
+  "nails-framework",
+  "nails-framework-macros",
+  "nails-framework-queue",
+  "nails-framework-cable",
+]
+git_tag_enable = true
+git_tag_name = "v{{ version }}"
+git_release_enable = true
+git_release_name = "v{{ version }}"
+# Marks 0.y.0-alpha.N / -beta.N as GitHub pre-releases and 0.y.z as full releases.
+git_release_type = "auto"
+git_release_latest = true
