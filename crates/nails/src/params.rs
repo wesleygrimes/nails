@@ -281,6 +281,8 @@ impl<T: FromParam> FromParam for Option<T> {
 mod tests {
     use super::*;
 
+    // Rails: ActionController::Parameters#require and #permit
+    // https://api.rubyonrails.org/v8.1.0/classes/ActionController/Parameters.html
     #[test]
     fn require_and_permit() {
         let mut p = Params::new();
@@ -292,6 +294,8 @@ mod tests {
         assert!(matches!(p.require("user"), Err(Error::ParameterMissing(_))));
     }
 
+    // Rails: ActionController::Parameters#expect and nested array params
+    // https://guides.rubyonrails.org/v8.1/action_controller_overview.html#strong-parameters
     #[test]
     fn array_params() {
         let mut p = Params::new();
@@ -314,6 +318,8 @@ mod tests {
         assert!(post.contains_key("tag_ids[]") && post.get_all("tag_ids").is_empty());
     }
 
+    // Rails: config.filter_parameters defaults
+    // https://guides.rubyonrails.org/v8.1/action_controller_overview.html#parameters-filtering
     #[test]
     fn filter_parameters() {
         for name in ["password_confirmation", "email_address", "api_key", "OTP_code", "card_CVV", "authenticity_token"] {

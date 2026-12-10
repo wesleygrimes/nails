@@ -25,6 +25,8 @@ fn create_users(m: &mut Schema) {
     });
 }
 
+// Rails: ActiveModel::SecurePassword#has_secure_password and ActiveRecord::Base.authenticate_by
+// https://api.rubyonrails.org/v8.1.0/classes/ActiveModel/SecurePassword/ClassMethods.html
 #[test]
 fn has_secure_password() {
     // SAFETY: set before anything else in this test binary reads the environment.
