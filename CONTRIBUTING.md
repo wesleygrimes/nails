@@ -63,11 +63,15 @@ show it.
   and associations against a live server. `mise test:postgres` runs it, and CI
   uses Postgres 16. See [Postgres](#postgres) for setup.
 - **Generated-app check** for generators, templates, or anything a new app
-  depends on. [script/e2e.sh](script/e2e.sh) runs `nails new`, runs the
-  generators, migrates, and runs the app's own tests. For example, its
-  `nails g scaffold Post` line fails if the scaffold template produces code
-  that doesn't compile or pass its tests. To cover a new generator, add a
-  line there. `mise e2e`, `mise e2e:api` and `mise e2e:postgres` run it.
+  depends on. [snapshots.rs](crates/nails-cli/tests/snapshots.rs) snapshots
+  `nails new` and every generator so template diffs show up in pull requests;
+  update them after an intentional change with
+  `INSTA_UPDATE=always mise test nails-framework-cli`. [script/e2e.sh](script/e2e.sh)
+  runs `nails new`, runs the generators, migrates, and runs the app's own tests.
+  For example, its `nails g scaffold Post` line fails if the scaffold template
+  produces code that doesn't compile or pass its tests. To cover a new
+  generator, add a line there. `mise e2e`, `mise e2e:api` and `mise e2e:postgres`
+  run it.
 
 ## Before a pull request
 

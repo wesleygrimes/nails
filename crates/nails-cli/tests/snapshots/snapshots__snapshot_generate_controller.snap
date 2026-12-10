@@ -1,0 +1,52 @@
+---
+source: crates/nails-cli/tests/snapshots.rs
+expression: "diff_generator(&[], &[\"controller\", \"Pages\", \"home\", \"about\"])"
+---
+=== app/controllers/mod.rs ===
+// Controllers are added here by `nails generate`.
+pub mod pages_controller;
+pub use pages_controller::PagesController;
+
+=== app/controllers/pages_controller.rs ===
+use nails::prelude::*;
+
+pub struct PagesController;
+
+impl PagesController {
+    // GET /pages/home
+    pub fn home(c: &mut Ctx) -> Result<Response> {
+        c.render(context! {})
+    }
+
+    // GET /pages/about
+    pub fn about(c: &mut Ctx) -> Result<Response> {
+        c.render(context! {})
+    }
+}
+
+=== app/views/pages/about.html.jinja ===
+<h1>Pages#about</h1>
+<p>Find me in app/views/pages/about.html.jinja</p>
+
+=== app/views/pages/home.html.jinja ===
+<h1>Pages#home</h1>
+<p>Find me in app/views/pages/home.html.jinja</p>
+
+=== config/routes.rs ===
+use nails::Routes;
+#[allow(unused_imports)]
+use crate::app::controllers::*;
+
+pub fn draw(r: &mut Routes) {
+    r.get("/pages/about", PagesController::about);
+    r.get("/pages/home", PagesController::home);
+    // Define your application routes per the DSL in the Nails routing docs.
+
+    // Reveal health status on /up that returns 200 if the app boots with no
+    // exceptions, otherwise 500. Can be used by load balancers and uptime
+    // monitors to verify that the app is live.
+    r.get("/up", nails::health::show).as_("nails_health_check");
+
+    // Defines the root path route ("/")
+    // r.root(PostsController::index);
+}
