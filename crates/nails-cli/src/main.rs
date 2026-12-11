@@ -38,8 +38,8 @@ Inside an application:
   nails jobs:clear                           Delete finished jobs older than a day
   nails cable:status | cable:trim            Show Solid Cable counts / trim expired messages
   nails dev:cache                            Toggle development caching (tmp/caching-dev.txt)
-  nails cache:status | cache:clear | cache:expire
-                                             Show cache stats / clear cache / expire Solid Cache entries
+  nails cache:status | cache:expire          Show cache stats / expire Solid Cache entries
+  nails cache:clear                          Clear the cache store (all namespaces, except namespaced Redis)
   nails test                                 Run the test suite (except system tests)
   nails test:system                          Run the system tests in test/system (headless Chrome)
   nails version (-v)                         Show the Nails version";

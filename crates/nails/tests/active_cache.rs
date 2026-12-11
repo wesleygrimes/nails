@@ -6,7 +6,7 @@ use nails::cache::{
     CacheError, CacheEvent, CacheKey, CacheOptions, Compressor, FileStore, MemoryStore, NullStore, Store, StoreOptions, expand_cache_key, subscribe_events,
 };
 use nails::prelude::*;
-use nails::testing::{freeze_time, travel};
+use nails::testing::{freeze_time, travel, travel_to};
 use regex::Regex;
 use tempfile::TempDir;
 
@@ -278,6 +278,59 @@ fn local_cache_records_hits_misses_and_invalidates_on_mutations() {
     let recorded = events.lock().unwrap();
     let local_reads = recorded.iter().filter(|e| e.name == "cache_read.active_support" && e.store.contains("LocalStore")).count();
     assert!(local_reads >= 2, "expected at least 2 LocalStore reads, got {local_reads}");
+}
+
+// Rails: ActiveSupport::Cache::Strategy::LocalCache#read_entry
+// https://api.rubyonrails.org/v8.1.0/classes/ActiveSupport/Cache/Strategy/LocalCache.html
+#[test]
+fn local_cache_rechecks_backing_store_when_local_entry_expires() {
+    let store = MemoryStore::new().into_store();
+
+    freeze_time(|| {
+        let short = CacheOptions::new().expires_in(Duration::from_secs(5));
+        store.write_with("k", &"stale", &short).unwrap();
+        store.write_with("k_fetch", &"stale_fetch", &short).unwrap();
+        store.write_with("k_exist", &"stale_exist", &short).unwrap();
+
+        store.with_local_cache(|| {
+            // Request A populates its thread-local cache before expiry.
+            assert_eq!(store.read::<String>("k").unwrap().as_deref(), Some("stale"));
+            assert_eq!(store.read::<String>("k_fetch").unwrap().as_deref(), Some("stale_fetch"));
+            assert!(store.exist("k_exist").unwrap());
+
+            travel(Duration::from_secs(10), || {
+                let now_b = nails::now();
+                let store_b = store.clone();
+                std::thread::spawn(move || {
+                    travel_to(now_b, || {
+                        store_b.with_local_cache(|| {
+                            let long = CacheOptions::new().expires_in(Duration::from_secs(60));
+                            store_b.write_with("k", &"fresh", &long).unwrap();
+                            store_b.write_with("k_fetch", &"fresh_fetch", &long).unwrap();
+                            store_b.write_with("k_exist", &"fresh_exist", &long).unwrap();
+                        });
+                    });
+                })
+                .join()
+                .unwrap();
+
+                // Request A's expired local copies must be dropped rather than deleting B's fresh entries.
+                assert_eq!(store.read::<String>("k").unwrap().as_deref(), Some("fresh"));
+                let fetched = store
+                    .fetch_with::<String, _>("k_fetch", &CacheOptions::new().race_condition_ttl(Duration::from_secs(30)), |_, _| Ok("regenerated".into()))
+                    .unwrap();
+                assert_eq!(fetched, "fresh_fetch");
+                assert!(store.exist("k_exist").unwrap());
+            });
+        });
+
+        // Verify the shared backing store still holds request B's fresh values after request A ends.
+        travel(Duration::from_secs(10), || {
+            assert_eq!(store.read::<String>("k").unwrap().as_deref(), Some("fresh"));
+            assert_eq!(store.read::<String>("k_fetch").unwrap().as_deref(), Some("fresh_fetch"));
+            assert_eq!(store.read::<String>("k_exist").unwrap().as_deref(), Some("fresh_exist"));
+        });
+    });
 }
 
 #[test]

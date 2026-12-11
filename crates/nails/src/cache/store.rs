@@ -771,17 +771,25 @@ impl Store {
         if let Some(id) = self.inner.local_cache_id()
             && let Some(slot) = local_cache::with_store(id, |local| local.read_entry(store_key).cloned()).flatten()
         {
-            return match slot {
-                LocalSlot::Hit(entry) => Ok((Some(entry), true)),
-                LocalSlot::Miss => Ok((None, true)),
-            };
+            match slot {
+                LocalSlot::Hit(entry) if !entry.is_expired() => return Ok((Some(entry), true)),
+                // Drop expired local copies so a fresher write from another request is read instead of deleted.
+                LocalSlot::Hit(_) => {
+                    self.with_local_mut(|local| {
+                        local.delete_entry(store_key);
+                    });
+                }
+                LocalSlot::Miss => return Ok((None, true)),
+            }
         }
 
         let entry = self.inner.read_entry(store_key, merged)?;
-        self.with_local_mut(|local| {
-            let slot = entry.as_ref().map_or(LocalSlot::Miss, |e| LocalSlot::Hit(e.clone()));
-            local.write_entry(store_key.to_string(), slot);
-        });
+        if entry.as_ref().is_none_or(|e| !e.is_expired()) {
+            self.with_local_mut(|local| {
+                let slot = entry.as_ref().map_or(LocalSlot::Miss, |e| LocalSlot::Hit(e.clone()));
+                local.write_entry(store_key.to_string(), slot);
+            });
+        }
         Ok((entry, false))
     }
 

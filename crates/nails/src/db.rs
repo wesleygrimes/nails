@@ -587,12 +587,16 @@ pub enum Dialect {
     Postgres,
 }
 
+type RollbackHook = Box<dyn FnOnce() + Send>;
+
 /// One database connection. Each thread opens its own on first use (see
 /// `record::with_connection`).
 pub struct Connection {
     backend: Backend,
     /// Open transaction state: idle or nested with its root transaction kind.
     tx: Cell<TxState>,
+    /// Per-transaction-depth hooks run if that transaction (or an enclosing one) rolls back.
+    rollback_hooks: RefCell<Vec<Vec<RollbackHook>>>,
     /// Per-connection SQL query cache (`ActiveRecord::QueryCache`), bound to the
     /// active thread-local query-cache epoch and cleared on writes or rollbacks.
     query_cache: RefCell<ConnectionQueryCache>,
@@ -648,6 +652,7 @@ impl Connection {
             Config::Postgres(conninfo) => Ok(Self {
                 backend: Backend::Postgres(Box::new(postgres::Postgres::connect(conninfo)?)),
                 tx: Cell::default(),
+                rollback_hooks: RefCell::new(Vec::new()),
                 query_cache: RefCell::new(ConnectionQueryCache::Empty),
             }),
             #[cfg(not(feature = "postgres"))]
@@ -671,7 +676,12 @@ impl Connection {
             conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;").map_err(sqlite_error)?;
             conn
         };
-        Ok(Self { backend: Backend::Sqlite(conn), tx: Cell::default(), query_cache: RefCell::new(ConnectionQueryCache::Empty) })
+        Ok(Self {
+            backend: Backend::Sqlite(conn),
+            tx: Cell::default(),
+            rollback_hooks: RefCell::new(Vec::new()),
+            query_cache: RefCell::new(ConnectionQueryCache::Empty),
+        })
     }
 
     /// Clears any memoized `SELECT` results held on this connection.
@@ -797,12 +807,14 @@ impl Connection {
                 };
                 self.execute_batch(sql)?;
                 self.tx.set(TxState::Open { root, depth: NonZeroUsize::MIN });
+                self.rollback_hooks.borrow_mut().push(Vec::new());
                 Ok(())
             }
             TxState::Open { root, depth } => {
                 let sql = format!("SAVEPOINT nails_{}", depth.get());
                 self.execute_batch(&sql)?;
                 self.tx.set(TxState::Open { root, depth: depth.checked_add(1).expect("transaction depth overflow") });
+                self.rollback_hooks.borrow_mut().push(Vec::new());
                 Ok(())
             }
         }
@@ -816,6 +828,14 @@ impl Connection {
     /// Rolls back the innermost open transaction.
     pub fn rollback(&self) -> Result<()> {
         self.finish_tx(false)
+    }
+
+    /// Registers `hook` to run if the current transaction (or an enclosing
+    /// transaction that absorbs it on savepoint commit) rolls back.
+    pub fn after_rollback(&self, hook: impl FnOnce() + Send + 'static) {
+        if let Some(frame) = self.rollback_hooks.borrow_mut().last_mut() {
+            frame.push(Box::new(hook));
+        }
     }
 
     fn finish_tx(&self, commit: bool) -> Result<()> {
@@ -843,7 +863,18 @@ impl Connection {
             }
         };
         self.tx.set(next_state);
-        self.execute_batch(&sql)
+        let frame = self.rollback_hooks.borrow_mut().pop().unwrap_or_default();
+        let res = self.execute_batch(&sql);
+        if !commit || res.is_err() {
+            for hook in frame {
+                hook();
+            }
+        } else if next_depth > 0
+            && let Some(parent) = self.rollback_hooks.borrow_mut().last_mut()
+        {
+            parent.extend(frame);
+        }
+        res
     }
 
     /// Whether the server dropped the connection, so it can't be used again.

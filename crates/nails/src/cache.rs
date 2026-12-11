@@ -101,7 +101,7 @@ impl std::error::Error for CacheError {}
 pub mod backend {
     pub use regex::Regex;
 
-    pub use super::local_cache::next_local_cache_id;
+    pub use super::local_cache::{clear_local_cache, delete_local_entry, next_local_cache_id};
     pub use super::registry::{CacheBackend, active_backend};
     pub use super::store::CacheStore;
 

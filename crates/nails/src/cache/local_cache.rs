@@ -123,6 +123,18 @@ pub fn with_store<R>(id: u64, f: impl FnOnce(&LocalStore) -> R) -> Option<R> {
     LOCAL_CACHE_REGISTRY.with(|r| r.borrow().get(&id).map(f))
 }
 
+/// Removes `key` from the active [`LocalStore`] for `id`, if one is active on this thread.
+pub fn delete_local_entry(id: u64, key: &str) {
+    with_store_mut(id, |store| {
+        store.delete_entry(key);
+    });
+}
+
+/// Clears all entries from the active [`LocalStore`] for `id`, if one is active on this thread.
+pub fn clear_local_cache(id: u64) {
+    with_store_mut(id, LocalStore::clear);
+}
+
 /// Clears all local caches on the current thread (used during test cleanup).
 pub fn clear_all_for_thread() {
     LOCAL_CACHE_REGISTRY.with(|r| r.borrow_mut().clear());

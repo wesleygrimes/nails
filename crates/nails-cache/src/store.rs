@@ -10,7 +10,7 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use nails::cache::backend::{CacheStore, next_local_cache_id};
+use nails::cache::backend::{CacheStore, clear_local_cache, delete_local_entry, next_local_cache_id};
 use nails::cache::{CacheError, Entry, MergedOptions, Store, StoreOptions, truncate_key_bytes};
 use nails::error::{Error, Result};
 use nails::jobs::Job;
@@ -180,6 +180,39 @@ impl SolidCacheStore {
         matches!(db, Some(nails::db::Config::Sqlite(p)) if p.as_os_str() == ":memory:")
     }
 
+    fn invalidate_local_on_rollback(&self, conn: &nails::db::Connection, key: &str) {
+        if conn.transaction_depth() == 0 {
+            return;
+        }
+        let local_id = self.local_cache_id;
+        let owned_key = key.to_string();
+        conn.after_rollback(move || {
+            delete_local_entry(local_id, &owned_key);
+        });
+    }
+
+    fn invalidate_local_keys_on_rollback(&self, conn: &nails::db::Connection, keys: Vec<String>) {
+        if conn.transaction_depth() == 0 || keys.is_empty() {
+            return;
+        }
+        let local_id = self.local_cache_id;
+        conn.after_rollback(move || {
+            for key in &keys {
+                delete_local_entry(local_id, key);
+            }
+        });
+    }
+
+    fn clear_local_on_rollback(&self, conn: &nails::db::Connection) {
+        if conn.transaction_depth() == 0 {
+            return;
+        }
+        let local_id = self.local_cache_id;
+        conn.after_rollback(move || {
+            clear_local_cache(local_id);
+        });
+    }
+
     fn adjust(&self, key: &str, amount: i64, options: &MergedOptions) -> Result<Option<i64>> {
         let key_bytes = key.as_bytes();
         let new_payload = failsafe("increment", "None", None, self.error_handler(), || {
@@ -192,6 +225,7 @@ impl SolidCacheStore {
                     Ok(Some(payload))
                 })?;
                 if wrote {
+                    self.invalidate_local_on_rollback(conn, key);
                     self.track_writes(shard, 1);
                 }
                 Ok(res)
@@ -298,6 +332,7 @@ impl CacheStore for SolidCacheStore {
                         }
                     })?;
                     if did_write {
+                        self.invalidate_local_on_rollback(conn, key);
                         self.track_writes(shard, 1);
                     }
                     Ok(did_write)
@@ -309,6 +344,7 @@ impl CacheStore for SolidCacheStore {
         failsafe("write_entry", "false", false, self.error_handler(), || {
             self.connections.with_connection_for(key_bytes, |shard, conn| {
                 with_postgres_savepoint(conn, |c| entry::write(c, key_bytes, &payload, &self.encryptor))?;
+                self.invalidate_local_on_rollback(conn, key);
                 self.track_writes(shard, 1);
                 Ok(true)
             })
@@ -318,8 +354,13 @@ impl CacheStore for SolidCacheStore {
     fn delete_entry(&self, key: &str, _options: &MergedOptions) -> Result<bool> {
         let key_bytes = key.as_bytes();
         failsafe("delete_entry", "false", false, self.error_handler(), || {
-            self.connections
-                .with_connection_for(key_bytes, |_shard, conn| with_postgres_savepoint(conn, |c| Ok(entry::delete_by_key(c, &[key_bytes.to_vec()])? > 0)))
+            self.connections.with_connection_for(key_bytes, |_shard, conn| {
+                let deleted = with_postgres_savepoint(conn, |c| Ok(entry::delete_by_key(c, &[key_bytes.to_vec()])? > 0))?;
+                if deleted {
+                    self.invalidate_local_on_rollback(conn, key);
+                }
+                Ok(deleted)
+            })
         })
     }
 
@@ -368,6 +409,10 @@ impl CacheStore for SolidCacheStore {
             let ok = failsafe("write_multi_entries", "false", false, self.error_handler(), || {
                 self.connections.with(&shard, |conn| {
                     with_postgres_savepoint(conn, |c| entry::write_multi(c, &shard_entries, &self.encryptor))?;
+                    if conn.transaction_depth() > 0 {
+                        let keys = shard_entries.iter().map(|(k, _)| String::from_utf8_lossy(k).into_owned()).collect();
+                        self.invalidate_local_keys_on_rollback(conn, keys);
+                    }
                     self.track_writes(&shard, count);
                     Ok(true)
                 })
@@ -388,7 +433,14 @@ impl CacheStore for SolidCacheStore {
         let mut total = 0;
         for (shard, shard_keys) in grouped {
             let deleted = failsafe("delete_multi_entries", "0", 0, self.error_handler(), || {
-                self.connections.with(&shard, |conn| with_postgres_savepoint(conn, |c| entry::delete_by_key(c, &shard_keys)))
+                self.connections.with(&shard, |conn| {
+                    let count = with_postgres_savepoint(conn, |c| entry::delete_by_key(c, &shard_keys))?;
+                    if count > 0 && conn.transaction_depth() > 0 {
+                        let keys = shard_keys.iter().map(|k| String::from_utf8_lossy(k).into_owned()).collect();
+                        self.invalidate_local_keys_on_rollback(conn, keys);
+                    }
+                    Ok(count)
+                })
             })?;
             total += deleted;
         }
@@ -414,7 +466,9 @@ impl CacheStore for SolidCacheStore {
                     with_postgres_savepoint(conn, |c| match self.config.clear_with {
                         ClearWith::Truncate => entry::clear_truncate(c),
                         ClearWith::Delete => entry::clear_delete(c),
-                    })
+                    })?;
+                    self.clear_local_on_rollback(conn);
+                    Ok(())
                 })
             })?;
         }
