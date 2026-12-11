@@ -282,8 +282,8 @@ pt:
 
     // --- Direct API + Fallbacks + available_locales enforcement ---
     assert_eq!(i18n::t("hello"), "Hello world");
-    assert_eq!(i18n::t_bang("hello").unwrap(), "Hello world");
-    assert!(matches!(i18n::t_bang("no.such.key"), Err(Error::I18n(I18nError::MissingTranslation { .. }))));
+    assert_eq!(i18n::translate("hello").try_resolve().unwrap(), "Hello world");
+    assert!(matches!(i18n::translate("no.such.key").try_resolve(), Err(Error::I18n(I18nError::MissingTranslation { .. }))));
     assert!(matches!(i18n::set_locale("zz"), Err(Error::I18n(I18nError::InvalidLocale { .. }))));
     // pt-BR falls back to pt for `hello`, and to default_locale `en` for keys missing in pt.
     assert_eq!(i18n::translate("hello").locale("pt-BR").resolve(), "Olá mundo");

@@ -619,11 +619,6 @@ impl Ctx {
         self.translate(key).resolve()
     }
 
-    /// Strict variant of [`Ctx::t`], returning `Err(Error::I18n(..))` when missing.
-    pub fn t_bang(&self, key: &str) -> Result<String> {
-        self.translate(key).try_resolve()
-    }
-
     /// Consuming translation builder with controller lazy lookup (`".created"`).
     pub fn translate<'a>(&self, key: &'a str) -> crate::i18n::Translate<'a> {
         if let Some(rest) = key.strip_prefix('.') {
@@ -647,11 +642,6 @@ impl Ctx {
     /// `AbstractController::Translation#l`
     pub fn l<T: crate::i18n::Localizable + ?Sized>(&self, value: &T) -> String {
         crate::i18n::l(value)
-    }
-
-    /// Strict variant of [`Ctx::l`].
-    pub fn l_bang<T: crate::i18n::Localizable + ?Sized>(&self, value: &T) -> Result<String> {
-        crate::i18n::l_bang(value)
     }
 
     pub(crate) fn csrf_token(&mut self) -> String {

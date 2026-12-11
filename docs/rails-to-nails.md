@@ -184,7 +184,7 @@ When a gap closes, update its row in the same pull request.
 |---|---|
 | `config/locales/*.yml` | Same YAML files, auto-loaded at boot and reloaded on edit in development |
 | `config.i18n.default_locale`, `available_locales`, `fallbacks`, `raise_on_missing_translations` | `Application::new(...).i18n(\|c\| { c.default_locale("en").available_locales(["en", "es"]).fallbacks(Fallbacks::DefaultLocale); })` |
-| `I18n.t("key")`, `I18n.t!("key")`, `I18n.t("k", count: 2, name: "Ada")` | `nails::i18n::t("key")`, `nails::i18n::t_bang("key")?`, `nails::i18n::translate("k").count(2).var("name", "Ada").resolve()` |
+| `I18n.t("key")`, `I18n.t!("key")`, `I18n.t("k", count: 2, name: "Ada")` | `nails::i18n::t("key")`, `nails::i18n::translate("key").try_resolve()?`, `nails::i18n::translate("k").count(2).var("name", "Ada").resolve()` |
 | `I18n.l(time, format: :short)` | `nails::i18n::l(&time)`, `nails::i18n::localize(&time).format("short").resolve()` |
 | `I18n.with_locale(:es) { ... }` | `nails::i18n::with_locale("es", \|\| ...)?` (thread-local locale is reset automatically after every HTTP request, job and test) |
 | `t(".success")` in controller, `default_url_options` | `c.t(".success")` (`<controller>.<action>.<key>` → `<controller>.<key>`), `c.set_locale("es")?`, `Controller::default_url_options` |

@@ -375,12 +375,6 @@ pub fn t(key: &str) -> String {
     translate(key).resolve()
 }
 
-/// `I18n.t!("hello")`: looks up `key`, returning `Err(Error::I18n(MissingTranslation))`
-/// when missing (Nails' `_bang` convention).
-pub fn t_bang(key: &str) -> Result<String> {
-    translate(key).try_resolve()
-}
-
 /// Starts a consuming translation builder for `key`.
 pub fn translate<'a>(key: impl Into<Cow<'a, str>>) -> Translate<'a> {
     Translate::new(key)
@@ -594,11 +588,6 @@ pub(crate) fn customize_full_message() -> bool {
 /// `I18n.l(date_or_time)` using the `"default"` format for the current locale.
 pub fn l<T: Localizable + ?Sized>(value: &T) -> String {
     localize(value).resolve()
-}
-
-/// `I18n.l!(date_or_time)` returning `Err` if the locale or format is missing.
-pub fn l_bang<T: Localizable + ?Sized>(value: &T) -> Result<String> {
-    localize(value).try_resolve()
 }
 
 /// Starts a consuming localization builder (`i18n::localize(&dt).format("short").locale("es").resolve()`).
