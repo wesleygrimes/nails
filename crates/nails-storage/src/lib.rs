@@ -338,6 +338,27 @@ fn run_status() -> Result<()> {
     Ok(())
 }
 
+fn next_migration_version(migrate_dir: &Path) -> String {
+    let mut ts: u64 = nails::now().strftime("%Y%m%d%H%M%S").to_string().parse().unwrap_or(1);
+    let max_existing = std::fs::read_dir(migrate_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let trimmed = name.strip_prefix('m').unwrap_or(&name);
+            let digits = trimmed.split('_').next()?;
+            digits.parse::<u64>().ok()
+        })
+        .max();
+    if let Some(max_v) = max_existing
+        && ts <= max_v
+    {
+        ts = max_v.saturating_add(1);
+    }
+    ts.to_string()
+}
+
 fn run_install_migration(root: &Path) -> Result<()> {
     let migrate_dir = root.join("db/migrate");
     std::fs::create_dir_all(&migrate_dir)?;
@@ -345,19 +366,20 @@ fn run_install_migration(root: &Path) -> Result<()> {
         println!("Active Storage migration already exists in db/migrate/");
         return Ok(());
     }
-    let version = nails::now().strftime("%Y%m%d%H%M%S").to_string();
-    let stem = format!("m{version}_create_active_storage_tables");
-    std::fs::write(migrate_dir.join(format!("{stem}.rs")), schema::INSTALL_MIGRATION_SOURCE)?;
-    println!("      create  db/migrate/{stem}.rs");
+    let version = next_migration_version(&migrate_dir);
+    let filename = format!("{version}_create_active_storage_tables.rs");
+    let mod_name = format!("m{version}_create_active_storage_tables");
+    std::fs::write(migrate_dir.join(&filename), schema::INSTALL_MIGRATION_SOURCE)?;
+    println!("      create  db/migrate/{filename}");
 
     let mod_path = migrate_dir.join("mod.rs");
     if mod_path.exists() {
         let mut contents = std::fs::read_to_string(&mod_path)?;
-        let mod_decl = format!("mod {stem};");
+        let mod_decl = format!("#[path = \"{filename}\"]\nmod {mod_name};");
         if !contents.contains(&mod_decl) {
             contents = format!("{mod_decl}\n{contents}");
         }
-        let entry = format!("        Migration::new(\"{version}\", \"create_active_storage_tables\", {stem}::change),");
+        let entry = format!("        Migration::new(\"{version}\", \"CreateActiveStorageTables\", {mod_name}::change),");
         if !contents.contains(&entry)
             && let Some(idx) = contents.rfind(']')
         {
@@ -367,4 +389,42 @@ fn run_install_migration(root: &Path) -> Result<()> {
         println!("      update  db/migrate/mod.rs");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_migration_version_advances_past_existing_migrations_in_same_second() {
+        let dir = tempfile::tempdir().unwrap();
+        let now_str = nails::now().strftime("%Y%m%d%H%M%S").to_string();
+        let now_num: u64 = now_str.parse().unwrap();
+        let future = now_num + 5;
+        std::fs::write(dir.path().join(format!("{future}_create_comments.rs")), "").unwrap();
+        assert_eq!(next_migration_version(dir.path()), (future + 1).to_string());
+    }
+
+    #[test]
+    fn install_migration_uses_digit_prefixed_filename_and_updates_mod() {
+        let root = tempfile::tempdir().unwrap();
+        let migrate_dir = root.path().join("db/migrate");
+        std::fs::create_dir_all(&migrate_dir).unwrap();
+        let now_num: u64 = nails::now().strftime("%Y%m%d%H%M%S").to_string().parse().unwrap();
+        let existing = now_num + 10;
+        std::fs::write(migrate_dir.join(format!("{existing}_create_posts.rs")), "").unwrap();
+        std::fs::write(migrate_dir.join("mod.rs"), "use nails::Migration;\n\npub fn all() -> Vec<Migration> {\n    vec![\n    ]\n}\n").unwrap();
+
+        run_install_migration(root.path()).unwrap();
+
+        let expected_version = (existing + 1).to_string();
+        let expected_file = format!("{expected_version}_create_active_storage_tables.rs");
+        assert!(migrate_dir.join(&expected_file).exists());
+        let mod_rs = std::fs::read_to_string(migrate_dir.join("mod.rs")).unwrap();
+        assert!(mod_rs.contains(&format!("#[path = \"{expected_file}\"]")));
+        assert!(mod_rs.contains(&format!("mod m{expected_version}_create_active_storage_tables;")));
+        assert!(mod_rs.contains(&format!(
+            "Migration::new(\"{expected_version}\", \"CreateActiveStorageTables\", m{expected_version}_create_active_storage_tables::change),"
+        )));
+    }
 }
