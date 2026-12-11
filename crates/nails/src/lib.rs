@@ -53,7 +53,9 @@ pub use minijinja::context;
 pub use nails_macros::Model;
 pub use nails_macros::{channel, model};
 pub use params::Params;
-pub use record::{Callbacks, CollectionCacheKey, Comparison, Errors, Grouped, Model, Numericality, Relation, ToParam, Validations, transaction};
+pub use record::{
+    Callbacks, CollectionCacheKey, Comparison, Errors, Grouped, Model, Numericality, OptionalRecord, Relation, ToParam, Validations, transaction,
+};
 pub use routing::{Resources, Routes};
 pub use serde_json::json;
 pub use token::GeneratesTokenFor;
@@ -122,8 +124,9 @@ pub mod prelude {
         ActionData, Association, Backoff, Broadcastable, Cable, CableError, Cache, CacheControl, CacheError, CacheKey, CacheOptions, CacheVisibility,
         Callbacks, Channel, ChannelCtx, CollectionCacheKey, CommandNext, Comparison, ConcurrencyLimit, Connection, ConnectionCtx, Controller, Ctx, Date,
         DateTime, Decimal, Disposition, EnqueueCtx, EnqueuedJob, Error, Errors, FileStore, GeneratesTokenFor, HasCurrent, Job, JobCtx, JobError, Json, Loaded,
-        Mail, MemoryStore, Model, NullStore, Numericality, OnConflict, OnError, Params, PeriodicTimer, RecordRef, Relation, Response, Result, RetryPolicy,
-        Routes, Store, StoreOptions, ToParam, TurboBroadcast, TurboStreams, Validations, WriteOptions, context, dom_id, dom_id_with, json, transaction,
+        Mail, MemoryStore, Model, NullStore, Numericality, OnConflict, OnError, OptionalRecord, Params, PeriodicTimer, RecordRef, Relation, Response, Result,
+        RetryPolicy, Routes, Store, StoreOptions, ToParam, TurboBroadcast, TurboStreams, Validations, WriteOptions, context, dom_id, dom_id_with, json,
+        transaction,
     };
 }
 
