@@ -336,16 +336,10 @@ impl Blob {
         verifier()?.generate(&self.id, Some(BLOB_ATTACHABLE_PURPOSE), Some(expires_in.unwrap_or(ATTACHABLE_EXPIRES_IN)), None)
     }
 
+    /// Invalid or expired signatures return an error. A valid ID for a deleted blob returns `None`.
     pub fn find_signed(id: &str, purpose: Option<&str>) -> Result<Option<Self>> {
-        let Some(blob_id) = verifier()?.verified::<i64>(id, Some(purpose.unwrap_or(BLOB_SIGNED_ID_PURPOSE))) else {
-            return Ok(None);
-        };
-        Self::find_by("id", blob_id)
-    }
-
-    pub fn find_signed_bang(id: &str, purpose: Option<&str>) -> Result<Self> {
         let blob_id: i64 = verifier()?.verify(id, Some(purpose.unwrap_or(BLOB_SIGNED_ID_PURPOSE)))?;
-        Self::find(blob_id)
+        Self::find_by("id", blob_id)
     }
 
     /// Resolves a signed ID submitted when attaching a blob to a model: accepts dedicated

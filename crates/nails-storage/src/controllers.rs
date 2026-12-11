@@ -152,7 +152,10 @@ fn send_representation_stream(c: &mut Ctx, rep: &Representation, disposition: Op
 
 fn find_blob_param(c: &Ctx, key: &str) -> Result<Option<Blob>> {
     let Some(signed) = c.params().get(key) else { return Ok(None) };
-    Blob::find_signed(signed, None)
+    match Blob::find_signed(signed, None) {
+        Err(Error::Storage(StorageError::InvalidSignature(_))) => Ok(None),
+        result => result,
+    }
 }
 
 fn resolve_representation(c: &Ctx) -> Result<Option<Representation>> {

@@ -108,10 +108,9 @@ fn blob_lifecycle_signed_id_open_and_unattached() {
 
     // signed_id roundtrip and tamper rejection
     let sid = blob.signed_id(None, None, None).unwrap();
-    let found = Blob::find_signed_bang(&sid, None).unwrap();
+    let found = Blob::find_signed(&sid, None).unwrap().expect("signed blob");
     assert_eq!(found.id, blob.id);
-    assert!(Blob::find_signed("not-a-valid-token", None).unwrap().is_none());
-    let err = Blob::find_signed_bang("not-a-valid-token", None).unwrap_err();
+    let err = Blob::find_signed("not-a-valid-token", None).unwrap_err();
     assert!(matches!(err, Error::Storage(StorageError::InvalidSignature(_))));
 
     // open downloads to a tempfile with validated extension
@@ -133,6 +132,7 @@ fn blob_lifecycle_signed_id_open_and_unattached() {
     let svc = blob.service().unwrap();
     assert!(svc.exists(&key).unwrap());
     blob.purge().unwrap();
+    assert!(Blob::find_signed(&sid, None).unwrap().is_none());
     assert!(!svc.exists(&key).unwrap());
     assert!(Blob::find_by_key(&key).unwrap().is_none());
 }
