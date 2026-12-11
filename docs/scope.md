@@ -32,7 +32,8 @@ These differ on purpose because Nails is Rust. They aren't gaps to close.
 
 - **Rust syntax for Ruby idioms.** Ruby DSLs become macros and attributes
   (`#[nails::model]`, `#[has_many(Comment)]`). Exceptions become `Result` and
-  `?`. Bang methods end in `_bang` (`find_by_bang`). Types are spelled out
+  `?`. Finders like `find_by` return `Result<Option<T>>`. Use
+  `find_by(...)?.or_not_found()?` when a record is required. Types are spelled out
   where Ruby infers them (`pluck::<String>("title")`). Scopes are plain
   associated functions. Views use Jinja templates instead of ERB.
 - **Synchronous app code.** Models, controllers, jobs and tests are plain

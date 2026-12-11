@@ -51,7 +51,7 @@ pub use minijinja::context;
 pub use nails_macros::Model;
 pub use nails_macros::{channel, model};
 pub use params::Params;
-pub use record::{Callbacks, Comparison, Errors, Grouped, Model, Numericality, Relation, ToParam, Validations, transaction};
+pub use record::{Callbacks, Comparison, Errors, Grouped, Model, Numericality, OptionalRecord, Relation, ToParam, Validations, transaction};
 pub use routing::{Resources, Routes};
 pub use serde_json::json;
 pub use token::GeneratesTokenFor;
@@ -119,8 +119,8 @@ pub mod prelude {
     pub use crate::{
         ActionData, Association, Backoff, Broadcastable, Cable, CableError, Callbacks, Channel, ChannelCtx, CommandNext, Comparison, ConcurrencyLimit,
         Connection, ConnectionCtx, Controller, Ctx, Date, DateTime, Decimal, Disposition, EnqueueCtx, EnqueuedJob, Error, Errors, GeneratesTokenFor,
-        HasCurrent, Job, JobCtx, JobError, Json, Loaded, Mail, Model, Numericality, OnConflict, OnError, Params, PeriodicTimer, RecordRef, Relation, Response,
-        Result, RetryPolicy, Routes, ToParam, TurboBroadcast, TurboStreams, Validations, context, dom_id, dom_id_with, json, transaction,
+        HasCurrent, Job, JobCtx, JobError, Json, Loaded, Mail, Model, Numericality, OnConflict, OnError, OptionalRecord, Params, PeriodicTimer, RecordRef,
+        Relation, Response, Result, RetryPolicy, Routes, ToParam, TurboBroadcast, TurboStreams, Validations, context, dom_id, dom_id_with, json, transaction,
     };
 }
 
