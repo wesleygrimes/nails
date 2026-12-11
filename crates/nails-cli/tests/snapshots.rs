@@ -19,6 +19,7 @@ fn run_nails(cwd: &Path, args: &[&str]) {
         .env("NAILS_PATH", "/workspace/crates/nails")
         .env("NAILS_QUEUE_PATH", "/workspace/crates/nails-queue")
         .env("NAILS_CABLE_PATH", "/workspace/crates/nails-cable")
+        .env("NAILS_CACHE_PATH", "/workspace/crates/nails-cache")
         .env("NAILS_STORAGE_PATH", "/workspace/crates/nails-storage")
         .output()
         .expect("run nails binary");

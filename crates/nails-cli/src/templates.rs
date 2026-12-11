@@ -10,6 +10,7 @@ edition = "2024"
 [dependencies]
 nails = { package = "nails-framework", path = "__NAILS_PATH__" }
 nails-cable = { package = "nails-framework-cable", path = "__NAILS_CABLE_PATH__" }
+nails-cache = { package = "nails-framework-cache", path = "__NAILS_CACHE_PATH__" }
 nails-queue = { package = "nails-framework-queue", path = "__NAILS_QUEUE_PATH__" }
 nails-storage = { package = "nails-framework-storage", path = "__NAILS_STORAGE_PATH__" }
 serde = { version = "1", features = ["derive"] }
@@ -109,6 +110,7 @@ pub fn application() -> nails::Application {
         .routes(routes::draw)
         .jobs(app::jobs::register)
         .cable(app::channels::register)
+        .cache(nails_cache::install)
         .storage(nails_storage::install)
         .migrations(migrate::all())
         .seeds(seeds::run)
@@ -232,6 +234,59 @@ production:
   adapter: redis
   # Reads REDIS_URL from the environment when `url:` is omitted (defaults to redis://127.0.0.1:6379/0).
   channel_prefix: __APP___production
+"##;
+
+    pub const CACHE_YML: &str = r##"default: &default
+  store_options:
+    # Cap age of oldest cache entry to fulfill retention policies
+    # max_age: 60.days
+    max_size: 256.megabytes
+
+development:
+  adapter: memory_store
+  # Toggle development caching on/off with `nails dev:cache` (creates tmp/caching-dev.txt).
+  dev_cache: true
+
+test:
+  adapter: null_store
+
+production:
+  <<: *default
+  adapter: solid_cache
+  store_options:
+    max_size: 256.megabytes
+    namespace: __APP___production
+  # Other production adapters:
+  #   adapter: redis      # requires `features = ["redis"]` on `nails-cache` (reads REDIS_URL)
+  #   adapter: memcache   # reads MEMCACHE_SERVERS or `servers:`
+"##;
+
+    pub const CACHE_YML_REDIS: &str = r##"development:
+  adapter: memory_store
+  # Toggle development caching on/off with `nails dev:cache` (creates tmp/caching-dev.txt).
+  dev_cache: true
+
+test:
+  adapter: null_store
+
+production:
+  adapter: redis
+  # Reads REDIS_URL from the environment when `url:` is omitted (defaults to redis://127.0.0.1:6379/0).
+  namespace: __APP___production
+"##;
+
+    pub const CACHE_YML_MEMCACHE: &str = r##"development:
+  adapter: memory_store
+  # Toggle development caching on/off with `nails dev:cache` (creates tmp/caching-dev.txt).
+  dev_cache: true
+
+test:
+  adapter: null_store
+
+production:
+  adapter: memcache
+  # Reads MEMCACHE_SERVERS from the environment when `servers:` is omitted (defaults to 127.0.0.1:11211).
+  namespace: __APP___production
 "##;
 
     pub const JOBS_MOD: &str = r##"// Jobs are added here by `nails generate job`. Workers only run jobs

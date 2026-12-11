@@ -114,7 +114,7 @@ fn send_blob_stream(c: &mut Ctx, blob: &Blob, disposition: Option<&str>) -> Resu
         c.expires_now();
         return c.head(404);
     }
-    c.http_cache_forever(true, Some(blob.created_at));
+    c.http_cache_forever(true);
     let disp = blob.forced_disposition_for_serving().unwrap_or_else(|| parse_disposition(disposition));
     let disp_header = content_disposition_header(disp, Some(&blob.filename().sanitized()));
     let ct = blob.content_type_for_serving();
@@ -136,7 +136,7 @@ fn send_representation_stream(c: &mut Ctx, rep: &Representation, disposition: Op
         c.expires_now();
         return c.head(404);
     }
-    c.http_cache_forever(true, Some(rep.blob().created_at));
+    c.http_cache_forever(true);
     let disp = rep.forced_disposition_for_serving()?.unwrap_or_else(|| parse_disposition(disposition));
     let disp_header = content_disposition_header(disp, Some(&rep.filename()?.sanitized()));
     let ct = rep.content_type_for_serving()?;
@@ -171,7 +171,7 @@ pub struct BlobsRedirectController;
 impl BlobsRedirectController {
     pub fn show(c: &mut Ctx) -> Result<Response> {
         let Some(blob) = find_blob_param(c, "signed_id")? else { return c.head(404) };
-        c.expires_in(config().service_urls_expire_in, false);
+        c.expires_in(config().service_urls_expire_in, nails::CacheControl::private());
         let disp = parse_disposition(c.params().get("disposition"));
         let url = blob.url(None, disp, None)?;
         c.redirect_to_external(&url)
@@ -203,7 +203,7 @@ pub struct RepresentationsRedirectController;
 impl RepresentationsRedirectController {
     pub fn show(c: &mut Ctx) -> Result<Response> {
         let Some(rep) = resolve_representation(c)? else { return c.head(404) };
-        c.expires_in(config().service_urls_expire_in, false);
+        c.expires_in(config().service_urls_expire_in, nails::CacheControl::private());
         let disp = parse_disposition(c.params().get("disposition"));
         let url = rep.url(None, disp)?;
         c.redirect_to_external(&url)

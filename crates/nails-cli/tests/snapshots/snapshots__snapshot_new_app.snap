@@ -22,6 +22,7 @@ edition = "2024"
 [dependencies]
 nails = { package = "nails-framework", path = "/workspace/crates/nails" }
 nails-cable = { package = "nails-framework-cable", path = "/workspace/crates/nails-cable" }
+nails-cache = { package = "nails-framework-cache", path = "/workspace/crates/nails-cache" }
 nails-queue = { package = "nails-framework-queue", path = "/workspace/crates/nails-queue" }
 nails-storage = { package = "nails-framework-storage", path = "/workspace/crates/nails-storage" }
 serde = { version = "1", features = ["derive"] }
@@ -154,6 +155,31 @@ production:
   # Other production adapters (enable matching Cargo features on `nails-cable`):
   #   adapter: postgresql   # requires `features = ["postgres"]` (8 KB NOTIFY limit)
   #   adapter: redis        # requires `features = ["redis"]` (reads REDIS_URL when `url:` is omitted)
+
+=== config/cache.yml ===
+default: &default
+  store_options:
+    # Cap age of oldest cache entry to fulfill retention policies
+    # max_age: 60.days
+    max_size: 256.megabytes
+
+development:
+  adapter: memory_store
+  # Toggle development caching on/off with `nails dev:cache` (creates tmp/caching-dev.txt).
+  dev_cache: true
+
+test:
+  adapter: null_store
+
+production:
+  <<: *default
+  adapter: solid_cache
+  store_options:
+    max_size: 256.megabytes
+    namespace: blog_production
+  # Other production adapters:
+  #   adapter: redis      # requires `features = ["redis"]` on `nails-cache` (reads REDIS_URL)
+  #   adapter: memcache   # reads MEMCACHE_SERVERS or `servers:`
 
 === config/credentials.yml.enc ===
 <ENCRYPTED_CREDENTIALS>
@@ -651,6 +677,7 @@ pub fn application() -> nails::Application {
         .routes(routes::draw)
         .jobs(app::jobs::register)
         .cable(app::channels::register)
+        .cache(nails_cache::install)
         .storage(nails_storage::install)
         .migrations(migrate::all())
         .seeds(seeds::run)

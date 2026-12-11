@@ -14,7 +14,7 @@ use std::process::{Command, exit};
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const USAGE: &str = "Usage:
-  nails new APP_PATH [--api] [-d DATABASE] [--cable ADAPTER]
+  nails new APP_PATH [--api] [-d DATABASE] [--cable ADAPTER] [--cache ADAPTER]
                                              Create a new Nails application
 
 Inside an application:
@@ -37,6 +37,9 @@ Inside an application:
   nails jobs:status | jobs:work_off          Show queue counts / run due jobs once
   nails jobs:clear                           Delete finished jobs older than a day
   nails cable:status | cable:trim            Show Solid Cable counts / trim expired messages
+  nails dev:cache                            Toggle development caching (tmp/caching-dev.txt)
+  nails cache:status | cache:expire          Show cache stats / expire Solid Cache entries
+  nails cache:clear                          Clear the cache store (all namespaces, except namespaced Redis)
   nails active_storage:install               Generate Active Storage tables migration
   nails storage:status                       Show Active Storage service and table counts
   nails test                                 Run the test suite (except system tests)
@@ -79,11 +82,18 @@ fn main() {
         }),
         "credentials:edit" => app_root().and_then(|root| credentials::edit(&root, rest)),
         "credentials:show" => app_root().and_then(|root| credentials::show(&root, rest)),
+        "dev:cache" => app_root().and_then(|root| toggle_dev_cache(&root)),
         "console" | "c" => app_root().and_then(|root| runner::console(&root)),
         "runner" | "r" => app_root().and_then(|root| runner::runner(&root, rest)),
         "dbconsole" | "db" => app_root().and_then(|root| runner::dbconsole(&root)),
         "routes" | "jobs" => app_root().map(|root| cargo(&root, &["run", "--quiet", "--"], &args)),
-        c if c.starts_with("db:") || c.starts_with("jobs:") || c.starts_with("cable:") || c.starts_with("active_storage:") || c.starts_with("storage:") => {
+        c if c.starts_with("db:")
+            || c.starts_with("jobs:")
+            || c.starts_with("cable:")
+            || c.starts_with("cache:")
+            || c.starts_with("active_storage:")
+            || c.starts_with("storage:") =>
+        {
             app_root().map(|root| cargo(&root, &["run", "--quiet", "--"], &args))
         }
         other => Err(format!("Unrecognized command \"{other}\"\n\n{USAGE}")),
@@ -92,6 +102,21 @@ fn main() {
         eprintln!("{e}");
         exit(1);
     }
+}
+
+/// `bin/rails dev:cache`: toggles `tmp/caching-dev.txt` to enable or disable caching in development.
+fn toggle_dev_cache(root: &Path) -> Result<(), String> {
+    let marker = root.join("tmp/caching-dev.txt");
+    if marker.exists() {
+        std::fs::remove_file(&marker).map_err(|e| format!("Could not remove {}: {e}", marker.display()))?;
+        println!("Development mode is no longer being cached.");
+    } else {
+        let tmp_dir = root.join("tmp");
+        std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("Could not create {}: {e}", tmp_dir.display()))?;
+        std::fs::write(&marker, "").map_err(|e| format!("Could not create {}: {e}", marker.display()))?;
+        println!("Development mode is now being cached.");
+    }
+    Ok(())
 }
 
 /// Walks up from the current directory to the app root (has `config/routes.rs`).
@@ -159,6 +184,22 @@ pub fn cable_crate_path() -> PathBuf {
     )
 }
 
+/// Where the `nails-cache` crate lives, for the generated app's Cargo.toml.
+pub fn cache_crate_path() -> PathBuf {
+    std::env::var("NAILS_CACHE_PATH").map_or_else(
+        |_| {
+            let sibling = framework_path().parent().map(|p| p.join("nails-cache"));
+            if let Some(p) = sibling
+                && p.exists()
+            {
+                return p;
+            }
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../nails-cache").canonicalize().expect("nails-cache crate path")
+        },
+        PathBuf::from,
+    )
+}
+
 /// Where the `nails-storage` crate lives, for the generated app's Cargo.toml.
 pub fn storage_crate_path() -> PathBuf {
     std::env::var("NAILS_STORAGE_PATH").map_or_else(
@@ -174,7 +215,6 @@ pub fn storage_crate_path() -> PathBuf {
         PathBuf::from,
     )
 }
-
 /// Writes a file, printing Rails' `create` line. Never overwrites.
 pub fn create_file(root: &Path, rel: &str, contents: &str) -> Result<(), String> {
     let path = root.join(rel);

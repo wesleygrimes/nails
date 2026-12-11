@@ -386,10 +386,145 @@ pub struct Ctx {
     pub(crate) current: HashMap<TypeId, Box<dyn Any>>,
     /// Validators from `fresh_when`, added to a successful response.
     pub(crate) validators: Vec<(String, String)>,
-    /// Cache headers from `expires_in` / `expires_now` / `http_cache_forever`.
-    pub(crate) cache_headers: Vec<(String, String)>,
+    /// `Cache-Control` directive set by `expires_in`, `expires_now`, or `http_cache_forever`.
+    pub(crate) cache_control: Option<String>,
+    /// Controller-wide fragment cache key prefixes (`AbstractController::Caching::Fragments.fragment_cache_key`).
+    pub(crate) fragment_cache_keys: Vec<String>,
     /// `request.session_options[:skip] = true` (prevents emitting a session `Set-Cookie`).
     pub(crate) skip_session: bool,
+}
+
+/// Cache visibility directive for [`CacheControl`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CacheVisibility {
+    #[default]
+    Private,
+    Public,
+}
+
+/// Options for [`Ctx::expires_in`] (`ActionController::ConditionalGet#expires_in`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CacheControl {
+    /// Emits `Cache-Control: no-store` (mutually exclusive with `max-age` caching).
+    NoStore,
+    /// Emits `max-age=<duration>` with explicit visibility and revalidation directives.
+    Cacheable {
+        visibility: CacheVisibility,
+        must_revalidate: bool,
+        immutable: bool,
+        stale_while_revalidate: Option<Duration>,
+        stale_if_error: Option<Duration>,
+        s_maxage: Option<Duration>,
+    },
+}
+
+impl Default for CacheControl {
+    fn default() -> Self {
+        Self::private()
+    }
+}
+
+impl CacheControl {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn public() -> Self {
+        Self::Cacheable {
+            visibility: CacheVisibility::Public,
+            must_revalidate: false,
+            immutable: false,
+            stale_while_revalidate: None,
+            stale_if_error: None,
+            s_maxage: None,
+        }
+    }
+
+    pub fn private() -> Self {
+        Self::Cacheable {
+            visibility: CacheVisibility::Private,
+            must_revalidate: false,
+            immutable: false,
+            stale_while_revalidate: None,
+            stale_if_error: None,
+            s_maxage: None,
+        }
+    }
+
+    pub fn no_store(self, enabled: bool) -> Self {
+        if enabled {
+            Self::NoStore
+        } else {
+            match self {
+                Self::NoStore => Self::private(),
+                other @ Self::Cacheable { .. } => other,
+            }
+        }
+    }
+
+    pub fn must_revalidate(mut self, enabled: bool) -> Self {
+        if let Self::Cacheable { must_revalidate, .. } = &mut self {
+            *must_revalidate = enabled;
+        }
+        self
+    }
+
+    pub fn immutable(mut self, enabled: bool) -> Self {
+        if let Self::Cacheable { immutable, .. } = &mut self {
+            *immutable = enabled;
+        }
+        self
+    }
+
+    pub fn stale_while_revalidate(mut self, duration: Duration) -> Self {
+        if let Self::Cacheable { stale_while_revalidate, .. } = &mut self {
+            *stale_while_revalidate = Some(duration);
+        }
+        self
+    }
+
+    pub fn stale_if_error(mut self, duration: Duration) -> Self {
+        if let Self::Cacheable { stale_if_error, .. } = &mut self {
+            *stale_if_error = Some(duration);
+        }
+        self
+    }
+
+    pub fn s_maxage(mut self, duration: Duration) -> Self {
+        if let Self::Cacheable { s_maxage, .. } = &mut self {
+            *s_maxage = Some(duration);
+        }
+        self
+    }
+
+    fn header_value(&self, max_age: Duration) -> String {
+        match self {
+            Self::NoStore => "no-store".to_string(),
+            Self::Cacheable { visibility, must_revalidate, immutable, stale_while_revalidate, stale_if_error, s_maxage } => {
+                let vis = match visibility {
+                    CacheVisibility::Public => "public",
+                    CacheVisibility::Private => "private",
+                };
+                let mut parts = vec![format!("max-age={}", max_age.as_secs()), vis.to_string()];
+                if let Some(s_maxage) = s_maxage {
+                    parts.push(format!("s-maxage={}", s_maxage.as_secs()));
+                }
+                if *must_revalidate {
+                    parts.push("must-revalidate".to_string());
+                }
+                if let Some(swr) = stale_while_revalidate {
+                    parts.push(format!("stale-while-revalidate={}", swr.as_secs()));
+                }
+                if let Some(sie) = stale_if_error {
+                    parts.push(format!("stale-if-error={}", sie.as_secs()));
+                }
+                if *immutable {
+                    parts.push("immutable".to_string());
+                }
+                parts.join(", ")
+            }
+        }
+    }
 }
 
 /// Shared read access to per-request / per-connection typed `Current` values
@@ -470,31 +605,6 @@ impl Ctx {
     /// so CDNs and browsers can cache the response.
     pub fn skip_session(&mut self) {
         self.skip_session = true;
-    }
-
-    /// `expires_in duration, public: ...`: sets `Cache-Control: max-age=...`.
-    pub fn expires_in(&mut self, duration: Duration, public: bool) {
-        let visibility = if public { "public" } else { "private" };
-        self.set_cache_control(format!("max-age={}, {visibility}", duration.as_secs()));
-    }
-
-    /// `expires_now`: sets `Cache-Control: no-cache`.
-    pub fn expires_now(&mut self) {
-        self.set_cache_control("no-cache".into());
-    }
-
-    /// `http_cache_forever public: ..., last_modified: ...`: sets immutable
-    /// 1-year `Cache-Control` and returns `Some(304)` when `If-Modified-Since`
-    /// matches `last_modified`.
-    pub fn http_cache_forever(&mut self, public: bool, last_modified: Option<crate::DateTime>) -> Option<Response> {
-        let visibility = if public { "public" } else { "private" };
-        self.set_cache_control(format!("max-age=31556952, {visibility}, immutable"));
-        if let Some(lm) = last_modified { self.fresh_when(None, Some(lm)) } else { None }
-    }
-
-    fn set_cache_control(&mut self, value: String) {
-        self.cache_headers.retain(|(k, _)| k != "cache-control");
-        self.cache_headers.push(("cache-control".into(), value));
     }
 
     /// Rails' `Current` attributes: a value kept for the rest of this
@@ -622,6 +732,91 @@ impl Ctx {
         self.fresh_when(etag, last_modified).is_none()
     }
 
+    /// `expires_in 5.minutes, public: true`: sets the `Cache-Control` response header
+    /// for HTTP caching (applied to 2xx and 304 responses).
+    pub fn expires_in(&mut self, duration: Duration, options: CacheControl) {
+        self.cache_control = Some(options.header_value(duration));
+    }
+
+    /// Shorthand for `c.expires_in(duration, CacheControl::public())`.
+    pub fn expires_in_public(&mut self, duration: Duration) {
+        self.expires_in(duration, CacheControl::public());
+    }
+
+    /// `expires_now`: sets `Cache-Control: no-cache` so proxies and browsers revalidate.
+    pub fn expires_now(&mut self) {
+        self.cache_control = Some("no-cache".to_string());
+    }
+
+    /// `http_cache_forever(public: ...)`: marks the response immutable for 100 years.
+    pub fn http_cache_forever(&mut self, public: bool) {
+        // 100.years in Rails (`100 * 365.2425 * 24` hours = `3_155_695_200` seconds).
+        let hundred_years = Duration::from_hours(876_582);
+        let opts = if public { CacheControl::public() } else { CacheControl::private() }.immutable(true);
+        self.expires_in(hundred_years, opts);
+    }
+
+    /// Appends a controller-wide fragment cache key prefix (`fragment_cache_key "v1"`).
+    /// Included in all `read_fragment` / `write_fragment` / `expire_fragment` and
+    /// template `{% call cache(...) %}` keys for this request.
+    pub fn fragment_cache_key(&mut self, key: impl Into<String>) {
+        let key = key.into();
+        if !key.is_empty() {
+            self.fragment_cache_keys.push(key);
+        }
+    }
+
+    /// Computes the full fragment cache key (`combined_fragment_cache_key`):
+    /// `views[/RAILS_CACHE_ID|RAILS_APP_VERSION][/fragment_cache_keys...]/<key>`.
+    pub fn combined_fragment_cache_key(&self, key: &(impl crate::cache::CacheKey + ?Sized)) -> String {
+        crate::view::combined_fragment_cache_key(&self.fragment_cache_keys, &key.cache_key())
+    }
+
+    fn fragment_key(&self, key: &(impl crate::cache::CacheKey + ?Sized)) -> crate::view::FragmentKey {
+        crate::view::FragmentKey { key: self.combined_fragment_cache_key(key), version: key.cache_version() }
+    }
+
+    /// `read_fragment(key)` (`AbstractController::Caching::Fragments#read_fragment`).
+    pub fn read_fragment(&self, key: &(impl crate::cache::CacheKey + ?Sized)) -> Result<Option<String>> {
+        self.read_fragment_with(key, &crate::cache::CacheOptions::default())
+    }
+
+    pub fn read_fragment_with(&self, key: &(impl crate::cache::CacheKey + ?Sized), options: &crate::cache::CacheOptions) -> Result<Option<String>> {
+        crate::cache::store().read_with(&self.fragment_key(key), options)
+    }
+
+    /// `write_fragment(key, content)` (`AbstractController::Caching::Fragments#write_fragment`).
+    pub fn write_fragment(&self, key: &(impl crate::cache::CacheKey + ?Sized), content: &str) -> Result<bool> {
+        self.write_fragment_with(key, content, &crate::cache::CacheOptions::default())
+    }
+
+    pub fn write_fragment_with(&self, key: &(impl crate::cache::CacheKey + ?Sized), content: &str, options: &crate::cache::CacheOptions) -> Result<bool> {
+        crate::cache::store().write_with(&self.fragment_key(key), &content, options)
+    }
+
+    /// `fragment_exist?(key)` (`AbstractController::Caching::Fragments#fragment_exist?`).
+    pub fn fragment_exist(&self, key: &(impl crate::cache::CacheKey + ?Sized)) -> Result<bool> {
+        self.fragment_exist_with(key, &crate::cache::CacheOptions::default())
+    }
+
+    pub fn fragment_exist_with(&self, key: &(impl crate::cache::CacheKey + ?Sized), options: &crate::cache::CacheOptions) -> Result<bool> {
+        crate::cache::store().exist_with(&self.fragment_key(key), options)
+    }
+
+    /// `expire_fragment(key)` (`AbstractController::Caching::Fragments#expire_fragment`).
+    pub fn expire_fragment(&self, key: &(impl crate::cache::CacheKey + ?Sized)) -> Result<bool> {
+        self.expire_fragment_with(key, &crate::cache::CacheOptions::default())
+    }
+
+    pub fn expire_fragment_with(&self, key: &(impl crate::cache::CacheKey + ?Sized), options: &crate::cache::CacheOptions) -> Result<bool> {
+        crate::cache::store().delete_with(&self.fragment_key(key), options)
+    }
+
+    /// `expire_fragment(/pattern/)` (`AbstractController::Caching::Fragments#expire_fragment`).
+    pub fn expire_fragment_matched(&self, matcher: &regex::Regex) -> Result<()> {
+        crate::cache::store().delete_matched(matcher)
+    }
+
     /// `redirect_to posts_path` (302 Found).
     pub fn redirect_to(&mut self, location: impl AsRef<str>) -> Result<Response> {
         self.redirect_to_status(location, 302)
@@ -663,6 +858,7 @@ impl Ctx {
         self.redirect_to(to)
     }
 
+    #[cfg(test)]
     pub(crate) fn csrf_token(&mut self) -> String {
         self.session.csrf_token()
     }
@@ -746,7 +942,8 @@ mod tests {
             log_lines: Vec::new(),
             current: HashMap::new(),
             validators: Vec::new(),
-            cache_headers: Vec::new(),
+            cache_control: None,
+            fragment_cache_keys: Vec::new(),
             skip_session: false,
         };
         assert_eq!(ctx.fresh_when(Some("v1"), None).map(|r| r.status), Some(304));

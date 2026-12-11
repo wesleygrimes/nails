@@ -221,6 +221,39 @@ thread_local! {
     static QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Clears any memoized SQL query results on this thread's database connections.
+pub fn clear_query_cache() {
+    crate::db::invalidate_query_cache_epoch();
+    CONNECTION.with(|cell| {
+        if let Some(conn) = cell.borrow().as_ref() {
+            conn.clear_query_cache();
+        }
+    });
+}
+
+/// Runs `f` with the Active Record SQL query cache enabled (`ActiveRecord::Base.cache`).
+///
+/// Identical `SELECT` queries run inside the block reuse memoized rows until any
+/// write, rollback, or the end of the outermost `cache` block clears them.
+pub fn cache<T>(f: impl FnOnce() -> T) -> T {
+    crate::db::with_query_cache(clear_query_cache, f)
+}
+
+/// Runs `f` bypassing the SQL query cache (`ActiveRecord::Base.uncached`),
+/// without discarding entries cached by an outer [`cache`] block on read.
+/// Writes inside `f` still clear the outer query cache; use
+/// [`uncached_with_dirties`] with `dirties: false` for writes to internal
+/// infrastructure tables (such as Solid Cache or Solid Cable).
+pub fn uncached<T>(f: impl FnOnce() -> T) -> T {
+    crate::db::with_uncached(true, f)
+}
+
+/// Like [`uncached`], with Rails' `dirties:` flag (`ActiveRecord::QueryCache#uncached(dirties: false)`).
+/// When `dirties` is `false`, writes inside `f` do not clear an enclosing [`cache`] block.
+pub fn uncached_with_dirties<T>(dirties: bool, f: impl FnOnce() -> T) -> T {
+    crate::db::with_uncached(dirties, f)
+}
+
 /// SQL queries run on this thread so far (transactions excluded). Backs
 /// `assert_queries_count` in tests.
 pub fn query_count() -> usize {
@@ -228,9 +261,14 @@ pub fn query_count() -> usize {
 }
 
 pub(crate) fn log_sql(name: &str, sql: &str, binds: &[(String, Value)], started: Instant) {
-    if name != "TRANSACTION" {
+    log_sql_with_cache(name, sql, binds, started, false);
+}
+
+fn log_sql_with_cache(name: &str, sql: &str, binds: &[(String, Value)], started: Instant, cached: bool) {
+    if name != "TRANSACTION" && !cached {
         QUERIES.set(QUERIES.get() + 1);
     }
+    let label = if cached { format!("CACHE {name}") } else { name.to_string() };
     let ms = started.elapsed().as_secs_f64() * 1000.0;
     let color = match sql.split_whitespace().next().unwrap_or("") {
         "SELECT" => "34",
@@ -246,7 +284,37 @@ pub(crate) fn log_sql(name: &str, sql: &str, binds: &[(String, Value)], started:
             binds.iter().map(|(k, v)| format!("[{k:?}, {}]", if crate::params::is_filtered(k) { "[FILTERED]".into() } else { show_value(v) })).collect();
         format!("  [{}]", shown.join(", "))
     };
-    crate::log(format!("  \x1b[1;36m{name} ({ms:.1}ms)\x1b[0m  \x1b[1;{color}m{sql}\x1b[0m{binds}"));
+    crate::log(format!("  \x1b[1;36m{label} ({ms:.1}ms)\x1b[0m  \x1b[1;{color}m{sql}\x1b[0m{binds}"));
+}
+
+fn hash_bind_value(hasher: &mut sha2::Sha256, v: &Value) {
+    use sha2::Digest;
+
+    let write_bytes = |h: &mut sha2::Sha256, tag: u8, bytes: &[u8]| {
+        h.update([tag]);
+        h.update((bytes.len() as u64).to_le_bytes());
+        h.update(bytes);
+    };
+    match v {
+        Value::Null => hasher.update([0]),
+        Value::Integer(n) => {
+            hasher.update([1]);
+            hasher.update(n.to_le_bytes());
+        }
+        Value::Real(f) => {
+            hasher.update([2]);
+            hasher.update(f.to_bits().to_le_bytes());
+        }
+        Value::Decimal(d) => {
+            hasher.update([3]);
+            hasher.update(d.serialize());
+        }
+        Value::Text(s) => write_bytes(hasher, 4, s.as_bytes()),
+        Value::Blob(b) => write_bytes(hasher, 5, b),
+        Value::Bool(b) => hasher.update([6, u8::from(*b)]),
+        Value::DateTime(t) => write_bytes(hasher, 7, crate::db::format_datetime(t).as_bytes()),
+        Value::Date(d) => write_bytes(hasher, 8, d.to_string().as_bytes()),
+    }
 }
 
 fn show_value(v: &Value) -> String {
@@ -329,6 +397,51 @@ pub trait Callbacks {
 /// Anything that can stand in a URL segment: `post_path(@post)`.
 pub trait ToParam {
     fn to_param(&self) -> String;
+}
+
+/// Recyclable cache key and version computed for an [`Relation`] query
+/// (`ActiveRecord::Relation#cache_key` / `#cache_version`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CollectionCacheKey {
+    key: String,
+    version: Option<String>,
+}
+
+impl crate::cache::CacheKey for CollectionCacheKey {
+    fn cache_key(&self) -> String {
+        self.key.clone()
+    }
+
+    fn cache_version(&self) -> Option<String> {
+        self.version.clone()
+    }
+}
+
+/// Default `CacheKey::cache_key` for `#[nails::model]` types (`"posts/42"` or `"posts/new"`).
+#[doc(hidden)]
+pub fn model_cache_key<M: Model>(record: &M) -> String {
+    if record.is_new_record() { format!("{}/new", M::TABLE) } else { format!("{}/{}", M::TABLE, record.id()) }
+}
+
+/// Formats `updated_at` as a microsecond cache version when the record is persisted
+/// and `updated_at` was actually loaded (not omitted by a partial `select()`).
+#[doc(hidden)]
+pub fn model_cache_version_from<M: Model>(record: &M, updated_at: &Value) -> Option<String> {
+    if record.is_new_record() || record.dirty().missing.contains(&"updated_at") {
+        return None;
+    }
+    match updated_at {
+        Value::DateTime(dt) => Some(dt.strftime("%Y%m%d%H%M%S%6f").to_string()),
+        _ => None,
+    }
+}
+
+/// Default `CacheKey::cache_version` for `#[nails::model]` types (microsecond `updated_at`).
+#[doc(hidden)]
+pub fn model_cache_version<M: Model>(record: &M) -> Option<String> {
+    let idx = M::COLUMNS.iter().position(|&c| c == "updated_at")?;
+    let values = record.values();
+    model_cache_version_from(record, values.get(idx)?)
 }
 
 impl<T: ToParam + ?Sized> ToParam for &T {
@@ -893,7 +1006,8 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks +
     }
 
     fn reload(&self) -> Result<Self> {
-        Self::find(self.id())
+        clear_query_cache();
+        uncached(|| Self::find(self.id()))
     }
 
     /// `post.with_lock { }`: reloads the record with `SELECT ... FOR UPDATE`
@@ -1345,6 +1459,90 @@ impl<M: Model> Relation<M> {
         }
     }
 
+    /// `Post.where(...).cache_key`: stable query key (`"posts/query-<digest>"`)
+    /// without hitting the database, matching Rails' `collection_cache_versioning`.
+    pub fn cache_key(&self) -> Result<String> {
+        use sha2::{Digest, Sha256};
+
+        self.check()?;
+        let mut hasher = Sha256::new();
+        let sql = self.to_sql();
+        hasher.update((sql.len() as u64).to_le_bytes());
+        hasher.update(sql.as_bytes());
+        hasher.update((self.binds.len() as u64).to_le_bytes());
+        for (col, val) in &self.binds {
+            hasher.update((col.len() as u64).to_le_bytes());
+            hasher.update(col.as_bytes());
+            hash_bind_value(&mut hasher, val);
+        }
+        let digest = hex::encode(&hasher.finalize()[..16]);
+        Ok(format!("{}/query-{digest}", M::TABLE))
+    }
+
+    /// `Post.where(...).cache_version`: computes `"<count>-<max_updated_at>"`
+    /// (or `"<count>"` when empty or the model has no `updated_at` column) in one
+    /// aggregate query without loading rows.
+    pub fn cache_version(&self) -> Result<Option<String>> {
+        self.check()?;
+        let has_updated_at = M::COLUMNS.contains(&"updated_at");
+        let table = quote_ident(M::TABLE);
+        let values = bind_values(&self.binds);
+        let started = Instant::now();
+
+        let sql = if self.limit.is_none() && self.offset.is_none() && !self.distinct {
+            let select = if has_updated_at { format!("COUNT(*), MAX({table}.\"updated_at\")") } else { "COUNT(*)".to_string() };
+            format!("SELECT {select}{}", self.sql_from())
+        } else {
+            let select = if has_updated_at { "COUNT(*), MAX(\"__nails_sub\".\"updated_at\")" } else { "COUNT(*)" };
+            // Select full row columns under `DISTINCT` so tied timestamps do not collapse
+            // distinct records and PostgreSQL `ORDER BY` stays valid. Drop `ORDER BY` when
+            // unpaginated, matching `Relation::count`.
+            let inner_select = if self.distinct {
+                format!("{table}.*")
+            } else if has_updated_at {
+                format!("{table}.\"updated_at\"")
+            } else {
+                "1 AS one".to_string()
+            };
+            let inner = if self.limit.is_none() && self.offset.is_none() {
+                let distinct = if self.distinct { "DISTINCT " } else { "" };
+                format!("SELECT {distinct}{inner_select}{}", self.sql_from())
+            } else {
+                self.select_sql(&inner_select)
+            };
+            format!("SELECT {select} FROM ({inner}) AS \"__nails_sub\"")
+        };
+        let (rows, cached) = with_connection(|c| c.query_with_status(&sql, &values))?;
+        log_sql_with_cache(&format!("{} Cache Version", M::MODEL_NAME), &sql, &self.binds, started, cached);
+        let Some(row) = rows.first() else {
+            return Ok(Some("0".to_string()));
+        };
+        let count: i64 = row.get_index(0)?;
+        if count == 0 || !has_updated_at {
+            return Ok(Some(count.to_string()));
+        }
+        let max_updated: Option<DateTime> = row.get_index(1)?;
+        Ok(Some(match max_updated {
+            Some(dt) => format!("{count}-{}", dt.strftime("%Y%m%d%H%M%S%6f")),
+            None => count.to_string(),
+        }))
+    }
+
+    /// `Post.where(...).cache_key_with_version`: `"<table>/query-<digest>-<version>"`.
+    pub fn cache_key_with_version(&self) -> Result<String> {
+        let key = self.cache_key()?;
+        Ok(match self.cache_version()? {
+            Some(version) => format!("{key}-{version}"),
+            None => key,
+        })
+    }
+
+    /// Computes a recyclable [`CollectionCacheKey`] (implementing [`crate::CacheKey`])
+    /// that can be passed directly to `nails::cache::fetch(&key, ...)`.
+    pub fn to_cache_key(&self) -> Result<CollectionCacheKey> {
+        Ok(CollectionCacheKey { key: self.cache_key()?, version: self.cache_version()? })
+    }
+
     fn select_sql(&self, select: &str) -> String {
         let distinct = if self.distinct { "DISTINCT " } else { "" };
         format!("SELECT {distinct}{select}{}{}", self.sql_from(), self.tail())
@@ -1373,13 +1571,15 @@ impl<M: Model> Relation<M> {
         let mut sql = self.to_sql();
         let started = Instant::now();
         let values: Vec<Value> = self.binds.iter().map(|(_, v)| v.clone()).collect();
-        let rows = with_connection(|c| {
+        let (rows, cached) = with_connection(|c| {
             if self.lock && c.dialect() == Dialect::Postgres {
                 sql.push_str(" FOR UPDATE");
             }
-            c.query(&sql, &values)?.iter().map(|row| self.record(row)).collect::<Result<Vec<M>>>()
+            let (raw, cached) = if self.lock { uncached(|| c.query_with_status(&sql, &values))? } else { c.query_with_status(&sql, &values)? };
+            let records = raw.iter().map(|row| self.record(row)).collect::<Result<Vec<M>>>()?;
+            Ok((records, cached))
         })?;
-        log_sql(&format!("{} Load", M::MODEL_NAME), &sql, &self.binds, started);
+        log_sql_with_cache(&format!("{} Load", M::MODEL_NAME), &sql, &self.binds, started, cached);
         Ok(rows)
     }
 
@@ -1408,8 +1608,12 @@ impl<M: Model> Relation<M> {
         let sql = self.select_sql(&format!("\"{}\".*, {owner_expr} AS \"__nails_owner\"", M::TABLE));
         let started = Instant::now();
         let values: Vec<Value> = self.binds.iter().map(|(_, v)| v.clone()).collect();
-        let rows = with_connection(|c| c.query(&sql, &values)?.iter().map(|r| Ok((r.get("__nails_owner")?, M::from_row(r)?))).collect::<Result<Vec<_>>>())?;
-        log_sql(&format!("{} Load", M::MODEL_NAME), &sql, &self.binds, started);
+        let (rows, cached) = with_connection(|c| {
+            let (raw, cached) = c.query_with_status(&sql, &values)?;
+            let pairs = raw.iter().map(|r| Ok((r.get("__nails_owner")?, M::from_row(r)?))).collect::<Result<Vec<_>>>()?;
+            Ok((pairs, cached))
+        })?;
+        log_sql_with_cache(&format!("{} Load", M::MODEL_NAME), &sql, &self.binds, started, cached);
         Ok(rows)
     }
 
@@ -1440,8 +1644,8 @@ impl<M: Model> Relation<M> {
         self.check()?;
         let sql = self.select_sql(select);
         let started = Instant::now();
-        let rows = with_connection(|c| c.query(&sql, &bind_values(&self.binds)))?;
-        log_sql(&format!("{} Pluck", M::MODEL_NAME), &sql, &self.binds, started);
+        let (rows, cached) = with_connection(|c| c.query_with_status(&sql, &bind_values(&self.binds)))?;
+        log_sql_with_cache(&format!("{} Pluck", M::MODEL_NAME), &sql, &self.binds, started, cached);
         Ok(rows)
     }
 
@@ -1513,7 +1717,7 @@ impl<M: Model> Relation<M> {
             if let Some(after) = after {
                 rel = rel.where_(&format!("{column} > ?"), &[&after]);
             }
-            let batch = load(rel)?;
+            let batch = uncached(|| load(rel))?;
             let Some(last) = batch.last() else { return Ok(()) };
             after = Some(id(last));
             let done = (batch.len() as i64) < size;
@@ -1571,8 +1775,8 @@ impl<M: Model> Relation<M> {
             format!("SELECT {function}({distinct}{column}){}", self.sql_from())
         };
         let started = Instant::now();
-        let value = with_connection(|c| c.query_row(&sql, &bind_values(&self.binds)))?;
-        log_sql(&format!("{} {name}", M::MODEL_NAME), &sql, &self.binds, started);
+        let (value, cached) = with_connection(|c| c.query_row_with_status(&sql, &bind_values(&self.binds)))?;
+        log_sql_with_cache(&format!("{} {name}", M::MODEL_NAME), &sql, &self.binds, started, cached);
         Ok(value)
     }
 
@@ -1651,8 +1855,8 @@ impl<M: Model> Relation<M> {
         };
         let started = Instant::now();
         let values: Vec<Value> = self.binds.iter().map(|(_, v)| v.clone()).collect();
-        let n = with_connection(|c| c.query_row(&sql, &values))?;
-        log_sql(&format!("{} Count", M::MODEL_NAME), &sql, &self.binds, started);
+        let (n, cached) = with_connection(|c| c.query_row_with_status(&sql, &values))?;
+        log_sql_with_cache(&format!("{} Count", M::MODEL_NAME), &sql, &self.binds, started, cached);
         Ok(n)
     }
 
@@ -1663,8 +1867,11 @@ impl<M: Model> Relation<M> {
         let sql = rel.select_sql("1 AS one");
         let started = Instant::now();
         let values: Vec<Value> = rel.binds.iter().map(|(_, v)| v.clone()).collect();
-        let found = with_connection(|c| Ok(!c.query(&sql, &values)?.is_empty()))?;
-        log_sql(&format!("{} Exists?", M::MODEL_NAME), &sql, &rel.binds, started);
+        let (found, cached) = with_connection(|c| {
+            let (rows, cached) = c.query_with_status(&sql, &values)?;
+            Ok((!rows.is_empty(), cached))
+        })?;
+        log_sql_with_cache(&format!("{} Exists?", M::MODEL_NAME), &sql, &rel.binds, started, cached);
         Ok(found)
     }
 }
@@ -1723,8 +1930,8 @@ impl<M: Model> Grouped<M> {
         let sql = format!("SELECT {group}, {aggregate}{} GROUP BY {group}{having}{}", rel.sql_from(), rel.tail());
         let binds: Vec<(String, Value)> = rel.binds.into_iter().chain(self.binds).collect();
         let started = Instant::now();
-        let rows = with_connection(|c| c.query(&sql, &bind_values(&binds)))?;
-        log_sql(&format!("{} {name}", M::MODEL_NAME), &sql, &binds, started);
+        let (rows, cached) = with_connection(|c| c.query_with_status(&sql, &bind_values(&binds)))?;
+        log_sql_with_cache(&format!("{} {name}", M::MODEL_NAME), &sql, &binds, started, cached);
         rows.iter().map(|r| Ok((r.get_index(0)?, aggregate_value(r.get_index(1)?)?))).collect()
     }
 }

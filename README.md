@@ -114,6 +114,7 @@ blog/
 │           └── show.json.jinja
 ├── config/
 │   ├── cable.yml
+│   ├── cache.yml
 │   ├── credentials.yml.enc
 │   ├── database.yml
 │   ├── master.key           # git-ignored

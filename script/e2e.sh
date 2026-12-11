@@ -14,6 +14,7 @@ unset DATABASE_URL DATABASE_PATH NAILS_ENV
 export NAILS_PATH="$repo/crates/nails"
 export NAILS_QUEUE_PATH="$repo/crates/nails-queue"
 export NAILS_CABLE_PATH="$repo/crates/nails-cable"
+export NAILS_CACHE_PATH="$repo/crates/nails-cache"
 export NAILS_STORAGE_PATH="$repo/crates/nails-storage"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo/target}"
 if [[ "$CARGO_TARGET_DIR" != /* ]]; then
@@ -87,6 +88,21 @@ fi
 "$nails" storage:status
 "$nails" test
 "$nails" runner 'Post::count()?'
+"$nails" dev:cache
+test -f tmp/caching-dev.txt
+"$nails" dev:cache
+test ! -f tmp/caching-dev.txt
+if [[ "$adapter" == sqlite3 ]]; then
+  NAILS_ENV=production "$nails" cache:status
+  NAILS_ENV=production "$nails" cache:expire
+  NAILS_ENV=production "$nails" cache:clear
+fi
+# Verify --cache=redis and --cache=memcache template generation.
+"$nails" new "$work/redis_app" --cache=redis >/dev/null
+grep -q 'adapter: redis' "$work/redis_app/config/cache.yml"
+grep -q 'features = \["redis"\]' "$work/redis_app/Cargo.toml"
+"$nails" new "$work/mc_app" --cache=memcache >/dev/null
+grep -q 'adapter: memcache' "$work/mc_app/config/cache.yml"
 # System tests need Chrome; here they only have to compile.
 if [[ -f test/system/main.rs ]]; then
   cargo test --quiet --test system --no-run

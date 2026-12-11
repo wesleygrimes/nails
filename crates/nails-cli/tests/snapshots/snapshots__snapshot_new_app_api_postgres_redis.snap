@@ -19,6 +19,7 @@ edition = "2024"
 [dependencies]
 nails = { package = "nails-framework", path = "/workspace/crates/nails", features = ["postgres"] }
 nails-cable = { package = "nails-framework-cable", path = "/workspace/crates/nails-cable", features = ["postgres", "redis"] }
+nails-cache = { package = "nails-framework-cache", path = "/workspace/crates/nails-cache", features = ["postgres"] }
 nails-queue = { package = "nails-framework-queue", path = "/workspace/crates/nails-queue" }
 nails-storage = { package = "nails-framework-storage", path = "/workspace/crates/nails-storage", features = ["postgres"] }
 serde = { version = "1", features = ["derive"] }
@@ -80,6 +81,7 @@ pub fn application() -> nails::Application {
         .routes(routes::draw)
         .jobs(app::jobs::register)
         .cable(app::channels::register)
+        .cache(nails_cache::install)
         .storage(nails_storage::install)
         .migrations(migrate::all())
         .seeds(seeds::run)
