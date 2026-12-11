@@ -26,9 +26,9 @@ fn db_key(db: Option<&DbConfig>) -> String {
 /// Executes `f` against either a dedicated cache shard database or Nails'
 /// primary thread-local database connection (`nails::record::with_connection`).
 pub fn with_cache_connection<T>(db: Option<&DbConfig>, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-    // Bypass Active Record's per-request SQL query cache so Solid Cache reads always
-    // observe external writes and expirations even when sharing the primary DB.
-    nails::record::uncached(|| {
+    // Bypass Active Record's per-request SQL query cache without dirtying it so
+    // Solid Cache writes on the primary DB do not wipe cached application queries.
+    nails::record::uncached_with_dirties(false, || {
         let Some(cfg) = db else {
             return with_connection(f);
         };

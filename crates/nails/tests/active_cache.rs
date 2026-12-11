@@ -550,7 +550,22 @@ fn relation_collection_cache_keys_sql_query_cache_and_top_level_shortcuts() {
         assert_eq!(nails::record::query_count(), before_reload + 1);
         let _locked = CachedPost::query().where_eq("id", p1.id).lock().first().unwrap();
         assert_eq!(nails::record::query_count(), before_reload + 2);
+
+        // `uncached_with_dirties(false, ..)` lets internal writes (e.g. Solid Cache on primary DB)
+        // run without wiping cached application queries.
+        let _prime = CachedPost::find(p1.id).unwrap();
+        let before_internal_write = nails::record::query_count();
+        nails::record::uncached_with_dirties(false, || {
+            nails::record::with_connection(|c| c.execute("CREATE TABLE IF NOT EXISTS _internal_scratch (x INTEGER)", &[])).unwrap();
+        });
+        let _still_cached = CachedPost::find(p1.id).unwrap();
+        assert_eq!(nails::record::query_count(), before_internal_write);
     });
+
+    // Unsaved records and partial `select()` records omitting `updated_at` must not emit a bogus cache_version.
+    assert_eq!(CachedPost::default().cache_version(), None);
+    let partial = CachedPost::where_eq("id", p1.id).select(&["id", "title"]).first().unwrap().unwrap();
+    assert_eq!(partial.cache_version(), None);
 
     // Preloaded associations (`Loaded<M>`) serialize lazily so children retain `__nails_cache_key` / `__nails_cache_version`.
     let mut cm = CachedComment { cached_post_id: p1.id, body: "First!".into(), ..CachedComment::default() };

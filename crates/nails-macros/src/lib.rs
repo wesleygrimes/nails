@@ -827,6 +827,12 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         quote! { None }
     };
 
+    let cache_version_body = if has_updated {
+        quote! { ::nails::record::model_cache_version_from(self, &::nails::record::to_value(&self.updated_at)) }
+    } else {
+        quote! { ::std::option::Option::None }
+    };
+
     let callbacks_impl = (!has_callbacks).then(|| quote! { impl ::nails::Callbacks for #ident {} });
 
     Ok(quote! {
@@ -932,7 +938,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             }
 
             fn cache_version(&self) -> Option<String> {
-                ::nails::record::model_cache_version(self)
+                #cache_version_body
             }
         }
 
@@ -941,7 +947,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 use ::nails::__private::serde::ser::SerializeStruct;
                 let raw = self.__nails_raw.for_forms();
                 let view = ::nails::record::serializing_for_view();
-                let cache_version = if view { ::nails::record::model_cache_version(self) } else { ::std::option::Option::None };
+                let cache_version = if view { <Self as ::nails::CacheKey>::cache_version(self) } else { ::std::option::Option::None };
                 let view_fields = if view { 3 + usize::from(cache_version.is_some()) } else { 0 };
                 let mut state = serializer.serialize_struct(#model_name, #field_count + usize::from(raw.is_some()) + view_fields)?;
                 #( state.serialize_field(#serialized_names, &self.#serialized)?; )*

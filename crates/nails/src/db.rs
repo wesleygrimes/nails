@@ -18,27 +18,31 @@ use crate::error::{Error, Result};
 
 /// Thread-local SQL query cache scope state machine.
 ///
-/// Tracks a monotonic `epoch` alongside `active_depth` and `paused_depth`.
-/// Entering/exiting an outermost `cache` block or calling `invalidate` bumps
-/// `epoch`, so every [`Connection`] on the thread (primary or secondary)
-/// automatically drops stale entries on its next query.
+/// Tracks a monotonic `epoch` alongside `active_depth`, `paused_depth`, and
+/// `no_dirty_depth` (`uncached(dirties: false)`). Entering/exiting an outermost
+/// `cache` block or calling `invalidate` bumps `epoch`, so every [`Connection`]
+/// on the thread (primary or secondary) automatically drops stale entries on
+/// its next query.
 #[derive(Clone, Copy, Debug)]
 struct QueryCacheScope {
     epoch: u64,
     active_depth: usize,
     paused_depth: usize,
+    no_dirty_depth: usize,
 }
 
 impl QueryCacheScope {
     const fn new() -> Self {
-        Self { epoch: 0, active_depth: 0, paused_depth: 0 }
+        Self { epoch: 0, active_depth: 0, paused_depth: 0, no_dirty_depth: 0 }
     }
 
     fn state(self) -> ScopeState {
         if self.active_depth == 0 {
             ScopeState::Inactive
+        } else if self.no_dirty_depth > 0 {
+            ScopeState::Paused { dirties: false }
         } else if self.paused_depth > 0 {
-            ScopeState::Paused
+            ScopeState::Paused { dirties: true }
         } else {
             ScopeState::Active { epoch: self.epoch }
         }
@@ -49,7 +53,7 @@ impl QueryCacheScope {
 enum ScopeState {
     Inactive,
     Active { epoch: u64 },
-    Paused,
+    Paused { dirties: bool },
 }
 
 thread_local! {
@@ -58,6 +62,10 @@ thread_local! {
 
 fn scope_state() -> ScopeState {
     QUERY_CACHE_SCOPE.get().state()
+}
+
+fn dirty_allowed() -> bool {
+    !matches!(scope_state(), ScopeState::Paused { dirties: false })
 }
 
 pub(crate) fn invalidate_query_cache_epoch() {
@@ -92,20 +100,28 @@ pub(crate) fn with_query_cache<T>(on_clear: fn(), f: impl FnOnce() -> T) -> T {
     f()
 }
 
-pub(crate) fn with_uncached<T>(f: impl FnOnce() -> T) -> T {
+pub(crate) fn with_uncached<T>(dirties: bool, f: impl FnOnce() -> T) -> T {
     let mut scope = QUERY_CACHE_SCOPE.get();
-    scope.paused_depth += 1;
+    if dirties {
+        scope.paused_depth += 1;
+    } else {
+        scope.no_dirty_depth += 1;
+    }
     QUERY_CACHE_SCOPE.set(scope);
 
-    struct Guard;
+    struct Guard(bool);
     impl Drop for Guard {
         fn drop(&mut self) {
             let mut scope = QUERY_CACHE_SCOPE.get();
-            scope.paused_depth = scope.paused_depth.saturating_sub(1);
+            if self.0 {
+                scope.paused_depth = scope.paused_depth.saturating_sub(1);
+            } else {
+                scope.no_dirty_depth = scope.no_dirty_depth.saturating_sub(1);
+            }
             QUERY_CACHE_SCOPE.set(scope);
         }
     }
-    let _guard = Guard;
+    let _guard = Guard(dirties);
     f()
 }
 
@@ -673,7 +689,9 @@ impl Connection {
 
     /// Runs one statement and returns the number of rows it changed.
     pub fn execute(&self, sql: &str, params: &[Value]) -> Result<usize> {
-        self.clear_query_cache();
+        if dirty_allowed() {
+            self.clear_query_cache();
+        }
         match &self.backend {
             Backend::Sqlite(c) => {
                 let mut stmt = c.prepare_cached(sql).map_err(sqlite_error)?;
@@ -686,7 +704,7 @@ impl Connection {
 
     /// Runs several `;`-separated statements without parameters.
     pub fn execute_batch(&self, sql: &str) -> Result<()> {
-        if !preserves_query_cache(sql) {
+        if dirty_allowed() && !preserves_query_cache(sql) {
             self.clear_query_cache();
         }
         match &self.backend {
@@ -717,7 +735,7 @@ impl Connection {
             return Ok((rows, false));
         }
 
-        if !cacheable_sql || state == ScopeState::Inactive {
+        if state == ScopeState::Inactive || (!cacheable_sql && dirty_allowed()) {
             self.clear_query_cache();
         }
         Ok((self.query_uncached(sql, params)?, false))

@@ -25,8 +25,9 @@ fn db_key(db: Option<&DbConfig>) -> String {
 /// Executes `f` against either the configured dedicated cable database or Nails'
 /// primary thread-local database connection (`nails::record::with_connection`).
 pub(crate) fn with_cable_connection<T>(db: Option<&DbConfig>, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-    // Solid Cable queries live pub/sub message state and must bypass the per-request SQL query cache.
-    nails::record::uncached(|| {
+    // Solid Cable queries live pub/sub message state and must bypass the per-request
+    // SQL query cache without dirtying cached application queries on the primary DB.
+    nails::record::uncached_with_dirties(false, || {
         let Some(cfg) = db else {
             return with_connection(f);
         };

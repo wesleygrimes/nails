@@ -215,9 +215,18 @@ pub fn cache<T>(f: impl FnOnce() -> T) -> T {
 }
 
 /// Runs `f` bypassing the SQL query cache (`ActiveRecord::Base.uncached`),
-/// without discarding entries cached by an outer [`cache`] block.
+/// without discarding entries cached by an outer [`cache`] block on read.
+/// Writes inside `f` still clear the outer query cache; use
+/// [`uncached_with_dirties`] with `dirties: false` for writes to internal
+/// infrastructure tables (such as Solid Cache or Solid Cable).
 pub fn uncached<T>(f: impl FnOnce() -> T) -> T {
-    crate::db::with_uncached(f)
+    crate::db::with_uncached(true, f)
+}
+
+/// Like [`uncached`], with Rails' `dirties:` flag (`ActiveRecord::QueryCache#uncached(dirties: false)`).
+/// When `dirties` is `false`, writes inside `f` do not clear an enclosing [`cache`] block.
+pub fn uncached_with_dirties<T>(dirties: bool, f: impl FnOnce() -> T) -> T {
+    crate::db::with_uncached(dirties, f)
 }
 
 /// SQL queries run on this thread so far (transactions excluded). Backs
@@ -389,15 +398,25 @@ pub fn model_cache_key<M: Model>(record: &M) -> String {
     if record.is_new_record() { format!("{}/new", M::TABLE) } else { format!("{}/{}", M::TABLE, record.id()) }
 }
 
+/// Formats `updated_at` as a microsecond cache version when the record is persisted
+/// and `updated_at` was actually loaded (not omitted by a partial `select()`).
+#[doc(hidden)]
+pub fn model_cache_version_from<M: Model>(record: &M, updated_at: &Value) -> Option<String> {
+    if record.is_new_record() || record.dirty().missing.contains(&"updated_at") {
+        return None;
+    }
+    match updated_at {
+        Value::DateTime(dt) => Some(dt.format("%Y%m%d%H%M%S%6f").to_string()),
+        _ => None,
+    }
+}
+
 /// Default `CacheKey::cache_version` for `#[nails::model]` types (microsecond `updated_at`).
 #[doc(hidden)]
 pub fn model_cache_version<M: Model>(record: &M) -> Option<String> {
     let idx = M::COLUMNS.iter().position(|&c| c == "updated_at")?;
     let values = record.values();
-    match values.get(idx)? {
-        Value::DateTime(dt) => Some(dt.format("%Y%m%d%H%M%S%6f").to_string()),
-        _ => None,
-    }
+    model_cache_version_from(record, values.get(idx)?)
 }
 
 impl<T: ToParam + ?Sized> ToParam for &T {
