@@ -308,9 +308,16 @@ class FakeElement {
   }
 }
 class FakeForm extends FakeElement {
-  constructor() { super("FORM"); this.submitted = 0; }
+  constructor() { super("FORM"); this.submitted = 0; this.requestedSubmits = []; this.submitEvents = []; }
   querySelectorAll() { return this.fileInputs.filter((i) => !i.disabled); }
   submit() { this.submitted += 1; }
+  requestSubmit(submitter) {
+    this.requestedSubmits.push(submitter ?? null);
+    let prevented = false;
+    const ev = { target: this, submitter: submitter ?? null, preventDefault: () => { prevented = true; } };
+    mod.handleFormSubmit(ev);
+    this.submitEvents.push({ submitter: submitter ?? null, prevented });
+  }
 }
 globalThis.HTMLFormElement = FakeForm;
 globalThis.CustomEvent = class { constructor(type, opts) { this.type = type; this.detail = opts?.detail; } };
@@ -370,11 +377,16 @@ assert.equal(form.hasAttribute("data-direct-uploads-processing"), false);
 assert.equal(form.children.length, 0, "hidden input from partial failure must be removed before retry");
 assert.equal(input.disabled, false);
 
-// Attempt 2: retry succeeds with exactly 2 hidden inputs (no duplicates)
+// Attempt 2: retry succeeds with exactly 2 hidden inputs and calls requestSubmit with original submitter
 attempt = 2;
-mod.handleFormSubmit({ target: form, preventDefault: () => {} });
+const publishButton = { form, name: "commit", value: "Publish", disabled: false };
+mod.handleFormSubmit({ target: form, submitter: publishButton, preventDefault: () => {} });
 await new Promise((r) => setTimeout(r, 30));
-assert.equal(form.submitted, 1);
+assert.equal(form.submitted, 0, "should use requestSubmit rather than submit() so submitter and Turbo listeners run");
+assert.equal(form.requestedSubmits.length, 1);
+assert.equal(form.requestedSubmits[0], publishButton, "requestSubmit must receive the original submitter button");
+assert.equal(form.submitEvents.length, 1);
+assert.equal(form.submitEvents[0].prevented, false, "second submit event after uploads finish must not be prevented");
 assert.equal(form.children.length, 2, "retry must submit exactly 2 hidden inputs");
 fs.unlinkSync(tmpFile);
 "#;

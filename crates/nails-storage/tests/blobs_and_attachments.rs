@@ -529,11 +529,19 @@ fn regression_strict_loading_pending_appends_key_reservation_shared_purge_and_di
     // File 2 succeeded independently despite file 1 failing
     assert!(partial_svc.exists("partial-key-2").unwrap());
     assert!(!partial_svc.exists("partial-key-1").unwrap());
-    // Clearing the outage and retrying save() uploads file 1 without duplicating attachments
+    // Retrying while file 1 is still failing must preserve the already-uploaded sibling state
+    assert!(batch_user.save().is_err(), "second retry while service is still down must propagate");
+    assert!(partial_svc.exists("partial-key-2").unwrap());
+    assert!(!partial_svc.exists("partial-key-1").unwrap());
+    // Clearing the outage and retrying a third save() uploads file 1 without duplicating attachments
     *partial_svc.fail_key.lock().unwrap() = None;
     batch_user.save().unwrap();
     assert!(partial_svc.exists("partial-key-1").unwrap());
+    assert!(partial_svc.exists("partial-key-2").unwrap());
     assert_eq!(batch_user.highlights_ref().count().unwrap(), 2);
+    let mut contents: Vec<Vec<u8>> = batch_user.highlights_ref().blobs().unwrap().into_iter().map(|b| b.download().unwrap()).collect();
+    contents.sort();
+    assert_eq!(contents, vec![b"one".to_vec(), b"two".to_vec()]);
 
     // 7. Schema migration runs idempotently after boot-time ensure_tables()
     nails::migration::apply_schema(nails_storage::schema::define_schema).unwrap();
@@ -552,4 +560,24 @@ fn regression_strict_loading_pending_appends_key_reservation_shared_purge_and_di
     //    even when never constructed or referenced in-process
     let untouched = nails_storage::lookup_reflection("UntouchedArchive", "doc").expect("auto-registered reflection");
     assert_eq!(untouched.dependent, AttachmentDependent::Purge);
+
+    // 10. Blob::purge() inside an outer transaction waits until commit to delete from storage,
+    //     so rolling back the transaction leaves the file intact and downloadable.
+    let rollback_blob = Blob::create_and_upload(b"keep me on rollback", CreateBlobOptions::new("rollback.txt")).unwrap();
+    let rollback_res: Result<()> = nails::transaction(|| {
+        rollback_blob.purge()?;
+        Err(Error::Other("force rollback".into()))
+    });
+    assert!(rollback_res.is_err());
+    let reloaded = Blob::find(rollback_blob.id).unwrap();
+    assert_eq!(reloaded.download().unwrap(), b"keep me on rollback");
+
+    // Committing the outer transaction deletes the file once the commit completes.
+    nails::transaction(|| {
+        reloaded.purge()?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(Blob::find_by("id", rollback_blob.id).unwrap().is_none());
+    assert!(matches!(reloaded.download(), Err(Error::Storage(StorageError::FileNotFound(_)))));
 }

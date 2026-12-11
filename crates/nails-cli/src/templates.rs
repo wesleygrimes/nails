@@ -545,6 +545,7 @@ function handleFormSubmit(event) {
     .filter((input) => input.files && input.files.length > 0);
   if (inputs.length === 0) return;
 
+  const submitter = event.submitter || null;
   event.preventDefault();
   form.setAttribute("data-direct-uploads-processing", "");
   dispatchEvent(form, "direct-uploads:start");
@@ -564,7 +565,15 @@ function handleFormSubmit(event) {
     if (index >= uploads.length) {
       form.removeAttribute("data-direct-uploads-processing");
       dispatchEvent(form, "direct-uploads:end");
-      form.submit();
+      if (typeof form.requestSubmit === "function") {
+        if (submitter && submitter.form === form && !submitter.disabled) {
+          form.requestSubmit(submitter);
+        } else {
+          form.requestSubmit();
+        }
+      } else {
+        form.submit();
+      }
       return;
     }
     const { input, file, url, algorithm } = uploads[index];

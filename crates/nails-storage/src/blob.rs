@@ -724,7 +724,10 @@ impl Blob {
             Ok(())
         });
         match tx {
-            Ok(()) if purged => self.delete_from_service(),
+            Ok(()) if purged => {
+                let blob = self.clone();
+                nails::record::after_commit_fallible(move || blob.delete_from_service())
+            }
             Ok(()) | Err(Error::InvalidForeignKey(_)) => Ok(()),
             Err(e) => Err(e),
         }

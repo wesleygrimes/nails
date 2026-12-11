@@ -468,6 +468,9 @@ impl PendingOne {
     }
 
     fn upload_if_needed(&mut self) -> Result<()> {
+        if !self.needs_upload() {
+            return Ok(());
+        }
         let PendingState::Saved { blob, mut attachment, upload } = std::mem::replace(&mut self.state, PendingState::Staged(Box::new(AttachableInput::Empty)))
         else {
             return Ok(());
