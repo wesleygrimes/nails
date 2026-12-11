@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::jobs::{EnqueuedJob, Job, JobCtx};
-use crate::mailer::delivery::{self, DeliveryMode, deliver_message};
+use crate::mailer::delivery::{self, deliver_message};
 use crate::mailer::message::{Attachment, DeliveryOptions, Mail, MailError, MailerDefaults, Message};
 
 /// Exact Rails error message when `deliver_later` is called after `MessageDelivery#message`.
@@ -250,7 +250,7 @@ impl<M: Mailer> ParameterizedMailer<M> {
 }
 
 trait ErasedProcessedMailer: Send {
-    fn deliver(&mut self, message: &mut Message, mode: DeliveryMode) -> Result<()>;
+    fn deliver(&mut self, message: &mut Message) -> Result<()>;
 }
 
 struct ProcessedMailer<M: Mailer> {
@@ -259,13 +259,13 @@ struct ProcessedMailer<M: Mailer> {
 }
 
 impl<M: Mailer> ErasedProcessedMailer for ProcessedMailer<M> {
-    fn deliver(&mut self, message: &mut Message, mode: DeliveryMode) -> Result<()> {
+    fn deliver(&mut self, message: &mut Message) -> Result<()> {
         let next = MailerDeliverNext(Box::new(move |m: &mut M, c: &mut MailerCtx, msg: &mut Message| {
             m.before_deliver(c, msg)?;
             if c.is_halted() {
                 return Ok(());
             }
-            deliver_message(msg, mode)?;
+            deliver_message(msg)?;
             if !c.is_halted() {
                 m.after_deliver(c, msg)?;
             }
@@ -366,7 +366,7 @@ enum ProcessedMessage {
 }
 
 /// `ActionMailer::MessageDelivery`: lazily processes a [`Mailer`] action on first
-/// access (`message()`, `deliver_now()`, `deliver_now_bang()`) or defers execution
+/// access (`message()`, `deliver_now()`) or defers execution
 /// to [`MailerDeliveryJob`] via `deliver_later*()`.
 #[derive(Clone)]
 pub struct MessageDelivery {
@@ -453,38 +453,22 @@ impl MessageDelivery {
     }
 
     pub fn deliver_now(&self) -> Result<Option<Message>> {
-        self.deliver_now_inner(DeliveryMode::Standard)
-    }
-
-    pub fn deliver_now_bang(&self) -> Result<Option<Message>> {
-        self.deliver_now_inner(DeliveryMode::Force)
-    }
-
-    fn deliver_now_inner(&self, mode: DeliveryMode) -> Result<Option<Message>> {
         let Some((mut msg, mailer)) = self.ensure_processed()? else {
             return Ok(None);
         };
-        mailer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).deliver(&mut msg, mode)?;
+        mailer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).deliver(&mut msg)?;
         Ok(Some(msg))
     }
 
     pub fn deliver_later(&self) -> Result<EnqueuedJob> {
-        self.deliver_later_inner("deliver_now", &DeliveryOptions::new())
+        self.deliver_later_with(DeliveryOptions::new())
     }
 
     pub fn deliver_later_with(&self, options: DeliveryOptions) -> Result<EnqueuedJob> {
-        self.deliver_later_inner("deliver_now", &options)
+        self.enqueue_job(&options)?.perform_later()
     }
 
-    pub fn deliver_later_bang(&self) -> Result<EnqueuedJob> {
-        self.deliver_later_inner("deliver_now!", &DeliveryOptions::new())
-    }
-
-    pub fn deliver_later_bang_with(&self, options: DeliveryOptions) -> Result<EnqueuedJob> {
-        self.deliver_later_inner("deliver_now!", &options)
-    }
-
-    fn enqueue_job(&self, delivery_method: &str, options: &DeliveryOptions) -> Result<crate::jobs::JobBuilder<MailerDeliveryJob>> {
+    fn enqueue_job(&self, options: &DeliveryOptions) -> Result<crate::jobs::JobBuilder<MailerDeliveryJob>> {
         if self.is_processed() {
             return Err(Error::Mailer(MailError::AlreadyProcessed(ALREADY_PROCESSED_MESSAGE.into())));
         }
@@ -496,34 +480,15 @@ impl MessageDelivery {
                 opts.queue = Some(q.to_string());
             }
         }
-        Ok(opts.apply_to(MailerDeliveryJob {
-            mailer: self.mailer_class.clone(),
-            action: self.action.clone(),
-            delivery_method: delivery_method.to_string(),
-            params: self.params.clone(),
-            args,
-        }))
-    }
-
-    fn deliver_later_inner(&self, delivery_method: &str, options: &DeliveryOptions) -> Result<EnqueuedJob> {
-        self.enqueue_job(delivery_method, options)?.perform_later()
+        Ok(opts.apply_to(MailerDeliveryJob { mailer: self.mailer_class.clone(), action: self.action.clone(), params: self.params.clone(), args }))
     }
 }
 
 /// `ActionMailer.deliver_all_later(*deliveries, **options)`.
 pub fn deliver_all_later(deliveries: &[MessageDelivery], options: DeliveryOptions) -> Result<Vec<EnqueuedJob>> {
-    deliver_all_later_inner("deliver_now", deliveries, &options)
-}
-
-/// `ActionMailer.deliver_all_later!(*deliveries, **options)`.
-pub fn deliver_all_later_bang(deliveries: &[MessageDelivery], options: DeliveryOptions) -> Result<Vec<EnqueuedJob>> {
-    deliver_all_later_inner("deliver_now!", deliveries, &options)
-}
-
-fn deliver_all_later_inner(method: &str, deliveries: &[MessageDelivery], options: &DeliveryOptions) -> Result<Vec<EnqueuedJob>> {
     let mut builders = Vec::with_capacity(deliveries.len());
     for d in deliveries {
-        builders.push(d.enqueue_job(method, options)?);
+        builders.push(d.enqueue_job(&options)?);
     }
     let mut out = Vec::with_capacity(builders.len());
     for b in builders {
@@ -538,7 +503,6 @@ fn deliver_all_later_inner(method: &str, deliveries: &[MessageDelivery], options
 pub struct MailerDeliveryJob {
     pub mailer: String,
     pub action: String,
-    pub delivery_method: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params: Option<serde_json::Value>,
     #[serde(default)]
@@ -552,8 +516,7 @@ impl Job for MailerDeliveryJob {
         let Some((mut message, mut processed)) = runner.process(&self.action, self.params.as_ref(), &self.args)? else {
             return Ok(());
         };
-        let mode = if self.delivery_method == "deliver_now!" { DeliveryMode::Force } else { DeliveryMode::Standard };
-        processed.deliver(&mut message, mode)
+        processed.deliver(&mut message)
     }
 }
 

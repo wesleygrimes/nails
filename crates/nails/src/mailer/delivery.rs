@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::jobs::{EnqueuedJob, Job};
-use crate::mailer::message::{DeliveryOptions, Mail, MailError, MailerDefaults, Message, RenderOptions};
+use crate::mailer::message::{DeliveryOptions, Mail, MailError, MailerDefaults, Message};
 
 /// Pluggable mail delivery backend (`ActionMailer::Base.add_delivery_method`).
 pub trait DeliveryMethod: Send + Sync {
@@ -115,7 +115,6 @@ impl Default for SendmailSettings {
 pub(crate) struct DeliveryConfig {
     pub delivery_method: Option<String>,
     pub perform_deliveries: bool,
-    pub raise_delivery_errors: bool,
     pub show_previews: Option<bool>,
     pub default_options: MailerDefaults,
     pub smtp_settings: Option<SmtpSettings>,
@@ -131,7 +130,6 @@ impl Default for DeliveryConfig {
         Self {
             delivery_method: None,
             perform_deliveries: true,
-            raise_delivery_errors: true,
             show_previews: None,
             default_options: MailerDefaults::default(),
             smtp_settings: None,
@@ -149,7 +147,6 @@ impl fmt::Debug for DeliveryConfig {
         f.debug_struct("DeliveryConfig")
             .field("delivery_method", &self.delivery_method)
             .field("perform_deliveries", &self.perform_deliveries)
-            .field("raise_delivery_errors", &self.raise_delivery_errors)
             .field("show_previews", &self.show_previews)
             .field("default_options", &self.default_options)
             .field("smtp_settings", &self.smtp_settings)
@@ -160,12 +157,6 @@ impl fmt::Debug for DeliveryConfig {
             .field("observers", &self.observers.iter().map(|o| o.name()).collect::<Vec<_>>())
             .finish()
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DeliveryMode {
-    Standard,
-    Force,
 }
 
 impl DeliveryConfig {
@@ -219,22 +210,14 @@ impl Mail {
     /// Renders the HTML, text, and custom parts into a [`Message`] using active global defaults.
     pub fn render(&self) -> Result<Message> {
         let cfg = delivery_config();
-        self.render_with(&cfg.default_options, RenderOptions { perform_deliveries: cfg.perform_deliveries, raise_delivery_errors: cfg.raise_delivery_errors })
+        self.render_with(&cfg.default_options, cfg.perform_deliveries)
     }
 
     pub fn deliver_now(self) -> Result<Message> {
-        self.deliver_now_inner(DeliveryMode::Standard)
-    }
-
-    pub fn deliver_now_bang(self) -> Result<Message> {
-        self.deliver_now_inner(DeliveryMode::Force)
-    }
-
-    fn deliver_now_inner(self, mode: DeliveryMode) -> Result<Message> {
         let started = Instant::now();
         let mut message = self.render()?;
         crate::log(format!("{}: processed outbound mail in {:.1}ms", message.mailer, started.elapsed().as_secs_f64() * 1000.0));
-        deliver_message(&mut message, mode)?;
+        deliver_message(&mut message)?;
         Ok(message)
     }
 
@@ -245,25 +228,11 @@ impl Mail {
     pub fn deliver_later_with(self, options: DeliveryOptions) -> Result<EnqueuedJob> {
         options.apply_to(MailDeliveryJob { message: self.render()? }).perform_later()
     }
-
-    pub fn deliver_later_bang(self) -> Result<EnqueuedJob> {
-        self.deliver_later_bang_with(DeliveryOptions::new())
-    }
-
-    pub fn deliver_later_bang_with(self, options: DeliveryOptions) -> Result<EnqueuedJob> {
-        let mut message = self.render()?;
-        message.force_delivery = true;
-        options.apply_to(MailDeliveryJob { message }).perform_later()
-    }
 }
 
 impl Message {
     pub fn deliver(&self) -> Result<()> {
-        deliver_message(&mut self.clone(), DeliveryMode::Standard)
-    }
-
-    pub fn deliver_bang(&self) -> Result<()> {
-        deliver_message(&mut self.clone(), DeliveryMode::Force)
+        deliver_message(&mut self.clone())
     }
 }
 
@@ -275,54 +244,38 @@ pub struct MailDeliveryJob {
 
 impl Job for MailDeliveryJob {
     fn perform(&mut self, _ctx: &mut crate::jobs::JobCtx) -> Result<()> {
-        let mode = if self.message.force_delivery { DeliveryMode::Force } else { DeliveryMode::Standard };
-        deliver_message(&mut self.message, mode)
+        deliver_message(&mut self.message)
     }
 }
 
-/// Full Rails delivery pipeline: interceptors -> `perform_deliveries` -> transport ->
-/// `raise_delivery_errors` -> observers.
-pub(crate) fn deliver_message(message: &mut Message, mode: DeliveryMode) -> Result<()> {
-    let force = matches!(mode, DeliveryMode::Force);
+pub(crate) fn deliver_message(message: &mut Message) -> Result<()> {
     let cfg = delivery_config();
 
     for interceptor in &cfg.interceptors {
         interceptor.delivering_email(message)?;
     }
 
-    if !force && (!cfg.perform_deliveries || !message.perform_deliveries) {
+    if !cfg.perform_deliveries || !message.perform_deliveries {
         crate::log(format!("Skipped delivery of {} to {} (perform_deliveries is false)", message.mailer, message.to.join(", ")));
         return Ok(());
     }
 
     let method = message.delivery_method.clone().unwrap_or_else(|| cfg.resolved_delivery_method());
     let started = Instant::now();
-    let result = dispatch_transport(&cfg, &method, message);
+    dispatch_transport(&cfg, &method, message)?;
     let ms = started.elapsed().as_secs_f64() * 1000.0;
 
-    match result {
-        Ok(()) => {
-            crate::log(format!(
-                "{}: processed outbound mail in {ms:.1}ms\nDelivered mail {} ({method}) to {}: {:?}",
-                message.mailer,
-                message.id,
-                message.to.join(", "),
-                message.subject
-            ));
-            for observer in &cfg.observers {
-                observer.delivered_email(message);
-            }
-            Ok(())
-        }
-        Err(err) => {
-            if force || (cfg.raise_delivery_errors && message.raise_delivery_errors) {
-                Err(err)
-            } else {
-                crate::log(format!("Suppressed delivery error for {} ({method}): {err}", message.mailer));
-                Ok(())
-            }
-        }
+    crate::log(format!(
+        "{}: processed outbound mail in {ms:.1}ms\nDelivered mail {} ({method}) to {}: {:?}",
+        message.mailer,
+        message.id,
+        message.to.join(", "),
+        message.subject
+    ));
+    for observer in &cfg.observers {
+        observer.delivered_email(message);
     }
+    Ok(())
 }
 
 fn dispatch_transport(cfg: &DeliveryConfig, method: &str, message: &Message) -> Result<()> {

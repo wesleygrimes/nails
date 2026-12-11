@@ -359,18 +359,6 @@ impl Attachment {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct RenderOptions {
-    pub perform_deliveries: bool,
-    pub raise_delivery_errors: bool,
-}
-
-impl Default for RenderOptions {
-    fn default() -> Self {
-        Self { perform_deliveries: true, raise_delivery_errors: true }
-    }
-}
-
 #[derive(Clone, Debug, Default)]
 enum LayoutChoice {
     #[default]
@@ -704,7 +692,7 @@ impl Mail {
     }
 
     /// Renders this mail into a [`Message`] using explicit defaults and delivery flags.
-    pub(crate) fn render_with(&self, defaults: &MailerDefaults, options: RenderOptions) -> Result<Message> {
+    pub(crate) fn render_with(&self, defaults: &MailerDefaults, perform_deliveries: bool) -> Result<Message> {
         let mail = self.clone().apply_defaults(defaults);
         let layout_opt = match &mail.layout {
             LayoutChoice::Default => Some("mailer"),
@@ -835,9 +823,7 @@ impl Mail {
             charset: mail.charset.unwrap_or_else(|| "UTF-8".into()),
             content_type: explicit_ct,
             parts_order: mail.parts_order.unwrap_or_else(default_parts_order),
-            perform_deliveries: options.perform_deliveries,
-            raise_delivery_errors: options.raise_delivery_errors,
-            force_delivery: false,
+            perform_deliveries,
             delivery_method: mail.delivery_method,
         })
     }
@@ -861,11 +847,6 @@ fn default_parts_order() -> Vec<String> {
 
 fn default_true() -> bool {
     true
-}
-
-#[expect(clippy::trivially_copy_pass_by_ref, reason = "serde skip_serializing_if passes field by reference")]
-fn is_false(b: &bool) -> bool {
-    !*b
 }
 
 /// A rendered message, ready to deliver, intercept, observe, or inspect in tests.
@@ -898,10 +879,6 @@ pub struct Message {
     pub parts_order: Vec<String>,
     #[serde(default = "default_true")]
     pub perform_deliveries: bool,
-    #[serde(default = "default_true")]
-    pub raise_delivery_errors: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub force_delivery: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_method: Option<String>,
 }
@@ -928,8 +905,6 @@ impl Default for Message {
             content_type: None,
             parts_order: default_parts_order(),
             perform_deliveries: true,
-            raise_delivery_errors: true,
-            force_delivery: false,
             delivery_method: None,
         }
     }
@@ -1201,7 +1176,7 @@ mod tests {
             .subject("Greetings")
             .header("X-Custom", "42")
             .header("In-Reply-To", "<prev@example.com>")
-            .render_with(&MailerDefaults::default(), RenderOptions::default())
+            .render_with(&MailerDefaults::default(), true)
             .unwrap();
         assert_eq!(msg.text.as_deref(), Some("Plain hello"));
         assert_eq!(msg.header("x-custom"), Some("42"));
@@ -1216,7 +1191,7 @@ mod tests {
             .format(|f| {
                 f.html_body("<h1>Hi</h1>").text_body("Hi").custom("text/calendar", "BEGIN:VCALENDAR\r\nEND:VCALENDAR").part_header("X-Part-Tag", "cal-v1");
             })
-            .render_with(&MailerDefaults::default(), RenderOptions::default())
+            .render_with(&MailerDefaults::default(), true)
             .unwrap();
         let lettre_msg = multi.to_lettre().unwrap();
         assert_eq!(lettre_msg.envelope().from().map(ToString::to_string).as_deref(), Some("bounces@example.com"));

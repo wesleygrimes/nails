@@ -86,7 +86,7 @@ pub fn assert_enqueued_email_with<M: Mailer, T>(
         let Ok(job) = serde_json::from_value::<MailerDeliveryJob>(env.arguments.clone()) else {
             return false;
         };
-        if job.mailer != expected_class || job.action != action || job.delivery_method != "deliver_now" {
+        if job.mailer != expected_class || job.action != action {
             return false;
         }
         if let Some(params) = expected_params

@@ -2,7 +2,7 @@
 //! Structured `Mailer` trait, dynamic defaults, before/after/around action & deliver
 //! callbacks, `LateAttachmentsProxy`, parameterized mailers, lazy `MessageDelivery`,
 //! deferred `MailerDeliveryJob`, `deliver_all_later`, `rescue_from`, interceptors,
-//! observers, `perform_deliveries`/`raise_delivery_errors`, `deliver_now!`/`deliver_later!`,
+//! observers, `perform_deliveries`, transport errors,
 //! custom `DeliveryMethod`, `FileSettings`, `PreviewInterceptor` & `InlinePreviewInterceptor`,
 //! `/rails/mailers` & `/nails/mailers` + download, `MailHelper` template functions, and
 //! `ActionMailer::TestHelper` / `TestCase` assertions.
@@ -297,15 +297,7 @@ fn test_lazy_delivery_and_deliver_later_and_rescue() {
         c.register_mailer::<WorkerOnlyMailer>();
     });
     assert_emails(1, || {
-        nails::mailer::MailerDeliveryJob {
-            mailer: "WorkerOnlyMailer".into(),
-            action: "ping".into(),
-            delivery_method: "deliver_now".into(),
-            params: None,
-            args: Vec::new(),
-        }
-        .perform_later()
-        .unwrap();
+        nails::mailer::MailerDeliveryJob { mailer: "WorkerOnlyMailer".into(), action: "ping".into(), params: None, args: Vec::new() }.perform_later().unwrap();
         assert_eq!(deliver_enqueued_emails(), 1);
     });
     assert_eq!(deliveries().last().unwrap().subject, "WorkerPing");
@@ -323,7 +315,7 @@ fn test_lazy_delivery_and_deliver_later_and_rescue() {
         assert_eq!(deliver_enqueued_emails(), 2);
     });
 
-    // capture_emails captures both deliver_now and deliver_later!
+    // capture_emails captures both deliver_now and deliver_later.
     let captured = capture_emails(|| {
         Mail::inline_body("now").to("now@example.com").subject("Now").deliver_now().unwrap();
         InvitationsMailer::with(json!({ "invitee": "cap@example.com" })).invite(Some("Cap".into())).deliver_later().unwrap();
@@ -339,7 +331,7 @@ fn test_lazy_delivery_and_deliver_later_and_rescue() {
     assert!(take_log().iter().any(|l| l.contains("rescue_from:recoverable mailer boom")));
 }
 
-// Rails: ActionMailer::Base.register_interceptor, register_observer, perform_deliveries, raise_delivery_errors
+// Rails: ActionMailer::Base.register_interceptor, register_observer, perform_deliveries
 fn test_interceptors_observers_and_delivery_flags() {
     struct RewriteInterceptor;
     impl MailInterceptor for RewriteInterceptor {
@@ -384,22 +376,25 @@ fn test_interceptors_observers_and_delivery_flags() {
     });
     assert_eq!(observed.lock().unwrap().len(), 1);
 
-    // deliver_now_bang bypasses perform_deliveries = false!
+    let mail = || Mail::inline_body("skipped").to("ok@example.com").subject("Skipped");
+    let rendered = mail().render().unwrap();
+    mail().deliver_later().unwrap();
+    InvitationsMailer::with(json!({ "invitee": "queued@example.com" })).invite(Some("Queued".into())).deliver_later().unwrap();
     configure(|c| {
         c.perform_deliveries(false);
     });
     assert_no_emails(|| {
-        Mail::inline_body("skipped").to("ok@example.com").subject("Skipped").deliver_now().unwrap();
+        mail().deliver_now().unwrap();
+        rendered.deliver().unwrap();
+        assert_eq!(deliver_enqueued_emails(), 2);
     });
-    assert_emails(1, || {
-        Mail::inline_body("forced").to("ok@example.com").subject("Forced").deliver_now_bang().unwrap();
-    });
+    assert_eq!(observed.lock().unwrap().len(), 1);
     configure(|c| {
         c.perform_deliveries(true).unregister_interceptor("rewrite").unregister_observer("audit").clear_interceptors().clear_observers();
     });
 }
 
-// Rails: ActionMailer::DeliveryMethods#add_delivery_method, raise_delivery_errors, file_settings
+// Rails: ActionMailer::DeliveryMethods#add_delivery_method, file_settings
 fn test_custom_and_file_delivery_methods(root: &std::path::Path) {
     struct FailingTransport;
     impl DeliveryMethod for FailingTransport {
@@ -426,42 +421,11 @@ fn test_custom_and_file_delivery_methods(root: &std::path::Path) {
     Mail::inline_body("custom").to("a@example.com").subject("Recorded").delivery_method("recording").deliver_now().unwrap();
     assert_eq!(*recorded.lock().unwrap(), vec!["Recorded".to_string()]);
 
-    // raise_delivery_errors = false suppresses transport error in deliver_now,
-    // while deliver_now_bang and deliver_later_bang both still raise!
-    configure(|c| {
-        c.raise_delivery_errors(false);
-    });
-    Mail::inline_body("err").to("a@example.com").subject("Suppressed").delivery_method("failing").deliver_now().unwrap();
-    let err = Mail::inline_body("err").to("a@example.com").subject("Forced").delivery_method("failing").deliver_now_bang().unwrap_err();
-    assert!(matches!(err, Error::Mailer(MailError::Delivery(_))), "{err:?}");
-    Mail::inline_body("err").to("a@example.com").subject("ForcedLater").delivery_method("failing").deliver_later_bang().unwrap();
-    let failed = std::panic::catch_unwind(perform_enqueued_jobs);
-    assert!(failed.is_err(), "deliver_later_bang must raise even when raise_delivery_errors is false");
-    configure(|c| {
-        c.raise_delivery_errors(true);
-    });
-
-    // Per-message `message.raise_delivery_errors = false` set by an interceptor suppresses transport
-    // errors even when global `raise_delivery_errors` is true, while `deliver_now_bang` still raises.
-    struct SuppressErrorsInterceptor;
-    impl MailInterceptor for SuppressErrorsInterceptor {
-        fn name(&self) -> &str {
-            "suppress_errors"
-        }
-        fn delivering_email(&self, message: &mut Message) -> Result<()> {
-            message.raise_delivery_errors = false;
-            Ok(())
-        }
-    }
-    configure(|c| {
-        c.register_interceptor(Arc::new(SuppressErrorsInterceptor));
-    });
-    Mail::inline_body("err").to("a@example.com").subject("PerMsgSuppressed").delivery_method("failing").deliver_now().unwrap();
-    let forced = Mail::inline_body("err").to("a@example.com").subject("PerMsgForced").delivery_method("failing").deliver_now_bang().unwrap_err();
-    assert!(matches!(forced, Error::Mailer(MailError::Delivery(_))), "{forced:?}");
-    configure(|c| {
-        c.unregister_interceptor("suppress_errors");
-    });
+    let failing = || Mail::inline_body("err").to("a@example.com").subject("Failed").delivery_method("failing");
+    let err = failing().deliver_now().unwrap_err();
+    assert!(matches!(err, Error::Mailer(MailError::Delivery(reason)) if reason == "upstream 550"));
+    let job = nails::mailer::MailDeliveryJob { message: failing().render().unwrap() };
+    assert!(matches!(job.perform_now(), Err(Error::Mailer(MailError::Delivery(reason))) if reason == "upstream 550"));
 
     // Custom FileSettings location
     let mail_dir = root.join("tmp/custom_mails");

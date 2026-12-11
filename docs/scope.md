@@ -36,6 +36,9 @@ These differ on purpose because Nails is Rust. They aren't gaps to close.
   `find_by(...)?.or_not_found()?` when a record is required. Types are spelled out
   where Ruby infers them (`pluck::<String>("title")`). Scopes are plain
   associated functions. Views use Jinja templates instead of ERB.
+- **Mail delivery.** Every delivery respects `perform_deliveries`. There is no
+  override for disabled delivery. Transport failures return `Err` to the caller
+  or the worker. For queued mail, `deliver_later` reports the enqueue result.
 - **Synchronous app code.** Models, controllers, jobs and tests are plain
   synchronous Rust, with no `.await`. Any async stays inside the framework.
 

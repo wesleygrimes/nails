@@ -32,7 +32,7 @@ use crate::params::Params;
 
 pub use base::{
     ALREADY_PROCESSED_MESSAGE, IntoMailResult, Mailer, MailerActionNext, MailerCtx, MailerDeliverNext, MailerDeliveryJob, MessageDelivery, ParameterizedMailer,
-    deliver_all_later, deliver_all_later_bang, register_mailer,
+    deliver_all_later, register_mailer,
 };
 pub use delivery::{
     DeliveryMethod, FileSettings, MailDeliveryJob, MailInterceptor, MailObserver, SendmailSettings, SmtpAuthentication, SmtpSettings, clear_deliveries,
@@ -96,11 +96,6 @@ impl MailerConfig {
 
     pub fn perform_deliveries(&mut self, perform: bool) -> &mut Self {
         self.delivery.perform_deliveries = perform;
-        self
-    }
-
-    pub fn raise_delivery_errors(&mut self, raise: bool) -> &mut Self {
-        self.delivery.raise_delivery_errors = raise;
         self
     }
 
