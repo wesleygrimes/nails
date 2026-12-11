@@ -83,16 +83,65 @@ fn missing(c: &Ctx) -> Result<Response> {
     Err(Error::ActionNotFound(format!("The action '{}' could not be found for {}", c.action_name, c.controller_class)))
 }
 
-#[derive(Clone, Debug)]
+/// Streaming body producer for [`Response::stream`], invoked on a blocking
+/// worker thread with a chunk sink so large responses stream with backpressure
+/// instead of buffering into memory.
+pub type BodyStream = Box<dyn FnOnce(&mut dyn FnMut(Vec<u8>) -> Result<()>) -> Result<()> + Send>;
+
+#[derive(Clone)]
 pub struct Response {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    stream: Option<std::sync::Arc<std::sync::Mutex<Option<BodyStream>>>>,
+}
+
+impl std::fmt::Debug for Response {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Response")
+            .field("status", &self.status)
+            .field("headers", &self.headers)
+            .field("body", &self.body)
+            .field("stream", &self.is_streaming())
+            .finish()
+    }
 }
 
 impl Response {
     pub fn new(status: u16, content_type: &str, body: impl Into<Vec<u8>>) -> Self {
-        Self { status, headers: vec![("content-type".into(), content_type.into())], body: body.into() }
+        Self { status, headers: vec![("content-type".into(), content_type.into())], body: body.into(), stream: None }
+    }
+
+    /// Creates a streaming response whose body is emitted chunk-by-chunk from `producer`.
+    pub fn stream(status: u16, content_type: &str, producer: impl FnOnce(&mut dyn FnMut(Vec<u8>) -> Result<()>) -> Result<()> + Send + 'static) -> Self {
+        Self {
+            status,
+            headers: vec![("content-type".into(), content_type.into())],
+            body: Vec::new(),
+            stream: Some(std::sync::Arc::new(std::sync::Mutex::new(Some(Box::new(producer))))),
+        }
+    }
+
+    pub fn is_streaming(&self) -> bool {
+        self.stream.as_ref().is_some_and(|s| s.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some())
+    }
+
+    pub(crate) fn take_stream(&mut self) -> Option<BodyStream> {
+        self.stream.take().and_then(|s| s.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take())
+    }
+
+    /// Collects a streaming response into `self.body` (used by `IntegrationTest`).
+    pub fn materialize_stream(&mut self) {
+        if let Some(stream) = self.take_stream() {
+            let mut out = Vec::new();
+            if let Err(e) = stream(&mut |chunk| {
+                out.extend_from_slice(&chunk);
+                Ok(())
+            }) {
+                crate::log(format!("Response stream failed: {e}"));
+            }
+            self.body = out;
+        }
     }
 
     pub fn html(status: u16, body: impl Into<Vec<u8>>) -> Self {
@@ -130,7 +179,7 @@ impl Response {
 }
 
 fn head(status: u16) -> Response {
-    if matches!(status, 100..=199 | 204 | 304) { Response { status, headers: vec![], body: vec![] } } else { Response::text(status, "") }
+    if matches!(status, 100..=199 | 204 | 304) { Response { status, headers: vec![], body: vec![], stream: None } } else { Response::text(status, "") }
 }
 
 /// `disposition:` for `send_data` and `send_file`.
@@ -158,7 +207,7 @@ const RFC_5987_ESCAPED: &AsciiSet = &TRADITIONAL_ESCAPED.add(b' ').remove(b'&');
 
 /// `ActionDispatch::Http::ContentDisposition.format`: an ASCII `filename=`
 /// for old clients and an RFC 6266 `filename*=` with the UTF-8 name.
-fn content_disposition(disposition: Disposition, filename: Option<&str>) -> String {
+pub fn content_disposition_header(disposition: Disposition, filename: Option<&str>) -> String {
     let kind = match disposition {
         Disposition::Attachment => "attachment",
         Disposition::Inline => "inline",
@@ -168,6 +217,10 @@ fn content_disposition(disposition: Disposition, filename: Option<&str>) -> Stri
     };
     let ascii: String = name.chars().map(|ch| if ch.is_ascii() { ch } else { '?' }).collect();
     format!("{kind}; filename=\"{}\"; filename*=UTF-8''{}", utf8_percent_encode(&ascii, TRADITIONAL_ESCAPED), utf8_percent_encode(name, RFC_5987_ESCAPED))
+}
+
+fn content_disposition(disposition: Disposition, filename: Option<&str>) -> String {
+    content_disposition_header(disposition, filename)
 }
 
 /// `ActiveSupport::Digest.hexdigest`: SHA-256, cut to 32 hex characters.
@@ -183,6 +236,8 @@ pub struct Request {
     pub path: String,
     pub query_string: String,
     pub headers: Vec<(String, String)>,
+    /// Raw request body bytes (`request.body`).
+    pub body: Vec<u8>,
     /// `request.remote_ip`: the client's address, read through trusted proxies.
     pub remote_ip: String,
     /// Whether the TCP peer is a trusted proxy, so `X-Forwarded-*` headers can be trusted.
@@ -259,8 +314,29 @@ impl Request {
 
     /// `request.base_url`: protocol, host and port, as the client saw them through the proxy.
     pub fn base_url(&self) -> String {
-        let protocol = if self.is_ssl() { "https" } else { "http" };
+        let protocol = self.protocol();
         format!("{protocol}://{}", self.host_with_port().unwrap_or("localhost"))
+    }
+
+    /// `request.protocol` without the `://` suffix (`"http"` or `"https"`).
+    pub fn protocol(&self) -> &'static str {
+        if self.is_ssl() { "https" } else { "http" }
+    }
+
+    /// `request.port`: explicit port from `Host`/`X-Forwarded-Host`, if present.
+    pub fn port(&self) -> Option<u16> {
+        let host = self.host_with_port()?;
+        host.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok())
+    }
+
+    /// `request.content_mime_type`: media type before any `; charset=...` parameter.
+    pub fn content_mime_type(&self) -> Option<&str> {
+        self.header("content-type").map(|ct| ct.split(';').next().unwrap_or(ct).trim()).filter(|s| !s.is_empty())
+    }
+
+    /// `request.content_length`: `Content-Length` header if present, else `self.body.len()`.
+    pub fn content_length(&self) -> usize {
+        self.header("content-length").and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(self.body.len())
     }
 }
 
@@ -310,6 +386,10 @@ pub struct Ctx {
     pub(crate) current: HashMap<TypeId, Box<dyn Any>>,
     /// Validators from `fresh_when`, added to a successful response.
     pub(crate) validators: Vec<(String, String)>,
+    /// Cache headers from `expires_in` / `expires_now` / `http_cache_forever`.
+    pub(crate) cache_headers: Vec<(String, String)>,
+    /// `request.session_options[:skip] = true` (prevents emitting a session `Set-Cookie`).
+    pub(crate) skip_session: bool,
 }
 
 /// Shared read access to per-request / per-connection typed `Current` values
@@ -379,6 +459,42 @@ impl Ctx {
 
     pub fn env(&self) -> &str {
         &self.app.env
+    }
+
+    /// Returns the booted [`AppState`].
+    pub fn app_state(&self) -> &Arc<AppState> {
+        &self.app
+    }
+
+    /// `request.session_options[:skip] = true`: omits `Set-Cookie` for the session
+    /// so CDNs and browsers can cache the response.
+    pub fn skip_session(&mut self) {
+        self.skip_session = true;
+    }
+
+    /// `expires_in duration, public: ...`: sets `Cache-Control: max-age=...`.
+    pub fn expires_in(&mut self, duration: Duration, public: bool) {
+        let visibility = if public { "public" } else { "private" };
+        self.set_cache_control(format!("max-age={}, {visibility}", duration.as_secs()));
+    }
+
+    /// `expires_now`: sets `Cache-Control: no-cache`.
+    pub fn expires_now(&mut self) {
+        self.set_cache_control("no-cache".into());
+    }
+
+    /// `http_cache_forever public: ..., last_modified: ...`: sets immutable
+    /// 1-year `Cache-Control` and returns `Some(304)` when `If-Modified-Since`
+    /// matches `last_modified`.
+    pub fn http_cache_forever(&mut self, public: bool, last_modified: Option<crate::DateTime>) -> Option<Response> {
+        let visibility = if public { "public" } else { "private" };
+        self.set_cache_control(format!("max-age=31556952, {visibility}, immutable"));
+        if let Some(lm) = last_modified { self.fresh_when(None, Some(lm)) } else { None }
+    }
+
+    fn set_cache_control(&mut self, value: String) {
+        self.cache_headers.retain(|(k, _)| k != "cache-control");
+        self.cache_headers.push(("cache-control".into(), value));
     }
 
     /// Rails' `Current` attributes: a value kept for the rest of this
@@ -630,6 +746,8 @@ mod tests {
             log_lines: Vec::new(),
             current: HashMap::new(),
             validators: Vec::new(),
+            cache_headers: Vec::new(),
+            skip_session: false,
         };
         assert_eq!(ctx.fresh_when(Some("v1"), None).map(|r| r.status), Some(304));
         assert!(ctx.fresh_when(Some("v2"), None).is_none());

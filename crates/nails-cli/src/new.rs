@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use crate::templates::app as t;
-use crate::{cable_crate_path, create_file, framework_path, queue_crate_path};
+use crate::{cable_crate_path, create_file, framework_path, queue_crate_path, storage_crate_path};
 
 /// The databases `nails new -d` accepts.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -87,6 +87,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let nails = framework_path();
     let nails_queue = queue_crate_path();
     let nails_cable = cable_crate_path();
+    let nails_storage = storage_crate_path();
     let api = args.iter().any(|a| a == "--api");
 
     let fill = |s: &str| {
@@ -95,6 +96,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             .replace("__NAILS_PATH__", &nails.display().to_string())
             .replace("__NAILS_QUEUE_PATH__", &nails_queue.display().to_string())
             .replace("__NAILS_CABLE_PATH__", &nails_cable.display().to_string())
+            .replace("__NAILS_STORAGE_PATH__", &nails_storage.display().to_string())
             .replace("__VERSION__", crate::VERSION)
     };
 
@@ -111,6 +113,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         ("test/channels/mod.rs", t::TEST_CHANNELS_MOD),
         ("test/jobs/mod.rs", t::TEST_JOBS_MOD),
         ("test/fixtures/.keep", ""),
+        ("test/fixtures/files/.keep", ""),
         ("app/mod.rs", t::APP_MOD),
         ("app/channels/mod.rs", t::CHANNELS_MOD),
         ("app/controllers/mod.rs", t::CONTROLLERS_MOD),
@@ -121,10 +124,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
         ("app/views/layouts/mailer.text.jinja", t::MAILER_LAYOUT_TEXT),
         ("app/views/layouts/application.html.jinja", t::LAYOUT),
         ("config/routes.rs", t::ROUTES),
+        ("config/storage.yml", t::STORAGE_YML),
         ("db/migrate/mod.rs", t::MIGRATE_MOD),
         ("db/seeds.rs", t::SEEDS),
         ("public/assets/application.css", t::APPLICATION_CSS),
         ("public/assets/application.js", t::APPLICATION_JS),
+        ("public/assets/activestorage.js", t::ACTIVESTORAGE_JS),
         ("public/assets/channels/index.js", t::CHANNELS_INDEX_JS),
         ("public/assets/channels/consumer.js", t::CHANNELS_CONSUMER_JS),
         ("public/robots.txt", t::ROBOTS),
@@ -137,6 +142,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         "app/views/layouts/application.html.jinja",
         "public/assets/application.css",
         "public/assets/application.js",
+        "public/assets/activestorage.js",
         "public/assets/channels/index.js",
         "public/assets/channels/consumer.js",
     ];
@@ -158,6 +164,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 contents = contents.replace(
                     "nails = { package = \"nails-framework\", path = \"__NAILS_PATH__\" }",
                     "nails = { package = \"nails-framework\", path = \"__NAILS_PATH__\", features = [\"postgres\"] }",
+                );
+                contents = contents.replace(
+                    "nails-storage = { package = \"nails-framework-storage\", path = \"__NAILS_STORAGE_PATH__\" }",
+                    "nails-storage = { package = \"nails-framework-storage\", path = \"__NAILS_STORAGE_PATH__\", features = [\"postgres\"] }",
                 );
             }
             if !cable_features.is_empty() {
@@ -253,5 +263,13 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn storage_yml_template_loads_test_and_local_services() {
+        let root = std::path::Path::new("/app");
+        let parsed = nails_storage::parse_storage_yaml(t::STORAGE_YML, root).unwrap();
+        assert_eq!(parsed["test"].service, "Disk");
+        assert_eq!(parsed["local"].service, "Disk");
     }
 }

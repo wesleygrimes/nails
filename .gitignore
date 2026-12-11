@@ -2,3 +2,4 @@
 /.claude/worktrees/
 /.worktree.env
 /tmp/
+crates/*/log/

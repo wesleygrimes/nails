@@ -19,6 +19,7 @@ use crate::migration::{self, Migration};
 use crate::params::Params;
 use crate::routing::Routes;
 use crate::session::Session;
+use crate::storage::Storage;
 use crate::view::h;
 
 pub struct AppState {
@@ -90,6 +91,12 @@ impl AppState {
     pub(crate) fn turbo_stream_key(&self) -> [u8; 32] {
         *self.turbo_stream_key.get_or_init(|| turbo_stream_key(self.secret_base()))
     }
+
+    /// Derives a 32-byte key from `secret_key_base` and `salt`, matching Rails'
+    /// `ActiveSupport::KeyGenerator` (`app.message_verifier(salt)`).
+    pub fn derive_key(&self, salt: &str) -> [u8; 32] {
+        crate::credentials::derive_key(self.secret_base(), salt)
+    }
 }
 
 fn token_key(secret: &[u8]) -> [u8; 32] {
@@ -140,13 +147,24 @@ pub struct Application {
     seeds: Option<fn() -> crate::Result<()>>,
     jobs: Option<fn(&mut Jobs)>,
     cable: Option<fn(&mut Cable)>,
+    storage: Option<fn(&mut Storage)>,
     mailer_previews: Option<fn(&mut crate::mailer::MailerPreviews)>,
     api_only: bool,
 }
 
 impl Application {
     pub fn new(name: &str) -> Self {
-        Self { name: name.to_string(), routes: Routes::new(), migrations: vec![], seeds: None, jobs: None, cable: None, mailer_previews: None, api_only: false }
+        Self {
+            name: name.to_string(),
+            routes: Routes::new(),
+            migrations: vec![],
+            seeds: None,
+            jobs: None,
+            cable: None,
+            storage: None,
+            mailer_previews: None,
+            api_only: false,
+        }
     }
 
     /// `Rails.application.routes.draw do ... end`
@@ -184,14 +202,34 @@ impl Application {
         self
     }
 
+    /// Active Storage services, analyzers, previewers, and routes: `nails_storage::install`.
+    pub fn storage(mut self, register: fn(&mut Storage)) -> Self {
+        self.storage = Some(register);
+        self
+    }
+
     /// `test/mailers/previews`: browsable at `/nails/mailers` in development.
     pub fn mailer_previews(mut self, register: fn(&mut crate::mailer::MailerPreviews)) -> Self {
         self.mailer_previews = Some(register);
         self
     }
 
+    fn install_storage(&mut self, root: &Path, env: &str, for_test: bool) {
+        let mut storage = Storage::default();
+        if let Some(register) = self.storage {
+            register(&mut storage);
+        }
+        let backend = storage.into_backend();
+        if let Some(ref backend) = backend {
+            backend.configure_for_env(root, env, for_test).unwrap_or_else(|e| panic!("configuring Active Storage: {e}"));
+        }
+        crate::storage::install_backend(backend);
+        crate::storage::draw_routes(&mut self.routes);
+    }
+
     fn install_registries(&self, root: &Path, env: &str, for_test: bool) {
         let mut jobs = Jobs::default();
+        crate::storage::register_jobs(&mut jobs);
         if let Some(register) = self.jobs {
             register(&mut jobs);
         }
@@ -220,9 +258,10 @@ impl Application {
 
     /// Boots the app for the test suite: an in-memory database per thread
     /// (schema + fixtures loaded on connect), logging to `log/test.log`.
-    pub(crate) fn boot_for_test(self) -> Arc<AppState> {
+    pub(crate) fn boot_for_test(mut self) -> Arc<AppState> {
         let root = std::env::current_dir().expect("current directory");
         crate::log_to_file(root.join("log/test.log"));
+        self.install_storage(&root, "test", true);
         self.install_registries(&root, "test", true);
         let config = crate::db::Config::load_file(&root, "test").unwrap_or_else(|e| panic!("{e}"));
         if let crate::db::Config::Postgres(_) = config {
@@ -239,6 +278,7 @@ impl Application {
             migration::migrate(&migrations)?;
             crate::jobs::prepare_schema()?;
             crate::cable::prepare_schema()?;
+            crate::storage::prepare_schema()?;
             crate::rate_limit::ensure_table()?;
             crate::testing::load_fixtures(&fixtures)
         });
@@ -249,9 +289,10 @@ impl Application {
     /// threads, so they share a file database (`tmp/system_test.sqlite3`),
     /// created fresh each run. Fixtures load per test, not per connection.
     #[cfg(feature = "system-tests")]
-    pub(crate) fn boot_for_system_test(self) -> Arc<AppState> {
+    pub(crate) fn boot_for_system_test(mut self) -> Arc<AppState> {
         let root = std::env::current_dir().expect("current directory");
         crate::log_to_file(root.join("log/test.log"));
+        self.install_storage(&root, "test", true);
         self.install_registries(&root, "test", true);
         let config = crate::db::Config::load_file(&root, "test").unwrap_or_else(|e| panic!("{e}"));
         if let crate::db::Config::Postgres(_) = config {
@@ -266,6 +307,7 @@ impl Application {
         migration::migrate(&self.migrations)
             .and_then(|()| crate::jobs::prepare_schema())
             .and_then(|()| crate::cable::prepare_schema())
+            .and_then(|()| crate::storage::prepare_schema())
             .and_then(|()| crate::rate_limit::ensure_table())
             .expect("load schema into the system test database");
         self.test_state(root)
@@ -300,6 +342,8 @@ impl Application {
         });
         crate::record::establish(db.clone());
 
+        self.install_storage(&root, &env, false);
+
         let secret = if serving { secret_key_base(&root, &env) } else { vec![] };
         let force_ssl = std::env::var("NAILS_FORCE_SSL").map_or(env == "production", |v| v == "1");
         let state = Arc::new(AppState {
@@ -325,6 +369,7 @@ impl Application {
         if serving {
             let _ = crate::jobs::prepare_schema();
             let _ = crate::cable::prepare_schema();
+            let _ = crate::storage::prepare_schema();
         }
 
         (state, db)
@@ -335,6 +380,7 @@ impl Application {
     pub fn boot(mut self) -> Arc<AppState> {
         let state = self.prepare(false, "3000").0;
         let _ = crate::cable::prepare_schema();
+        let _ = crate::storage::prepare_schema();
         state
     }
 
@@ -368,6 +414,14 @@ impl Application {
                     Some(res) => res,
                     None => Err(Error::Other(format!(
                         "command '{cmd}' requires a cable backend (add `nails-framework-cable` and call `nails_cable::install(cable)` in `app/channels/mod.rs`)"
+                    ))),
+                }
+            }
+            cmd if cmd == "storage" || cmd.starts_with("storage:") || cmd.starts_with("active_storage:") => {
+                match crate::storage::backend::active_backend().and_then(|b| b.run_command(cmd, &args, &root, &env)) {
+                    Some(res) => res,
+                    None => Err(Error::Other(format!(
+                        "command '{cmd}' requires a storage backend (add `nails-framework-storage` and call `nails_storage::install(storage)`)"
                     ))),
                 }
             }
@@ -504,6 +558,7 @@ fn recreate_test_database(config: &crate::db::Config, migrations: &[Migration]) 
     migration::migrate(migrations)
         .and_then(|()| crate::jobs::prepare_schema())
         .and_then(|()| crate::cable::prepare_schema())
+        .and_then(|()| crate::storage::prepare_schema())
         .and_then(|()| crate::rate_limit::ensure_table())
         .unwrap_or_else(|e| panic!("loading the schema: {e}"));
 }
@@ -579,6 +634,7 @@ async fn handle(State(app): State<Arc<AppState>>, ConnectInfo(addr): ConnectInfo
         path: parts.uri.path().to_string(),
         query_string: parts.uri.query().unwrap_or("").to_string(),
         headers: parts.headers.iter().map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string())).collect(),
+        body: vec![],
         remote_ip: crate::controller::remote_ip(
             addr.ip(),
             &parts.headers.get_all("x-forwarded-for").iter().filter_map(|v| v.to_str().ok()).collect::<Vec<_>>().join(","),
@@ -631,7 +687,7 @@ async fn handle(State(app): State<Arc<AppState>>, ConnectInfo(addr): ConnectInfo
     to_axum(&app, response)
 }
 
-pub(crate) fn to_axum(app: &AppState, response: Response) -> axum::response::Response {
+pub(crate) fn to_axum(app: &AppState, mut response: Response) -> axum::response::Response {
     let mut headers = axum::http::HeaderMap::new();
     for (k, v) in &response.headers {
         let (Ok(name), Ok(value)) = (axum::http::HeaderName::try_from(k), axum::http::HeaderValue::try_from(v)) else {
@@ -645,7 +701,27 @@ pub(crate) fn to_axum(app: &AppState, response: Response) -> axum::response::Res
         };
         headers.append(name, value);
     }
-    let mut resp = axum::response::Response::new(axum::body::Body::from(response.body));
+    let body = if let Some(stream) = response.take_stream() {
+        let (tx, rx) = tokio::sync::mpsc::channel::<std::result::Result<axum::body::Bytes, std::io::Error>>(4);
+        let work = move || {
+            let mut send = |chunk: Vec<u8>| tx.blocking_send(Ok(axum::body::Bytes::from(chunk))).map_err(|_| Error::Other("client disconnected".into()));
+            if let Err(err) = stream(&mut send) {
+                let _ = tx.blocking_send(Err(std::io::Error::other(err.to_string())));
+            }
+        };
+        match REQUEST_RUNTIME.get() {
+            Some(requests) => {
+                requests.spawn_blocking(work);
+            }
+            None => {
+                tokio::task::spawn_blocking(work);
+            }
+        }
+        axum::body::Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) }))
+    } else {
+        axum::body::Body::from(response.body)
+    };
+    let mut resp = axum::response::Response::new(body);
     *resp.status_mut() = StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     *resp.headers_mut() = headers;
     resp
@@ -751,7 +827,16 @@ fn redirect_to_https(app: &AppState, request: &Request) -> Response {
     Response::redirect(&format!("https://{host}{}{query}", request.path), status)
 }
 
-fn process(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
+fn process(app: Arc<AppState>, mut request: Request, body: Vec<u8>) -> Response {
+    struct StorageCurrentGuard;
+    impl Drop for StorageCurrentGuard {
+        fn drop(&mut self) {
+            crate::storage::on_request_end();
+        }
+    }
+    crate::storage::on_request_start(&request);
+    let _storage_guard = StorageCurrentGuard;
+
     let started = Instant::now();
     crate::log(format!(
         "\nStarted {} \"{}{}\" for {} at {}",
@@ -768,6 +853,8 @@ fn process(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
     let mut json_keys = vec![];
     if content_type.starts_with("application/x-www-form-urlencoded") {
         params.parse_urlencoded(&body);
+    } else if content_type.to_ascii_lowercase().starts_with("multipart/form-data") {
+        params.parse_multipart(&content_type, &body);
     } else if content_type.starts_with("application/json") && !body.is_empty() {
         match serde_json::from_slice::<serde_json::Value>(&body) {
             Ok(serde_json::Value::Object(map)) => {
@@ -781,6 +868,7 @@ fn process(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
             }
         }
     }
+    request.body = body;
 
     // Rails' Rack::MethodOverride: <input name="_method" value="patch">
     let mut verb = request.method.clone();
@@ -866,12 +954,15 @@ fn process(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
         log_lines: vec![],
         current: HashMap::new(),
         validators: vec![],
+        cache_headers: vec![],
+        skip_session: false,
     };
 
     // protect_from_forgery with: :exception
     // Like Rails, forgery protection is off in the test environment.
     let result = if !app.api_only
         && app.env != "test"
+        && !route.skip_csrf
         && !ctx.request.is_get()
         && !ctx.session.verify_csrf(ctx.params.get("authenticity_token").or(ctx.request.header("x-csrf-token")))
     {
@@ -889,6 +980,10 @@ fn process(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
             if (200..300).contains(&r.status) || r.status == 304 {
                 r.headers.extend(std::mem::take(&mut ctx.validators));
             }
+            for (k, v) in std::mem::take(&mut ctx.cache_headers) {
+                r.headers.retain(|(existing, _)| existing != &k);
+                r.headers.push((k, v));
+            }
             r
         }
         Err(e) => {
@@ -901,13 +996,17 @@ fn process(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
         let json = serde_json::to_string(&ctx.flash_next).unwrap_or_default();
         ctx.session.insert("_flash", json);
     }
-    if !app.api_only && ctx.session.changed() {
+    if !app.api_only && !ctx.skip_session && ctx.session.changed() {
         response.headers.push(("set-cookie".into(), ctx.session.to_cookie(&app.session_cookie_name(), &app.cookie_encryption_key())));
     }
     for cookie in std::mem::take(&mut ctx.cookies.outgoing) {
         response.headers.push(("set-cookie".into(), cookie));
     }
 
+    if ctx.request.method == "HEAD" {
+        response.body.clear();
+        let _ = response.take_stream();
+    }
     crate::log(format!("Completed {} {} in {}ms", response.status, status_text(response.status), started.elapsed().as_millis()));
     response
 }
@@ -917,6 +1016,7 @@ pub fn status_text(status: u16) -> &'static str {
         200 => "OK",
         201 => "Created",
         204 => "No Content",
+        206 => "Partial Content",
         301 => "Moved Permanently",
         302 => "Found",
         303 => "See Other",
@@ -926,6 +1026,7 @@ pub fn status_text(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
+        416 => "Range Not Satisfiable",
         422 => "Unprocessable Content",
         500 => "Internal Server Error",
         _ => "",
@@ -1044,6 +1145,7 @@ pub(crate) mod tests {
             path: "/login".into(),
             query_string: "next=%2F".into(),
             headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            body: vec![],
             remote_ip: "127.0.0.1".into(),
             trusted_proxy: true,
         }
@@ -1418,13 +1520,28 @@ pub(crate) mod tests {
     #[test]
     fn invalid_response_headers_become_a_500() {
         let app = app("development", routes());
-        let bad = Response { status: 302, headers: vec![("location".into(), "/x\r\nSet-Cookie: a=b".into())], body: vec![] };
+        let bad = Response::new(302, "text/plain", vec![]).header("location", "/x\r\nSet-Cookie: a=b");
         let resp = to_axum(&app, bad);
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
 
         let ok = to_axum(&app, Response::html(201, "<p>hi</p>"));
         assert_eq!(ok.status(), StatusCode::CREATED);
         assert_eq!(ok.headers()["content-type"], "text/html; charset=utf-8");
+    }
+
+    #[test]
+    fn streaming_response_delivers_chunks_through_to_axum() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let app = app("test", routes());
+        let streamed = Response::stream(200, "application/octet-stream", |send| {
+            send(b"chunk-1-".to_vec())?;
+            send(b"chunk-2".to_vec())
+        });
+        assert!(streamed.is_streaming());
+        let axum_resp = rt.block_on(async { to_axum(&app, streamed) });
+        assert_eq!(axum_resp.status(), StatusCode::OK);
+        let bytes = rt.block_on(axum::body::to_bytes(axum_resp.into_body(), 1024)).unwrap();
+        assert_eq!(bytes.as_ref(), b"chunk-1-chunk-2");
     }
 
     #[test]
