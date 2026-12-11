@@ -69,10 +69,33 @@ impl DiskService {
         }
         let abs_root = lexical_abs(&self.root)?;
         let folder = folder_for(key);
+        if folder.split('/').any(|seg| seg == "." || seg == "..") {
+            return Err(Error::Storage(StorageError::InvalidKey("key has path traversal segments".into())));
+        }
         let joined = if folder.is_empty() { abs_root.join(key) } else { abs_root.join(folder).join(key) };
         let resolved = lexical_normalize(&joined);
         if !resolved.starts_with(&abs_root) || resolved == abs_root {
             return Err(Error::Storage(StorageError::InvalidKey("key is outside of disk service root".into())));
+        }
+        // Reject symlinks that point outside `self.root` (or symlink targets directly).
+        if abs_root.exists() {
+            let canon_root = fs::canonicalize(&abs_root)?;
+            let mut ancestor = resolved.as_path();
+            while !ancestor.exists() {
+                let Some(parent) = ancestor.parent() else { break };
+                ancestor = parent;
+            }
+            if ancestor.exists() {
+                let canon_anc = fs::canonicalize(ancestor)?;
+                if !canon_anc.starts_with(&canon_root) {
+                    return Err(Error::Storage(StorageError::InvalidKey("key resolves outside of disk service root".into())));
+                }
+            }
+            if let Ok(meta) = fs::symlink_metadata(&resolved)
+                && meta.file_type().is_symlink()
+            {
+                return Err(Error::Storage(StorageError::InvalidKey("key resolves to a symlink".into())));
+            }
         }
         Ok(resolved)
     }
@@ -82,17 +105,8 @@ impl DiskService {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        Ok(path)
-    }
-
-    fn ensure_integrity_of(&self, key: &str, expected: &str) -> Result<()> {
-        let path = self.path_for_key(key)?;
-        let actual = self.compute_checksum(&fs::read(&path)?);
-        if actual == expected {
-            return Ok(());
-        }
-        let _ = self.delete(key);
-        Err(Error::Storage(StorageError::Integrity(format!("Checksum verification failed expecting {expected}, but uploaded file having {actual}"))))
+        // Re-check after creating directories in case an intermediate component was a symlink.
+        self.path_for_key(key)
     }
 
     fn generate_signed_url(&self, key: &str, expires_in: Option<std::time::Duration>, opts: &UrlOptions) -> Result<String> {
@@ -128,11 +142,17 @@ impl Service for DiskService {
 
     fn upload(&self, key: &str, bytes: &[u8], opts: &UploadOptions) -> Result<()> {
         log::instrument_upload("Disk", key, opts.checksum.as_deref(), || {
-            let path = self.make_path_for(key)?;
-            fs::write(&path, bytes)?;
+            // Verify integrity in memory before touching disk so an invalid upload never
+            // overwrites or deletes an existing committed object.
             if let Some(checksum) = opts.checksum.as_deref() {
-                self.ensure_integrity_of(key, checksum)?;
+                crate::media::verify_checksum(bytes, checksum)?;
             }
+            let path = self.make_path_for(key)?;
+            let parent = path.parent().unwrap_or(&self.root);
+            let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+            tmp.write_all(bytes)?;
+            tmp.flush()?;
+            tmp.persist(&path).map_err(|e| Error::from(e.error))?;
             Ok(())
         })
     }
@@ -371,5 +391,37 @@ mod tests {
         svc.delete_prefixed("variants/abcd1234567890/").unwrap();
         assert!(!svc.exists("variants/abcd1234567890/v1").unwrap());
         assert!(svc.exists("variants/abcd1234567890_sibling/v3").unwrap(), "trailing slash must not match siblings");
+    }
+
+    #[test]
+    fn disk_service_rejects_dot_folder_segments_symlinks_and_preserves_existing_file_on_bad_checksum() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let svc = DiskService::new("local", dir.path(), false);
+
+        // Keys whose 2-char folder prefixes collapse to "." or ".." must be rejected
+        for bad in ["..ab", "ab..", "ab.", "."] {
+            assert!(matches!(svc.path_for_key(bad), Err(Error::Storage(StorageError::InvalidKey(_)))), "expected InvalidKey for {bad:?}");
+        }
+
+        // Symlink inside root pointing outside root must be rejected
+        #[cfg(unix)]
+        {
+            let link_path = dir.path().join("sy");
+            std::os::unix::fs::symlink(outside.path(), &link_path).unwrap();
+            let err = svc.path_for_key("sy123456").unwrap_err();
+            assert!(matches!(err, Error::Storage(StorageError::InvalidKey(_))), "symlink escape must be rejected, got {err:?}");
+        }
+
+        // Failed checksum upload must not clobber or delete an existing valid object
+        let key = "wxyz1234";
+        let good_data = b"original good data";
+        let good_opts = UploadOptions { checksum: Some(md5_base64(good_data)), metadata: ServiceMetadata::default() };
+        svc.upload(key, good_data, &good_opts).unwrap();
+
+        let bad_opts = UploadOptions { checksum: Some("wrong==".into()), metadata: ServiceMetadata::default() };
+        let err = svc.upload(key, b"corrupt replacement", &bad_opts).unwrap_err();
+        assert!(matches!(err, Error::Storage(StorageError::Integrity(_))));
+        assert_eq!(svc.download(key).unwrap(), good_data, "failed upload must not overwrite or delete existing object");
     }
 }

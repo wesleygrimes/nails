@@ -65,9 +65,25 @@ impl Analyzer for ImageAnalyzer {
 
     fn metadata(&self, blob: &Blob) -> Result<BTreeMap<String, Json>> {
         let mut meta = BTreeMap::new();
-        let bytes = blob.download()?;
-        if let Ok((w, h)) = image_dimensions(&bytes) {
-            let rotated = matches!(jpeg_exif_orientation(&bytes), Some(5..=8));
+        // Read only a bounded 64 KiB header prefix first so analyzing large blobs does not buffer full files.
+        let head = blob.download_chunk(0..65_536).unwrap_or_default();
+        let dims = if let Ok(d) = image_dimensions(&head) {
+            Some((d, jpeg_exif_orientation(&head)))
+        } else {
+            let mut found = None;
+            let _ = blob.open(None, |path| {
+                let mut reader = ImageReader::open(path).map_err(|e| Error::Storage(StorageError::Error(e.to_string())))?;
+                reader.limits(image_limits());
+                let reader = reader.with_guessed_format().map_err(|e| Error::Storage(StorageError::Error(e.to_string())))?;
+                if let Ok(d) = reader.into_dimensions() {
+                    found = Some((d, jpeg_exif_orientation(&head)));
+                }
+                Ok(())
+            });
+            found
+        };
+        if let Some(((w, h), orient)) = dims {
+            let rotated = matches!(orient, Some(5..=8));
             let (width, height) = if rotated { (h, w) } else { (w, h) };
             meta.insert("width".into(), json!(width));
             meta.insert("height".into(), json!(height));
@@ -76,9 +92,19 @@ impl Analyzer for ImageAnalyzer {
     }
 }
 
+fn image_limits() -> image::Limits {
+    let cfg = config();
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(cfg.max_image_dimension);
+    limits.max_image_height = Some(cfg.max_image_dimension);
+    limits.max_alloc = Some(cfg.max_image_decode_bytes);
+    limits
+}
+
 fn image_dimensions(bytes: &[u8]) -> std::result::Result<(u32, u32), image::ImageError> {
-    let reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
-    reader.into_dimensions()
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes));
+    reader.limits(image_limits());
+    reader.with_guessed_format()?.into_dimensions()
 }
 
 /// Reads EXIF Orientation tag (0x0112) from a JPEG APP1 segment without external tools.
@@ -133,9 +159,9 @@ fn parse_tiff_orientation(tiff: &[u8]) -> Option<u16> {
     let ifd = usize::try_from(u32_at(4)?).ok()?;
     let entries = usize::from(u16_at(ifd)?);
     for idx in 0..entries {
-        let off = ifd + 2 + idx * 12;
+        let off = ifd.checked_add(2)?.checked_add(idx.checked_mul(12)?)?;
         if u16_at(off)? == 0x0112 {
-            return u16_at(off + 8);
+            return u16_at(off.checked_add(8)?);
         }
     }
     None
@@ -201,16 +227,16 @@ impl ImageTransformer {
 
 impl Transformer for ImageTransformer {
     fn process(&self, input: &Path, format: &str) -> Result<NamedTempFile> {
-        let reader = ImageReader::open(input)
-            .map_err(|e| Error::Storage(StorageError::Error(format!("opening image: {e}"))))?
-            .with_guessed_format()
-            .map_err(|e| Error::Storage(StorageError::Error(format!("detecting image format: {e}"))))?;
+        let mut reader = ImageReader::open(input).map_err(|e| Error::Storage(StorageError::Error(format!("opening image: {e}"))))?;
+        reader.limits(image_limits());
+        let reader = reader.with_guessed_format().map_err(|e| Error::Storage(StorageError::Error(format!("detecting image format: {e}"))))?;
         let mut decoder = reader.into_decoder().map_err(|e| Error::Storage(StorageError::Error(format!("opening image: {e}"))))?;
         let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
         let mut img = DynamicImage::from_decoder(decoder).map_err(|e| Error::Storage(StorageError::Error(format!("decoding image: {e}"))))?;
         img.apply_orientation(orientation);
+        let max_dim = config().max_image_dimension.max(1);
         for (op, val) in self.transformations.iter() {
-            img = apply_op(img, op, val);
+            img = apply_op(img, op, val, max_dim);
         }
         let target_format = parse_image_format(format)?;
         let mut out = TempFileBuilder::new().prefix("ActiveStorage-").suffix(&format!(".{format}")).tempfile()?;
@@ -221,26 +247,28 @@ impl Transformer for ImageTransformer {
     }
 }
 
-fn apply_op(img: DynamicImage, op: &str, val: &Json) -> DynamicImage {
+fn apply_op(img: DynamicImage, op: &str, val: &Json, max_dim: u32) -> DynamicImage {
+    let clamp_dim = |d: u32| d.clamp(1, max_dim);
     match op {
         "resize_to_limit" => {
             let (w, h) = two_u32(val);
             let (cw, ch) = img.dimensions();
-            let mw = w.unwrap_or(cw);
-            let mh = h.unwrap_or(ch);
+            let mw = clamp_dim(w.unwrap_or(cw));
+            let mh = clamp_dim(h.unwrap_or(ch));
             if cw <= mw && ch <= mh { img } else { img.resize(mw, mh, FilterType::Lanczos3) }
         }
         "resize_to_fit" => {
             let (w, h) = two_u32(val);
             let (cw, ch) = img.dimensions();
-            img.resize(w.unwrap_or(cw), h.unwrap_or(ch), FilterType::Lanczos3)
+            img.resize(clamp_dim(w.unwrap_or(cw)), clamp_dim(h.unwrap_or(ch)), FilterType::Lanczos3)
         }
         "resize_to_fill" => {
             let (Some(w), Some(h)) = two_u32(val) else { return img };
-            img.resize_to_fill(w, h, FilterType::Lanczos3)
+            img.resize_to_fill(clamp_dim(w), clamp_dim(h), FilterType::Lanczos3)
         }
         "resize_and_pad" => {
             let (Some(w), Some(h)) = two_u32(val) else { return img };
+            let (w, h) = (clamp_dim(w), clamp_dim(h));
             let resized = img.resize(w, h, FilterType::Lanczos3);
             let mut canvas = RgbaImage::from_pixel(w, h, Rgba([0, 0, 0, 0]));
             let x = (w.saturating_sub(resized.width())) / 2;
@@ -251,7 +279,7 @@ fn apply_op(img: DynamicImage, op: &str, val: &Json) -> DynamicImage {
         "crop" => {
             let Some(arr) = val.as_array() else { return img };
             let nums: Vec<u32> = arr.iter().filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok())).collect();
-            if nums.len() >= 4 { img.crop_imm(nums[0], nums[1], nums[2], nums[3]) } else { img }
+            if nums.len() >= 4 { img.crop_imm(nums[0], nums[1], clamp_dim(nums[2]), clamp_dim(nums[3])) } else { img }
         }
         "rotate" => match val.as_i64().map(|d| d.rem_euclid(360)) {
             Some(90) => img.rotate90(),
@@ -267,7 +295,7 @@ fn apply_op(img: DynamicImage, op: &str, val: &Json) -> DynamicImage {
             inverted.invert();
             inverted
         }
-        "blur" => val.as_f64().map_or(img.clone(), |s| img.blur(s as f32)),
+        "blur" => val.as_f64().filter(|s| s.is_finite()).map_or(img.clone(), |s| img.blur((s as f32).clamp(0.0, 100.0))),
         _ => img,
     }
 }

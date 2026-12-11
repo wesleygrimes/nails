@@ -29,7 +29,7 @@ const DEFAULT_MULTIPART_THRESHOLD: usize = 100 * 1024 * 1024;
 const AWS_ENCODE: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'~');
 
 /// Configuration for [`S3Service`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct S3Config {
     pub bucket: String,
     pub region: String,
@@ -42,6 +42,24 @@ pub struct S3Config {
     pub default_digest_type: DigestType,
     pub multipart_upload_threshold: usize,
     pub upload_options: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for S3Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3Config")
+            .field("bucket", &self.bucket)
+            .field("region", &self.region)
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &"[REDACTED]")
+            .field("session_token", &self.session_token.as_ref().map(|_| "[REDACTED]"))
+            .field("endpoint", &self.endpoint)
+            .field("force_path_style", &self.force_path_style)
+            .field("public", &self.public)
+            .field("default_digest_type", &self.default_digest_type)
+            .field("multipart_upload_threshold", &self.multipart_upload_threshold)
+            .field("upload_options", &self.upload_options)
+            .finish()
+    }
 }
 
 impl S3Config {
@@ -333,7 +351,7 @@ impl S3Service {
 
         let mut complete_xml = String::from("<CompleteMultipartUpload>");
         for (num, etag) in etags {
-            complete_xml.push_str(&format!("<Part><PartNumber>{num}</PartNumber><ETag>{etag}</ETag></Part>"));
+            complete_xml.push_str(&format!("<Part><PartNumber>{num}</PartNumber><ETag>{}</ETag></Part>", xml_escape(&etag)));
         }
         complete_xml.push_str("</CompleteMultipartUpload>");
         let complete =
@@ -527,7 +545,13 @@ impl Service for S3Service {
         log::instrument_url("S3", key, || {
             let mut signed_headers = vec![("content-length".into(), opts.content_length.to_string())];
             if let Some(ct) = &opts.content_type {
+                if !checksum::is_valid_media_type(ct) {
+                    return Err(Error::Storage(StorageError::Error("Invalid content_type for S3 direct upload".into())));
+                }
                 signed_headers.push(("content-type".into(), ct.clone()));
+            }
+            if !opts.checksum.is_empty() && !checksum::is_valid_checksum(&opts.checksum) {
+                return Err(Error::Storage(StorageError::Error("Invalid checksum for S3 direct upload".into())));
             }
             for (k, v) in s3_checksum_headers(&opts.checksum) {
                 signed_headers.push((k.to_ascii_lowercase(), v));
@@ -537,6 +561,9 @@ impl Service for S3Service {
                 signed_headers.push(("content-disposition".into(), content_disposition_with(disp, fname)));
             }
             for (k, v) in &opts.custom_metadata {
+                if !checksum::is_valid_header_token(k) || !checksum::is_safe_header_value(v) {
+                    return Err(Error::Storage(StorageError::Error("Invalid custom metadata header for S3 direct upload".into())));
+                }
                 signed_headers.push((format!("x-amz-meta-{}", k.to_ascii_lowercase()), v.clone()));
             }
             signed_headers.extend(self.upload_policy_headers());
@@ -546,7 +573,9 @@ impl Service for S3Service {
 
     fn headers_for_direct_upload(&self, _key: &str, opts: &DirectUploadOptions) -> BTreeMap<String, String> {
         let mut headers = BTreeMap::new();
-        if let Some(ct) = &opts.content_type {
+        if let Some(ct) = &opts.content_type
+            && checksum::is_valid_media_type(ct)
+        {
             headers.insert("Content-Type".into(), ct.clone());
         }
         for (k, v) in s3_checksum_headers(&opts.checksum) {
@@ -557,7 +586,9 @@ impl Service for S3Service {
             headers.insert("Content-Disposition".into(), content_disposition_with(disp, fname));
         }
         for (k, v) in &opts.custom_metadata {
-            headers.insert(format!("x-amz-meta-{}", k.to_ascii_lowercase()), v.clone());
+            if checksum::is_valid_header_token(k) && checksum::is_safe_header_value(v) {
+                headers.insert(format!("x-amz-meta-{}", k.to_ascii_lowercase()), v.clone());
+            }
         }
         for (k, v) in self.upload_policy_headers() {
             headers.insert(k, v);
@@ -572,19 +603,20 @@ impl Service for S3Service {
 
 /// Maps Rails' `S3Service#s3_http_headers_for_direct_upload`.
 pub fn s3_checksum_headers(digest_and_checksum: &str) -> Vec<(String, String)> {
-    if digest_and_checksum.is_empty() {
+    if digest_and_checksum.is_empty() || !checksum::is_valid_checksum(digest_and_checksum) {
         return vec![];
     }
     if let Some((algo, chk)) = digest_and_checksum.split_once(':') {
-        vec![(format!("x-amz-checksum-{algo}"), chk.to_string())]
+        vec![(format!("x-amz-checksum-{}", algo.to_ascii_lowercase()), chk.to_string())]
     } else {
         vec![("Content-MD5".into(), digest_and_checksum.to_string())]
     }
 }
 
 fn s3_error(op: &str, resp: &http_client::HttpResponse) -> Error {
-    let body = String::from_utf8_lossy(&resp.body);
-    Error::Storage(StorageError::Error(format!("S3 {op} failed (HTTP {}): {}", resp.status, body.trim())))
+    let raw = String::from_utf8_lossy(&resp.body);
+    let snippet: String = raw.trim().chars().filter(|c| !c.is_control()).take(256).collect();
+    Error::Storage(StorageError::Error(format!("S3 {op} failed (HTTP {}): {snippet}", resp.status)))
 }
 
 fn aws_encode(s: &str) -> String {
@@ -715,5 +747,58 @@ mod tests {
         let keys = extract_all_xml_tags(xml, "Key");
         assert_eq!(keys, vec!["files/a&b<1>.txt"]);
         assert_eq!(xml_escape(&keys[0]), "files/a&amp;b&lt;1&gt;.txt");
+    }
+
+    #[test]
+    fn s3_config_debug_redacts_secrets_and_direct_upload_rejects_header_injection() {
+        let cfg = S3Config {
+            bucket: "examplebucket".into(),
+            region: "us-east-1".into(),
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".into(),
+            secret_access_key: "SUPER_SECRET_KEY_VALUE".into(),
+            session_token: Some("SUPER_SECRET_SESSION_TOKEN".into()),
+            endpoint: None,
+            force_path_style: false,
+            public: false,
+            default_digest_type: DigestType::Md5,
+            multipart_upload_threshold: 100 * 1024 * 1024,
+            upload_options: BTreeMap::new(),
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("SUPER_SECRET_KEY_VALUE"));
+        assert!(!dbg.contains("SUPER_SECRET_SESSION_TOKEN"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        let s3 = S3Service::new("aws_sec", cfg).unwrap();
+
+        // Unknown checksum algorithm prefix must not synthesize arbitrary x-amz-* headers
+        assert!(s3_checksum_headers("acl:public-read").is_empty());
+        assert!(s3_checksum_headers("sha256:bad\r\nheader").is_empty());
+
+        let base = DirectUploadOptions {
+            expires_in: Duration::from_secs(300),
+            content_type: Some("text/plain".into()),
+            content_length: 5,
+            checksum: "1B2M2Y8AsgTpgAmY7PhCfg==".into(),
+            custom_metadata: BTreeMap::new(),
+            filename: None,
+            disposition: None,
+        };
+
+        let mut bad_ct = base.clone();
+        bad_ct.content_type = Some("text/plain\r\nx-amz-acl: public-read".into());
+        assert!(s3.url_for_direct_upload("k1", &bad_ct).is_err());
+
+        let mut bad_ck = base.clone();
+        bad_ck.checksum = "acl:public-read".into();
+        assert!(s3.url_for_direct_upload("k1", &bad_ck).is_err());
+
+        let mut bad_meta_key = base.clone();
+        bad_meta_key.custom_metadata.insert("bad\r\nkey".into(), "ok".into());
+        assert!(s3.url_for_direct_upload("k1", &bad_meta_key).is_err());
+
+        let mut bad_meta_val = base;
+        bad_meta_val.custom_metadata.insert("author".into(), "ok\r\nx-amz-acl: public-read".into());
+        assert!(s3.url_for_direct_upload("k1", &bad_meta_val).is_err());
     }
 }

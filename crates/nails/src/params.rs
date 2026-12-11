@@ -241,8 +241,10 @@ impl Params {
         if first_is_end {
             return;
         }
+        const MAX_MULTIPART_PARTS: usize = 1_000;
         let mut part_start = skip_line_ending(body, first_start + delim.len());
-        while part_start <= body.len() {
+        let mut parts_parsed = 0usize;
+        while part_start <= body.len() && parts_parsed < MAX_MULTIPART_PARTS {
             let Some((delim_pos, is_end)) = find_boundary(body, part_start, &delim) else {
                 break;
             };
@@ -253,6 +255,7 @@ impl Params {
                 part = stripped;
             }
             self.parse_multipart_part(part);
+            parts_parsed += 1;
             if is_end {
                 break;
             }
@@ -661,5 +664,21 @@ mod tests {
         let doc = p.file("doc").expect("uploaded file");
         assert_eq!(doc.original_filename(), "report;final.pdf");
         assert_eq!(doc.bytes(), b"hello--BOUNDARYworld");
+    }
+
+    #[test]
+    fn multipart_caps_part_count_to_prevent_dos() {
+        let boundary = "B";
+        let ct = format!("multipart/form-data; boundary={boundary}");
+        let mut body = Vec::new();
+        for i in 0..1050 {
+            body.extend_from_slice(format!("--B\r\nContent-Disposition: form-data; name=\"f{i}\"\r\n\r\nv\r\n").as_bytes());
+        }
+        body.extend_from_slice(b"--B--\r\n");
+        let mut p = Params::new();
+        p.parse_multipart(&ct, &body);
+        assert_eq!(p.get("f0"), Some("v"));
+        assert_eq!(p.get("f999"), Some("v"));
+        assert!(p.get("f1000").is_none(), "parts beyond MAX_MULTIPART_PARTS must be dropped");
     }
 }

@@ -78,7 +78,7 @@ impl MessageVerifier {
         }
         if let Some(exp) = env.exp {
             let now = jiff::tz::Offset::UTC.to_timestamp(nails::now()).ok()?.as_second();
-            if now > exp {
+            if now >= exp {
                 return None;
             }
         }

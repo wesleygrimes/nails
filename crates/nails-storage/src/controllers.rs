@@ -18,6 +18,10 @@ use crate::service::{fetch_service, parse_disposition};
 use crate::variant::{Representation, Variation};
 use crate::verifier::verifier;
 
+fn add_security_headers(resp: Response) -> Response {
+    resp.header("x-content-type-options", "nosniff").header("content-security-policy", "sandbox")
+}
+
 // -- Streaming helpers (`ActiveStorage::Streaming`) ------------------------
 
 fn send_blob_byte_range_data(c: &mut Ctx, blob: &Blob, range_header: &str, disposition: Option<&str>) -> Result<Response> {
@@ -36,8 +40,8 @@ fn send_blob_byte_range_data(c: &mut Ctx, blob: &Blob, range_header: &str, dispo
     if ranges.is_empty() || ranges.len() > cfg.streaming_max_ranges {
         return not_satisfiable(c);
     }
-    let requested: u64 = ranges.iter().map(|r| r.end().saturating_sub(*r.start())).sum();
-    if requested >= cfg.streaming_chunk_max_size as u64 {
+    let requested: u64 = ranges.iter().fold(0u64, |acc, r| acc.saturating_add(r.end().saturating_sub(*r.start()).saturating_add(1)));
+    if requested > cfg.streaming_chunk_max_size as u64 {
         return not_satisfiable(c);
     }
 
@@ -47,20 +51,34 @@ fn send_blob_byte_range_data(c: &mut Ctx, blob: &Blob, range_header: &str, dispo
 
     if ranges.len() == 1 {
         let (start, end) = (*ranges[0].start(), *ranges[0].end());
-        let data = match blob.download_chunk(start..end + 1) {
-            Ok(d) => d,
-            Err(Error::Storage(StorageError::FileNotFound(_))) => {
-                c.expires_now();
-                return c.head(404);
-            }
-            Err(e) => return Err(e),
-        };
-        let len = data.len().to_string();
-        return Ok(Response::new(206, &ct, data)
+        let svc = blob.service()?;
+        if !svc.exists(&blob.key)? {
+            c.expires_now();
+            return c.head(404);
+        }
+        let len = (end - start + 1).to_string();
+        let key = blob.key.clone();
+        let end_excl = end.saturating_add(1);
+        return Ok(add_security_headers(
+            Response::stream(206, &ct, move |send| {
+                let mut offset = start;
+                let step = crate::media::DEFAULT_CHUNK_SIZE as u64;
+                while offset < end_excl {
+                    let next = (offset + step).min(end_excl);
+                    let chunk = svc.download_chunk(&key, offset..next)?;
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    offset += chunk.len() as u64;
+                    send(chunk)?;
+                }
+                Ok(())
+            })
             .header("content-range", &format!("bytes {start}-{end}/{total}"))
             .header("accept-ranges", "bytes")
             .header("content-length", &len)
-            .header("content-disposition", &disp_header));
+            .header("content-disposition", &disp_header),
+        ));
     }
 
     let mut rnd = [0u8; 16];
@@ -82,10 +100,12 @@ fn send_blob_byte_range_data(c: &mut Ctx, blob: &Blob, range_header: &str, dispo
     }
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
     let len = body.len().to_string();
-    Ok(Response::new(206, &format!("multipart/byteranges; boundary={boundary}"), body)
-        .header("accept-ranges", "bytes")
-        .header("content-length", &len)
-        .header("content-disposition", &disp_header))
+    Ok(add_security_headers(
+        Response::new(206, &format!("multipart/byteranges; boundary={boundary}"), body)
+            .header("accept-ranges", "bytes")
+            .header("content-length", &len)
+            .header("content-disposition", &disp_header),
+    ))
 }
 
 fn send_blob_stream(c: &mut Ctx, blob: &Blob, disposition: Option<&str>) -> Result<Response> {
@@ -99,9 +119,11 @@ fn send_blob_stream(c: &mut Ctx, blob: &Blob, disposition: Option<&str>) -> Resu
     let disp_header = content_disposition_header(disp, Some(&blob.filename().sanitized()));
     let ct = blob.content_type_for_serving();
     let key = blob.key.clone();
-    Ok(Response::stream(200, &ct, move |send| svc.download_stream(&key, &mut |chunk| send(chunk.to_vec())))
-        .header("accept-ranges", "bytes")
-        .header("content-disposition", &disp_header))
+    Ok(add_security_headers(
+        Response::stream(200, &ct, move |send| svc.download_stream(&key, &mut |chunk| send(chunk.to_vec())))
+            .header("accept-ranges", "bytes")
+            .header("content-disposition", &disp_header),
+    ))
 }
 
 fn send_representation_stream(c: &mut Ctx, rep: &Representation, disposition: Option<&str>) -> Result<Response> {
@@ -119,9 +141,11 @@ fn send_representation_stream(c: &mut Ctx, rep: &Representation, disposition: Op
     let disp_header = content_disposition_header(disp, Some(&rep.filename()?.sanitized()));
     let ct = rep.content_type_for_serving()?;
     let key = img_blob.key;
-    Ok(Response::stream(200, &ct, move |send| svc.download_stream(&key, &mut |chunk| send(chunk.to_vec())))
-        .header("accept-ranges", "bytes")
-        .header("content-disposition", &disp_header))
+    Ok(add_security_headers(
+        Response::stream(200, &ct, move |send| svc.download_stream(&key, &mut |chunk| send(chunk.to_vec())))
+            .header("accept-ranges", "bytes")
+            .header("content-disposition", &disp_header),
+    ))
 }
 
 // -- Controllers -----------------------------------------------------------
@@ -203,6 +227,7 @@ pub struct DiskController;
 
 impl DiskController {
     pub fn show(c: &mut Ctx) -> Result<Response> {
+        c.skip_session();
         let Some(encoded) = c.params().get("encoded_key") else { return c.head(404) };
         let Some(payload) = verifier()?.verified::<DiskKeyPayload>(encoded, Some("blob_key")) else {
             return c.head(404);
@@ -211,11 +236,21 @@ impl DiskController {
         if !svc.exists(&payload.key)? {
             return c.head(404);
         }
-        let ct = payload.content_type.as_deref().unwrap_or("application/octet-stream");
+        let cfg = config();
+        let norm_ct = payload.content_type.as_deref().map(crate::media::canonical_media_type);
+        let forced_binary = norm_ct.as_deref().is_some_and(|ct| cfg.content_types_to_serve_as_binary.iter().any(|b| b == ct));
+        let ct = if forced_binary { cfg.binary_content_type } else { norm_ct.filter(|s| !s.is_empty()).unwrap_or(cfg.binary_content_type) };
+        let disposition = if forced_binary && payload.disposition.starts_with("inline") {
+            payload.disposition.replacen("inline", "attachment", 1)
+        } else {
+            payload.disposition
+        };
         let key = payload.key;
-        Ok(Response::stream(200, ct, move |send| svc.download_stream(&key, &mut |chunk| send(chunk.to_vec())))
-            .header("content-disposition", &payload.disposition)
-            .header("accept-ranges", "bytes"))
+        Ok(add_security_headers(
+            Response::stream(200, &ct, move |send| svc.download_stream(&key, &mut |chunk| send(chunk.to_vec())))
+                .header("content-disposition", &disposition)
+                .header("accept-ranges", "bytes"),
+        ))
     }
 
     pub fn update(c: &mut Ctx) -> Result<Response> {
@@ -233,6 +268,10 @@ impl DiskController {
             return c.head(422);
         }
         let svc = fetch_service(Some(&token.service_name))?;
+        // Direct-upload tokens are single-use: refuse to overwrite an already-stored object.
+        if svc.exists(&token.key)? {
+            return c.head(409);
+        }
         let opts = crate::service::UploadOptions {
             checksum: Some(token.checksum),
             metadata: crate::service::ServiceMetadata { content_type: token.content_type, ..Default::default() },
@@ -250,6 +289,11 @@ pub struct DirectUploadsController;
 
 impl DirectUploadsController {
     pub fn create(c: &mut Ctx) -> Result<Response> {
+        if let Some(authorizer) = config().direct_upload_authorizer
+            && let Some(resp) = authorizer(c)?
+        {
+            return Ok(resp);
+        }
         let body: Json = serde_json::from_slice(&c.request.body).map_err(|_| Error::ParameterMissing("param is missing or the value is empty: blob".into()))?;
         let blob_obj =
             body.get("blob").and_then(Json::as_object).ok_or_else(|| Error::ParameterMissing("param is missing or the value is empty: blob".into()))?;
@@ -276,6 +320,7 @@ impl DirectUploadsController {
         // Only filename, byte_size, checksum, content_type, and metadata are permitted from clients (never service_name).
         let blob = Blob::create_before_direct_upload(opts)?;
         let signed_id = blob.signed_id(None, None, None)?;
+        let attachable_sgid = blob.attachable_sgid(None)?;
         let upload_url = blob.service_url_for_direct_upload(None)?;
         let upload_headers = blob.service_headers_for_direct_upload()?;
         let payload = json!({
@@ -288,7 +333,7 @@ impl DirectUploadsController {
             "byte_size": blob.byte_size,
             "checksum": blob.checksum,
             "signed_id": signed_id,
-            "attachable_sgid": signed_id,
+            "attachable_sgid": attachable_sgid,
             "direct_upload": {
                 "url": upload_url,
                 "headers": upload_headers,

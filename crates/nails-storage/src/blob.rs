@@ -23,6 +23,8 @@ use crate::verifier::verifier;
 
 const MINIMUM_TOKEN_LENGTH: usize = 28;
 const BLOB_SIGNED_ID_PURPOSE: &str = "blob_id";
+const BLOB_ATTACHABLE_PURPOSE: &str = "attachable";
+const ATTACHABLE_EXPIRES_IN: Duration = Duration::from_hours(1);
 const PROTECTED_METADATA_KEYS: &[&str] = &["identified", "analyzed", "composed"];
 
 /// Options for [`Blob::create_and_upload`] and [`Blob::build_after_unfurling`].
@@ -123,12 +125,35 @@ pub struct Blob {
 
 impl Validations for Blob {
     fn validate(&self, errors: &mut Errors) {
+        let cfg = config();
         errors.validates_presence_of("service_name", &self.service_name);
+        if self.filename.len() > cfg.max_filename_bytes {
+            errors.add("filename", format!("is too long (maximum is {} bytes)", cfg.max_filename_bytes));
+        }
         if self.byte_size < 0 {
             errors.add("byte_size", "must be greater than or equal to 0");
         }
         if !self.is_composed() && self.checksum.as_deref().is_none_or(|c| c.trim().is_empty()) {
             errors.add("checksum", "can't be blank");
+        }
+        if let Some(chk) = self.checksum.as_deref().filter(|c| !c.is_empty())
+            && !media::is_valid_checksum(chk)
+        {
+            errors.add("checksum", "is invalid");
+        }
+        if let Some(ct) = self.content_type.as_deref().filter(|c| !c.is_empty())
+            && !media::is_valid_media_type(ct)
+        {
+            errors.add("content_type", "is invalid");
+        }
+        if self.metadata.as_deref().map_or(0, str::len) > cfg.max_metadata_bytes {
+            errors.add("metadata", format!("is too large (maximum is {} bytes)", cfg.max_metadata_bytes));
+        }
+        for (k, v) in self.custom_metadata() {
+            if !media::is_valid_header_token(&k) || !media::is_safe_header_value(&v) {
+                errors.add("metadata", "contains invalid custom metadata headers");
+                break;
+            }
         }
         if !self.service_name.is_empty() && self.will_save_change_to("service_name") && !registry().contains(&self.service_name) {
             errors.add("service_name", "is invalid");
@@ -211,12 +236,21 @@ impl Blob {
     }
 
     pub fn create_before_direct_upload(opts: DirectUploadBlobOptions) -> Result<Self> {
-        let max_size = config().max_direct_upload_size;
+        let cfg = config();
+        let max_size = cfg.max_direct_upload_size;
         if opts.byte_size < 0 || opts.byte_size > max_size {
             let mut errors = Errors::default();
             errors.add("byte_size", format!("must be between 0 and {max_size}"));
             return Err(Error::RecordInvalid(errors));
         }
+        if let Some(ref ct) = opts.content_type
+            && !media::is_valid_media_type(ct)
+        {
+            let mut errors = Errors::default();
+            errors.add("content_type", "is invalid");
+            return Err(Error::RecordInvalid(errors));
+        }
+        let content_type = opts.content_type.map(|ct| media::canonical_media_type(&ct));
         let svc = fetch_service(opts.service_name.as_deref())?;
         let mut meta = opts.metadata.unwrap_or_default();
         for key in PROTECTED_METADATA_KEYS {
@@ -227,7 +261,7 @@ impl Blob {
             filename: opts.filename,
             byte_size: opts.byte_size,
             checksum: Some(opts.checksum),
-            content_type: opts.content_type,
+            content_type,
             metadata: Some(serde_json::to_string(&meta).unwrap_or_else(|_| "{}".into())),
             service_name: svc.name().to_string(),
             ..Self::default()
@@ -275,6 +309,11 @@ impl Blob {
         Self::signed_id_for_id(self.id, purpose, expires_in, expires_at)
     }
 
+    /// Purpose-separated, short-lived signed ID for direct-upload attachment forms (`attachable_sgid`).
+    pub fn attachable_sgid(&self, expires_in: Option<Duration>) -> Result<String> {
+        verifier()?.generate(&self.id, Some(BLOB_ATTACHABLE_PURPOSE), Some(expires_in.unwrap_or(ATTACHABLE_EXPIRES_IN)), None)
+    }
+
     pub fn find_signed(id: &str, purpose: Option<&str>) -> Result<Option<Self>> {
         let Some(blob_id) = verifier()?.verified::<i64>(id, Some(purpose.unwrap_or(BLOB_SIGNED_ID_PURPOSE))) else {
             return Ok(None);
@@ -285,6 +324,20 @@ impl Blob {
     pub fn find_signed_bang(id: &str, purpose: Option<&str>) -> Result<Self> {
         let blob_id: i64 = verifier()?.verify(id, Some(purpose.unwrap_or(BLOB_SIGNED_ID_PURPOSE)))?;
         Self::find(blob_id)
+    }
+
+    /// Resolves a signed ID submitted when attaching a blob to a model: accepts dedicated
+    /// `attachable` tokens first, and falls back to general `blob_id` tokens when configured.
+    pub fn find_signed_for_attach(token: &str) -> Result<Self> {
+        let v = verifier()?;
+        if let Some(blob_id) = v.verified::<i64>(token, Some(BLOB_ATTACHABLE_PURPOSE)) {
+            return Self::find(blob_id);
+        }
+        if config().allow_attaching_blob_signed_ids {
+            let blob_id: i64 = v.verify(token, Some(BLOB_SIGNED_ID_PURPOSE))?;
+            return Self::find(blob_id);
+        }
+        Err(Error::Storage(StorageError::InvalidSignature("Invalid or expired attachable blob signature".into())))
     }
 
     // -- Metadata & classification -----------------------------------------
@@ -327,23 +380,26 @@ impl Blob {
     }
 
     pub fn is_image(&self) -> bool {
-        self.content_type.as_deref().is_some_and(|ct| ct.starts_with("image/"))
+        self.content_type.as_deref().is_some_and(|ct| media::canonical_media_type(ct).starts_with("image/"))
     }
 
     pub fn is_audio(&self) -> bool {
-        self.content_type.as_deref().is_some_and(|ct| ct.starts_with("audio/"))
+        self.content_type.as_deref().is_some_and(|ct| media::canonical_media_type(ct).starts_with("audio/"))
     }
 
     pub fn is_video(&self) -> bool {
-        self.content_type.as_deref().is_some_and(|ct| ct.starts_with("video/"))
+        self.content_type.as_deref().is_some_and(|ct| media::canonical_media_type(ct).starts_with("video/"))
     }
 
     pub fn is_text(&self) -> bool {
-        self.content_type.as_deref().is_some_and(|ct| ct.starts_with("text/"))
+        self.content_type.as_deref().is_some_and(|ct| media::canonical_media_type(ct).starts_with("text/"))
     }
 
     pub fn is_variable(&self) -> bool {
-        self.content_type.as_deref().is_some_and(|ct| config().variable_content_types.iter().any(|v| v == ct))
+        self.content_type.as_deref().is_some_and(|ct| {
+            let norm = media::canonical_media_type(ct);
+            config().variable_content_types.iter().any(|v| v == &norm)
+        })
     }
 
     pub fn is_previewable(&self) -> bool {
@@ -355,13 +411,20 @@ impl Blob {
     }
 
     pub fn is_web_image(&self) -> bool {
-        self.content_type.as_deref().is_some_and(|ct| config().web_image_content_types.iter().any(|w| w == ct))
+        self.content_type.as_deref().is_some_and(|ct| {
+            let norm = media::canonical_media_type(ct);
+            config().web_image_content_types.iter().any(|w| w == &norm)
+        })
     }
 
     // -- Servable ----------------------------------------------------------
 
     pub fn content_type_for_serving(&self) -> String {
-        if self.forcibly_serve_as_binary() { config().binary_content_type } else { self.content_type.clone().unwrap_or_else(|| config().binary_content_type) }
+        if self.forcibly_serve_as_binary() {
+            config().binary_content_type
+        } else {
+            self.content_type.as_deref().map(media::canonical_media_type).filter(|c| !c.is_empty()).unwrap_or_else(|| config().binary_content_type)
+        }
     }
 
     pub fn forced_disposition_for_serving(&self) -> Option<Disposition> {
@@ -369,11 +432,17 @@ impl Blob {
     }
 
     pub fn forcibly_serve_as_binary(&self) -> bool {
-        self.content_type.as_deref().is_some_and(|ct| config().content_types_to_serve_as_binary.iter().any(|b| b == ct))
+        self.content_type.as_deref().is_some_and(|ct| {
+            let norm = media::canonical_media_type(ct);
+            config().content_types_to_serve_as_binary.iter().any(|b| b == &norm)
+        })
     }
 
     pub fn is_allowed_inline(&self) -> bool {
-        self.content_type.as_deref().is_some_and(|ct| config().content_types_allowed_inline.iter().any(|a| a == ct))
+        self.content_type.as_deref().is_some_and(|ct| {
+            let norm = media::canonical_media_type(ct);
+            config().content_types_allowed_inline.iter().any(|a| a == &norm)
+        })
     }
 
     pub fn service_metadata(&self) -> ServiceMetadata {

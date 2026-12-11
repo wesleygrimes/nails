@@ -597,7 +597,7 @@ function handleFormSubmit(event) {
         const hidden = document.createElement("input");
         hidden.type = "hidden";
         hidden.name = input.name;
-        hidden.value = blob.signed_id;
+        hidden.value = blob.attachable_sgid || blob.signed_id;
         input.insertAdjacentElement("beforebegin", hidden);
         createdInputs.push(hidden);
         dispatchEvent(input, "direct-upload:end", { id: upload.id, file });

@@ -277,4 +277,10 @@ fn variants_handle_extensionless_images_exif_orientation_and_operation_order() {
     let ordered = src.variant(Transformations::new().resize_to_fit(100, 100).crop(0, 0, 40, 30)).unwrap().processed().unwrap();
     let ordered_img = image::load_from_memory(&ordered.download().unwrap()).unwrap();
     assert_eq!((ordered_img.width(), ordered_img.height()), (40, 30));
+
+    // 4. Image dimension cap rejects oversized images before decoding into memory
+    configure(|c| c.max_image_dimension = 64);
+    let err = src.variant(Transformations::new().resize_to_fit(32, 32)).unwrap().processed().unwrap_err();
+    assert!(matches!(err, Error::Storage(_)), "oversized image must fail with storage error, got {err:?}");
+    configure(|c| c.max_image_dimension = 16_384);
 }

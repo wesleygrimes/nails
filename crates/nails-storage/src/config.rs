@@ -73,6 +73,10 @@ pub struct ServiceEntry {
     pub options: BTreeMap<String, Json>,
 }
 
+/// Authorization hook invoked before [`crate::DirectUploadsController::create`].
+/// Return `Ok(None)` to allow the request or `Ok(Some(response))` (e.g. `c.head(401)`) to reject it.
+pub type DirectUploadAuthorizer = Arc<dyn Fn(&mut nails::Ctx) -> Result<Option<nails::Response>> + Send + Sync>;
+
 /// Active Storage runtime configuration.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone)]
@@ -92,6 +96,13 @@ pub struct StorageConfig {
     pub streaming_chunk_max_size: usize,
     pub streaming_max_ranges: usize,
     pub max_direct_upload_size: i64,
+    pub max_metadata_bytes: usize,
+    pub max_filename_bytes: usize,
+    pub max_image_dimension: u32,
+    pub max_image_decode_bytes: u64,
+    pub allowed_hosts: Vec<String>,
+    pub direct_upload_authorizer: Option<DirectUploadAuthorizer>,
+    pub allow_attaching_blob_signed_ids: bool,
     pub service_urls_expire_in: Duration,
     pub urls_expire_in: Option<Duration>,
     pub touch_attachment_records: bool,
@@ -142,6 +153,13 @@ impl Default for StorageConfig {
             streaming_chunk_max_size: 100 * 1024 * 1024,
             streaming_max_ranges: 1,
             max_direct_upload_size: 5 * 1024 * 1024 * 1024,
+            max_metadata_bytes: 16 * 1024,
+            max_filename_bytes: 1024,
+            max_image_dimension: 16_384,
+            max_image_decode_bytes: 128 * 1024 * 1024,
+            allowed_hosts: Vec::new(),
+            direct_upload_authorizer: None,
+            allow_attaching_blob_signed_ids: true,
             service_urls_expire_in: Duration::from_mins(5),
             urls_expire_in: None,
             touch_attachment_records: true,
@@ -178,6 +196,16 @@ impl StorageConfig {
         self.add_service(name, "Disk", opts)
     }
 
+    pub fn authorize_direct_uploads(mut self, f: impl Fn(&mut nails::Ctx) -> Result<Option<nails::Response>> + Send + Sync + 'static) -> Self {
+        self.direct_upload_authorizer = Some(Arc::new(f));
+        self
+    }
+
+    pub fn allowed_hosts(mut self, hosts: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.allowed_hosts = hosts.into_iter().map(Into::into).collect();
+        self
+    }
+
     /// Loads `config/storage/{env}.yml` (or `config/storage.yml`) relative to `root`.
     pub fn load_yaml_file(root: &Path, env: &str) -> Result<Option<BTreeMap<String, ServiceEntry>>> {
         let env_path = root.join(format!("config/storage/{env}.yml"));
@@ -190,11 +218,12 @@ impl StorageConfig {
     }
 }
 
-/// Parses `config/storage.yml`, expanding `${VAR}` / `${VAR:-default}` and resolving relative `root:` paths.
+/// Parses `config/storage.yml`, expanding `${VAR}` / `${VAR:-default}` on parsed string
+/// values (never on raw YAML text) and resolving relative `root:` paths.
 pub fn parse_storage_yaml(raw: &str, root: &Path) -> Result<BTreeMap<String, ServiceEntry>> {
-    let expanded = expand_env_vars(raw);
-    let doc: serde_yaml::Value =
-        serde_yaml::from_str(&expanded).map_err(|e| Error::Storage(StorageError::Configuration(format!("parsing config/storage.yml: {e}"))))?;
+    let mut doc: serde_yaml::Value =
+        serde_yaml::from_str(raw).map_err(|e| Error::Storage(StorageError::Configuration(format!("parsing config/storage.yml: {e}"))))?;
+    expand_yaml_values(&mut doc);
     let Some(mapping) = doc.as_mapping() else {
         return Ok(BTreeMap::new());
     };
@@ -222,6 +251,23 @@ pub fn parse_storage_yaml(raw: &str, root: &Path) -> Result<BTreeMap<String, Ser
         entries.insert(name.to_string(), ServiceEntry { service, options });
     }
     Ok(entries)
+}
+
+fn expand_yaml_values(val: &mut serde_yaml::Value) {
+    match val {
+        serde_yaml::Value::String(s) => *s = expand_env_vars(s),
+        serde_yaml::Value::Sequence(seq) => {
+            for item in seq {
+                expand_yaml_values(item);
+            }
+        }
+        serde_yaml::Value::Mapping(map) => {
+            for (_, v) in map.iter_mut() {
+                expand_yaml_values(v);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn expand_env_vars(raw: &str) -> String {
@@ -263,4 +309,24 @@ pub fn configure(f: impl FnOnce(&mut StorageConfig)) {
     let mut guard = CONFIG.write().unwrap_or_else(std::sync::PoisonError::into_inner);
     let cfg = guard.get_or_insert_with(StorageConfig::default);
     f(cfg);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_storage_yaml_expands_env_in_string_leaves_without_yaml_injection() {
+        let yaml = r#"
+s3_test:
+  service: S3
+  bucket: my-bucket
+  secret_access_key: "${NAILS_TEST_STORAGE_YAML_SECRET:-a: b # not a comment\ninjected: true}"
+"#;
+        let parsed = parse_storage_yaml(yaml, Path::new("/tmp")).unwrap();
+        let entry = &parsed["s3_test"];
+        assert_eq!(entry.service, "S3");
+        assert!(!entry.options.contains_key("injected"), "env expansion must not inject sibling YAML keys");
+        assert_eq!(entry.options["secret_access_key"].as_str(), Some("a: b # not a comment\ninjected: true"));
+    }
 }

@@ -142,19 +142,17 @@ pub trait Service: Send + Sync {
             Some(dir) => builder.tempfile_in(dir)?,
             None => builder.tempfile()?,
         };
-        let mut all_bytes = if opts.verify { Some(Vec::new()) } else { None };
+        let mut hasher = opts.verify.then(|| opts.checksum.as_deref().map(media::ChecksumHasher::for_expected)).flatten();
         self.download_stream(key, &mut |chunk| {
             file.write_all(chunk)?;
-            if let Some(buf) = &mut all_bytes {
-                buf.extend_from_slice(chunk);
+            if let Some(h) = &mut hasher {
+                h.update(chunk);
             }
             Ok(())
         })?;
         file.flush()?;
-        if opts.verify
-            && let (Some(expected), Some(bytes)) = (opts.checksum.as_deref(), all_bytes.as_deref())
-        {
-            media::verify_checksum(bytes, expected)?;
+        if let (Some(expected), Some(h)) = (opts.checksum.as_deref(), hasher) {
+            h.verify(expected)?;
         }
         on_file(file.path())
     }

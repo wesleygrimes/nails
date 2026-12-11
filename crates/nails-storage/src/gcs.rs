@@ -25,7 +25,7 @@ const GCS_SCOPE: &str = "https://www.googleapis.com/auth/devstorage.full_control
 const DEFAULT_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
 const DEFAULT_ENDPOINT: &str = "https://storage.googleapis.com";
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 struct ServiceAccountKey {
     client_email: String,
     private_key: String,
@@ -33,14 +33,30 @@ struct ServiceAccountKey {
     token_uri: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+impl std::fmt::Debug for ServiceAccountKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServiceAccountKey")
+            .field("client_email", &self.client_email)
+            .field("private_key", &"[REDACTED]")
+            .field("token_uri", &self.token_uri)
+            .finish()
+    }
+}
+
+#[derive(Clone)]
 struct CachedToken {
     access_token: String,
     expires_at_unix: i64,
 }
 
+impl std::fmt::Debug for CachedToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedToken").field("access_token", &"[REDACTED]").field("expires_at_unix", &self.expires_at_unix).finish()
+    }
+}
+
 /// Configuration for [`GcsService`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct GcsConfig {
     pub bucket: String,
     pub project: Option<String>,
@@ -50,6 +66,21 @@ pub struct GcsConfig {
     pub public: bool,
     pub cache_control: Option<String>,
     pub gsa_email: Option<String>,
+}
+
+impl std::fmt::Debug for GcsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GcsConfig")
+            .field("bucket", &self.bucket)
+            .field("project", &self.project)
+            .field("credentials", &self.credentials.as_ref().map(|_| "[REDACTED]"))
+            .field("access_token", &self.access_token.as_ref().map(|_| "[REDACTED]"))
+            .field("endpoint", &self.endpoint)
+            .field("public", &self.public)
+            .field("cache_control", &self.cache_control)
+            .field("gsa_email", &self.gsa_email)
+            .finish()
+    }
 }
 
 impl GcsConfig {
@@ -175,11 +206,18 @@ impl GcsService {
         ext_headers: &BTreeMap<String, String>,
         extra_query: &[(&str, &str)],
     ) -> Result<String> {
+        let no_ctl = |s: &str| !s.bytes().any(|b| b < 0x20 || b == 0x7F);
+        if !no_ctl(method) || !no_ctl(content_md5) || !no_ctl(content_type) {
+            return Err(Error::Storage(StorageError::Error("Invalid control character in GCS signed URL inputs".into())));
+        }
         let expires = now_unix().saturating_add(i64::try_from(expires_in.as_secs()).unwrap_or(300));
         let encoded_key = encode_gcs_path(key);
         let canonical_resource = format!("/{}/{encoded_key}", self.cfg.bucket);
         let mut canonical_ext = String::new();
         for (k, v) in ext_headers {
+            if !crate::media::is_valid_header_token(k) || !crate::media::is_safe_header_value(v) {
+                return Err(Error::Storage(StorageError::Error("Invalid extension header in GCS signed URL".into())));
+            }
             canonical_ext.push_str(&format!("{}:{}\n", k.to_ascii_lowercase(), v.trim()));
         }
         let string_to_sign = format!("{method}\n{content_md5}\n{content_type}\n{expires}\n{canonical_ext}{canonical_resource}");
@@ -237,7 +275,7 @@ impl Service for GcsService {
                 meta_obj.insert("metadata".into(), Json::Object(custom));
             }
             let meta_json = Json::Object(meta_obj).to_string();
-            let media_ct = opts.metadata.content_type.as_deref().unwrap_or("application/octet-stream");
+            let media_ct = opts.metadata.content_type.as_deref().filter(|ct| crate::media::is_valid_media_type(ct)).unwrap_or("application/octet-stream");
             let mut body = Vec::new();
             body.extend_from_slice(
                 format!("--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{meta_json}\r\n--{boundary}\r\nContent-Type: {media_ct}\r\n\r\n")
@@ -477,7 +515,9 @@ fn decode_pem_block(pem: &str) -> Option<Vec<u8>> {
 }
 
 fn gcs_error(op: &str, resp: &http_client::HttpResponse) -> Error {
-    Error::Storage(StorageError::Error(format!("GCS {op} failed (HTTP {}): {}", resp.status, String::from_utf8_lossy(&resp.body).trim())))
+    let raw = String::from_utf8_lossy(&resp.body);
+    let snippet: String = raw.trim().chars().filter(|c| !c.is_control()).take(256).collect();
+    Error::Storage(StorageError::Error(format!("GCS {op} failed (HTTP {}): {snippet}", resp.status)))
 }
 
 const RFC3986_UNRESERVED: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'~');
@@ -559,5 +599,41 @@ mod tests {
         let kp = RsaKeyPair::from_pkcs8(&der).unwrap();
         let pub_key = UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, kp.public_key().as_ref());
         pub_key.verify(expected_sts.as_bytes(), &sig_bytes).expect("GCS V2 RSA-SHA256 signature must verify");
+    }
+
+    #[test]
+    fn gcs_config_debug_redacts_secrets_and_signed_url_rejects_crlf_injection() {
+        let pem = format!("-----BEGIN {h}-----\n{TEST_PKCS8_B64}\n-----END {h}-----\n", h = "PRIVATE KEY");
+        let creds = serde_json::json!({
+            "client_email": "storage@example.iam.gserviceaccount.com",
+            "private_key": pem,
+        });
+        let cfg = GcsConfig {
+            bucket: "my-bucket".into(),
+            project: None,
+            credentials: Some(creds.to_string()),
+            access_token: Some("SUPER_SECRET_ACCESS_TOKEN".into()),
+            endpoint: Some("https://storage.googleapis.com".into()),
+            public: false,
+            cache_control: None,
+            gsa_email: None,
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("SUPER_SECRET_ACCESS_TOKEN"));
+        assert!(!dbg.contains(TEST_PKCS8_B64));
+        assert!(dbg.contains("[REDACTED]"));
+
+        let svc = GcsService::new("gcs_sec", cfg).unwrap();
+        let empty = BTreeMap::new();
+        assert!(svc.signed_url_v2("PUT", "dir/file.txt", Duration::from_secs(60), "md5\nfake", "text/plain", &empty, &[]).is_err());
+        assert!(svc.signed_url_v2("PUT", "dir/file.txt", Duration::from_secs(60), "", "text/plain\nx-goog-acl:public-read", &empty, &[]).is_err());
+
+        let mut bad_ext = BTreeMap::new();
+        bad_ext.insert("x-goog-meta-author".into(), "ok\nx-goog-acl:public-read".into());
+        assert!(svc.signed_url_v2("PUT", "dir/file.txt", Duration::from_secs(60), "", "text/plain", &bad_ext, &[]).is_err());
+
+        let mut bad_key = BTreeMap::new();
+        bad_key.insert("x-goog-meta-bad key".into(), "ok".into());
+        assert!(svc.signed_url_v2("PUT", "dir/file.txt", Duration::from_secs(60), "", "text/plain", &bad_key, &[]).is_err());
     }
 }

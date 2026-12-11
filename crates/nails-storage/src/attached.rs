@@ -313,7 +313,7 @@ impl PendingOne {
 
         let (mut blob, local_bytes) = match &self.attachable {
             AttachableInput::Blob(existing) => (existing.clone(), None),
-            AttachableInput::SignedId(signed) => (Blob::find_signed_bang(signed, None)?, None),
+            AttachableInput::SignedId(signed) => (Blob::find_signed_for_attach(signed)?, None),
             AttachableInput::UploadedFile(file) => {
                 let mut opts = CreateBlobOptions::new(&file.original_filename);
                 if let Some(ct) = &file.content_type {

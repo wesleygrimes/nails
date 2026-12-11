@@ -133,15 +133,83 @@ pub fn parse_checksum(checksum: &str) -> (DigestType, &str) {
 }
 
 pub fn verify_checksum(bytes: &[u8], expected: &str) -> Result<()> {
-    let (kind, expected_digest) = parse_checksum(expected);
-    let actual = match kind {
-        DigestType::Md5 => md5_base64(bytes),
-        DigestType::Sha256 => sha256_base64(bytes),
-    };
-    if actual != expected_digest {
-        return Err(Error::Storage(StorageError::Integrity(format!("Checksum mismatch: expected {expected}, got {actual}"))));
+    let mut hasher = ChecksumHasher::for_expected(expected);
+    hasher.update(bytes);
+    hasher.verify(expected)
+}
+
+/// Incremental checksum hasher (MD5 or SHA-256) so streaming downloads can verify
+/// integrity without buffering the entire file in memory.
+pub enum ChecksumHasher {
+    Md5(Md5),
+    Sha256(Sha256),
+}
+
+impl ChecksumHasher {
+    pub fn for_expected(expected: &str) -> Self {
+        match parse_checksum(expected).0 {
+            DigestType::Md5 => Self::Md5(Md5::new()),
+            DigestType::Sha256 => Self::Sha256(Sha256::new()),
+        }
     }
-    Ok(())
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        match self {
+            Self::Md5(h) => h.update(bytes),
+            Self::Sha256(h) => h.update(bytes),
+        }
+    }
+
+    pub fn verify(self, expected: &str) -> Result<()> {
+        let (_, expected_digest) = parse_checksum(expected);
+        let actual = match self {
+            Self::Md5(h) => STANDARD.encode(h.finalize()),
+            Self::Sha256(h) => STANDARD.encode(h.finalize()),
+        };
+        if actual != expected_digest {
+            return Err(Error::Storage(StorageError::Integrity("Checksum verification failed".into())));
+        }
+        Ok(())
+    }
+}
+
+/// Validates a client-supplied checksum string so it cannot inject HTTP/canonical headers.
+pub fn is_valid_checksum(checksum: &str) -> bool {
+    if checksum.is_empty() || checksum.len() > 128 {
+        return false;
+    }
+    let digest = if let Some((algo, rest)) = checksum.split_once(':') {
+        if !matches!(algo.to_ascii_lowercase().as_str(), "sha256" | "sha1" | "crc32" | "crc32c") {
+            return false;
+        }
+        rest
+    } else {
+        checksum
+    };
+    !digest.is_empty() && digest.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+}
+
+/// Validates a MIME content-type header value (no control characters, valid `type/subtype`).
+pub fn is_valid_media_type(ct: &str) -> bool {
+    if ct.is_empty() || ct.len() > 255 || ct.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return false;
+    }
+    let essence = ct.split(';').next().unwrap_or("").trim();
+    let Some((major, minor)) = essence.split_once('/') else {
+        return false;
+    };
+    let token = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'+' | b'.' | b'_'));
+    token(major) && token(minor)
+}
+
+/// Validates a custom metadata key so it is safe to interpolate into `x-amz-meta-*` / `x-goog-meta-*`.
+pub fn is_valid_header_token(key: &str) -> bool {
+    !key.is_empty() && key.len() <= 128 && key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Validates a header value against CR/LF/NUL/control injection.
+pub fn is_safe_header_value(val: &str) -> bool {
+    val.len() <= 4096 && !val.bytes().any(|b| b < 0x20 || b == 0x7F)
 }
 
 // -- MIME sniffing ---------------------------------------------------------
@@ -274,12 +342,18 @@ fn sniff_magic(b: &[u8]) -> Option<&'static str> {
     if b.len() >= 4 && &b[..4] == b"fLaC" {
         return Some("audio/flac");
     }
-    let head = std::str::from_utf8(&b[..b.len().min(256)]).ok()?.trim_start();
+    let slice = &b[..b.len().min(4096)];
+    let head = match std::str::from_utf8(slice) {
+        Ok(s) => s,
+        Err(e) if e.error_len().is_none() => std::str::from_utf8(&slice[..e.valid_up_to()]).ok()?,
+        Err(_) => return None,
+    }
+    .trim_start();
     let lower = head.to_ascii_lowercase();
     if lower.starts_with("<svg") || (lower.starts_with("<?xml") && lower.contains("<svg")) {
         return Some("image/svg+xml");
     }
-    if lower.starts_with("<!doctype html") || lower.starts_with("<html") {
+    if lower.starts_with("<!doctype html") || lower.starts_with("<html") || lower.starts_with("<script") {
         return Some("text/html");
     }
     if lower.starts_with("<?xml") {
@@ -340,5 +414,43 @@ mod tests {
         assert_eq!(identify(b"\x00\x00\x00\x18ftypqt  \x00\x00\x00\x00", Some("clip.mov"), None), "video/quicktime");
         assert_eq!(identify(b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00", Some("voice.m4a"), None), "audio/mp4");
         assert_eq!(identify(b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00", Some("clip.mp4"), None), "video/mp4");
+    }
+
+    #[test]
+    fn sniffs_whitespace_padded_html_and_svg_and_validates_header_inputs() {
+        let mut padded_html = vec![b' '; 600];
+        padded_html.extend_from_slice(b"<html><body><script>alert(1)</script></body></html>");
+        assert_eq!(identify(&padded_html, Some("innocent.txt"), Some("text/plain")), "text/html");
+
+        let mut padded_script = vec![b'\n'; 512];
+        padded_script.extend_from_slice(b"<script>alert(1)</script>");
+        assert_eq!(identify(&padded_script, Some("note.txt"), Some("text/plain")), "text/html");
+
+        let mut padded_svg = vec![b' '; 512];
+        padded_svg.extend_from_slice(b"<svg xmlns='http://www.w3.org/2000/svg'/>");
+        assert_eq!(identify(&padded_svg, Some("icon.txt"), Some("text/plain")), "image/svg+xml");
+
+        assert!(is_valid_checksum("1B2M2Y8AsgTpgAmY7PhCfg=="));
+        assert!(is_valid_checksum("sha256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="));
+        assert!(!is_valid_checksum("1B2M2Y8=\r\nx-amz-acl: public-read"));
+        assert!(!is_valid_checksum(""));
+
+        assert!(is_valid_media_type("image/png"));
+        assert!(is_valid_media_type("text/plain; charset=utf-8"));
+        assert!(!is_valid_media_type("text/plain\r\nX-Injected: 1"));
+        assert!(!is_valid_media_type("not-a-media-type"));
+
+        assert!(is_valid_header_token("author-id_1"));
+        assert!(!is_valid_header_token("bad header"));
+        assert!(!is_valid_header_token("bad\r\nheader"));
+        assert!(is_safe_header_value("normal value 123"));
+        assert!(!is_safe_header_value("bad\r\nvalue"));
+        assert!(!is_safe_header_value("bad\0value"));
+
+        let expected_sha = compute_checksum(b"streamed payload", DigestType::Sha256);
+        let mut hasher = ChecksumHasher::for_expected(&expected_sha);
+        hasher.update(b"streamed ");
+        hasher.update(b"payload");
+        hasher.verify(&expected_sha).unwrap();
     }
 }

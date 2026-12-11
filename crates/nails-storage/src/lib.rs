@@ -52,7 +52,9 @@ pub use attached::{
 };
 pub use attachment::{Attachment, VariantRecord};
 pub use blob::{Blob, CreateBlobOptions, DirectUploadBlobOptions, FixtureSet};
-pub use config::{AnalyzeMode, RouteResolution, ServiceEntry, StorageConfig, StorageQueues, VariantProcessor, config, configure, set_config};
+pub use config::{
+    AnalyzeMode, DirectUploadAuthorizer, RouteResolution, ServiceEntry, StorageConfig, StorageQueues, VariantProcessor, config, configure, set_config,
+};
 pub use controllers::{
     BlobsProxyController, BlobsRedirectController, DirectUploadsController, DiskController, RepresentationsProxyController, RepresentationsRedirectController,
 };
@@ -175,11 +177,7 @@ impl StorageBackend for ActiveStorageBackend {
     }
 
     fn on_request_start(&self, request: &Request) {
-        set_current_url_options(Some(UrlHostOptions {
-            protocol: request.protocol().to_string(),
-            host: request.host().unwrap_or("localhost").to_string(),
-            port: request.port(),
-        }));
+        set_current_url_options(Some(resolve_trusted_url_options(request)));
     }
 
     fn on_request_end(&self) {
@@ -204,6 +202,64 @@ impl StorageBackend for ActiveStorageBackend {
     ) -> Option<std::result::Result<String, String>> {
         routes::resolve_view_path(value, mode, disposition, expires_in_secs)
     }
+}
+
+fn is_valid_host_chars(host: &str) -> bool {
+    !host.is_empty() && host.len() <= 253 && host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'[' | b']' | b':'))
+}
+
+fn strip_host_port(value: &str) -> (&str, Option<u16>) {
+    if let Some(end) = value.strip_prefix('[').and_then(|s| s.find(']')) {
+        let host = &value[..=end + 1];
+        let port = value[end + 2..].strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+        (host, port)
+    } else if let Some((h, p)) = value.rsplit_once(':')
+        && let Ok(port) = p.parse::<u16>()
+    {
+        (h, Some(port))
+    } else {
+        (value, None)
+    }
+}
+
+fn host_is_allowed(host: &str, app: Option<&nails::app::AppState>) -> bool {
+    if !is_valid_host_chars(host) {
+        return false;
+    }
+    let (host, _) = strip_host_port(host);
+    let cfg_hosts = config().allowed_hosts;
+    let env_hosts: Vec<String> =
+        std::env::var("NAILS_ALLOWED_HOSTS").unwrap_or_default().split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
+    let enforce = !cfg_hosts.is_empty() || !env_hosts.is_empty() || app.is_some_and(|a| a.env == "production");
+    if !enforce {
+        return true;
+    }
+    let matches_entry = |entry: &str| {
+        let (entry_host, _) = strip_host_port(entry);
+        if let Some(suffix) = entry_host.strip_prefix('.') {
+            host.eq_ignore_ascii_case(suffix) || host.to_ascii_lowercase().ends_with(&entry_host.to_ascii_lowercase())
+        } else {
+            host.eq_ignore_ascii_case(entry_host)
+        }
+    };
+    if cfg_hosts.iter().any(|h| matches_entry(h)) || env_hosts.iter().any(|h| matches_entry(h)) {
+        return true;
+    }
+    app.is_some_and(|a| matches_entry(&a.default_host))
+}
+
+fn resolve_trusted_url_options(request: &Request) -> UrlHostOptions {
+    let app = nails::app::current();
+    if let Some(host) = request.host()
+        && host_is_allowed(host, app.map(Arc::as_ref))
+    {
+        return UrlHostOptions { protocol: request.protocol().to_string(), host: host.to_string(), port: request.port() };
+    }
+    if let Some(app) = app {
+        let (host, port) = strip_host_port(&app.default_host);
+        return UrlHostOptions { protocol: app.default_protocol.clone(), host: host.to_string(), port };
+    }
+    UrlHostOptions { protocol: "http".into(), host: "localhost".into(), port: Some(3000) }
 }
 
 fn run_status() -> Result<()> {
