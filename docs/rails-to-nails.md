@@ -43,7 +43,7 @@ When a gap closes, update its row in the same pull request.
 | `Post.where(id: [1, 2])`, `joins(...)` | `.where_in("id", &[1, 2])`, `.joins("INNER JOIN ...")` |
 | `Post.where(...).ids`, `delete_all`, `destroy_all` | same names on `Relation` |
 | `Post.where.not(title: "x")`, `.or(...)`, `Post.none`, `distinct` | `Post::where_not("title", "x")`, `.or(Post::where_eq(...))`, `Post::none()`, `.distinct()` |
-| `Post.find_by!(title: "x")` | `Post::find_by_bang("title", "x")?` (`RecordNotFound`, 404) |
+| `Post.find_by!(title: "x")` | `Post::find_by("title", "x")?.or_not_found()?` (`RecordNotFound`, 404) |
 | `Post.find_or_create_by(title: "x")`, `find_or_initialize_by` | `Post::find_or_create_by(&[("title", &"x")])?` (also on relations, keeping their scope) |
 | `Post.pluck(:title)`, `pluck(:id, :title)`, `pick(:title)` | `Post::pluck::<String>("title")?`, `.pluck2::<i64, String>("id", "title")`, `.pick::<String>("title")` (column names only, like `order`) |
 | `Post.sum(:views)`, `average`, `minimum`, `maximum` | `Post::query().sum::<i64>("views")?`, `.average("views")` (`Option<f64>`), `.minimum::<i64>(..)`, `.maximum::<i64>(..)` |

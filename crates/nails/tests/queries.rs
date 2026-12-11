@@ -312,7 +312,10 @@ fn associations_and_includes() {
     assert_eq!(titles(Post::where_eq("title", "One").or(Post::where_eq("title", "Three")).order("id")), ["One", "Three"]);
     let commented = || Post::query().joins("INNER JOIN comments ON comments.post_id = posts.id");
     assert_eq!((commented().count().unwrap(), commented().distinct().count().unwrap(), commented().distinct().pluck::<i64>("id").unwrap().len()), (3, 2, 2));
-    assert!(matches!(Post::find_by_bang("title", "Nope"), Err(Error::RecordNotFound(_))));
+    assert_eq!(Post::find_by("title", "One").unwrap().or_not_found().unwrap().id, posts[0].id);
+    let missing = Post::find_by("title", "Nope").unwrap();
+    assert!(missing.is_none());
+    assert!(matches!(missing.or_not_found(), Err(Error::RecordNotFound(message)) if message == "Couldn't find Post"));
     assert_eq!(Comment::query().group("post_id").count::<i64>().unwrap().into_values().collect::<Vec<_>>(), [1, 2]);
     let by_user = || Post::query().group("user_id");
     let average = posts.iter().map(|p| p.id).sum::<i64>() as f64 / 3.0;
