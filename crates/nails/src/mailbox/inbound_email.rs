@@ -10,9 +10,8 @@ use sha1::{Digest, Sha1};
 use crate::DateTime;
 use crate::db::{Dialect, Row, ToValue, Value};
 use crate::error::{Error, Result};
-use crate::jobs::{EnqueuedJob, Job};
-use crate::mailbox::jobs::{IncinerationJob, RoutingJob};
-use crate::mailbox::{config_snapshot, route_inbound_email};
+use crate::jobs::{EnqueuedJob, Job, JobCtx, OnError};
+use crate::mailbox::{config, incineration_queue_name, route_inbound_email, routing_queue_name};
 use crate::mailer::ParsedMail;
 use crate::record::with_connection;
 
@@ -153,7 +152,7 @@ impl InboundEmail {
         let message_checksum = hex::encode(Sha1::digest(source_bytes));
         let message_id = extract_message_id(source_bytes).unwrap_or_else(|| generate_missing_message_id(&message_checksum));
 
-        let cfg = config_snapshot();
+        let cfg = config();
         let uses_custom_store = cfg.custom_store.is_some();
         let now = crate::now();
         let db_blob: Value = if uses_custom_store { Value::Null } else { Value::Blob(source_bytes.to_vec()) };
@@ -266,7 +265,7 @@ impl InboundEmail {
         if let Some(bytes) = &self.cached_source {
             return Ok(bytes.clone());
         }
-        let cfg = config_snapshot();
+        let cfg = config();
         if let Some(store) = cfg.custom_store {
             store.download(&storage_key(self.id, &self.message_checksum))
         } else {
@@ -281,7 +280,7 @@ impl InboundEmail {
 
     /// Parsed [`ParsedMail`] (`inbound_email.mail`).
     pub fn mail(&self) -> Result<ParsedMail> {
-        Ok(ParsedMail::from_source(self.source()?))
+        Ok(ParsedMail::from_source(&self.source()?))
     }
 
     pub fn is_pending(&self) -> bool {
@@ -324,7 +323,7 @@ impl InboundEmail {
         self.updated_at = now;
 
         // `Incineratable`: after_update_commit :incinerate_later, if: -> { ActionMailbox.incinerate && status_previously_changed? && processed? }
-        if changed && next.is_processed() && config_snapshot().incinerate {
+        if changed && next.is_processed() && config().incinerate {
             let email_id = self.id;
             crate::record::after_commit(move || {
                 let _ = IncinerationJob::schedule_id(email_id)?;
@@ -377,7 +376,7 @@ impl InboundEmail {
 
     /// Destroys the database row and any external stored raw email payload.
     pub fn destroy(&self) -> Result<()> {
-        let cfg = config_snapshot();
+        let cfg = config();
         with_connection(|c| c.execute("DELETE FROM action_mailbox_inbound_emails WHERE id = ?", &[self.id.to_value()]))?;
         if let Some(store) = cfg.custom_store {
             store.delete(&storage_key(self.id, &self.message_checksum))?;
@@ -407,7 +406,7 @@ impl<'a> Incineration<'a> {
     }
 
     fn is_due(&self) -> bool {
-        let after = config_snapshot().incinerate_after;
+        let after = config().incinerate_after;
         let cutoff = crate::now() - SignedDuration::try_from(after).unwrap_or_default();
         let end_of_day = cutoff.date().at(23, 59, 59, 999_999_000);
         self.inbound_email.updated_at < end_of_day
@@ -418,12 +417,60 @@ impl<'a> Incineration<'a> {
     }
 }
 
+/// `ActionMailbox::RoutingJob`: routes an [`InboundEmail`] asynchronously.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoutingJob {
+    pub inbound_email_id: i64,
+}
+
+impl Job for RoutingJob {
+    fn queue(&self) -> &str {
+        routing_queue_name()
+    }
+
+    fn perform(&mut self, _ctx: &mut JobCtx) -> Result<()> {
+        InboundEmail::find(self.inbound_email_id)?.route()
+    }
+}
+
+/// `ActionMailbox::IncinerationJob`: destroys a processed [`InboundEmail`] once
+/// `ActionMailbox.incinerate_after` has elapsed. Discards on `RecordNotFound`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IncinerationJob {
+    pub inbound_email_id: i64,
+}
+
+impl IncinerationJob {
+    pub fn schedule(inbound_email: &InboundEmail) -> Result<EnqueuedJob> {
+        Self::schedule_id(inbound_email.id)
+    }
+
+    pub(crate) fn schedule_id(inbound_email_id: i64) -> Result<EnqueuedJob> {
+        Self { inbound_email_id }.set().wait(config().incinerate_after).perform_later()
+    }
+}
+
+impl Job for IncinerationJob {
+    fn queue(&self) -> &str {
+        incineration_queue_name()
+    }
+
+    fn on_error(&self, _ctx: &JobCtx, err: &Error) -> OnError {
+        if matches!(err, Error::RecordNotFound(_)) { OnError::Discard } else { OnError::Fail }
+    }
+
+    fn perform(&mut self, _ctx: &mut JobCtx) -> Result<()> {
+        let _ = InboundEmail::find(self.inbound_email_id)?.incinerate()?;
+        Ok(())
+    }
+}
+
 fn storage_key(id: i64, checksum: &str) -> String {
     format!("{id}-{checksum}")
 }
 
 fn extract_message_id(source: &[u8]) -> Option<String> {
-    ParsedMail::from_source(source).message_id()
+    ParsedMail::from_source(source).message_id().map(str::to_string)
 }
 
 fn generate_missing_message_id(message_checksum: &str) -> String {

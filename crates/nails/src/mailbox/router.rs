@@ -18,102 +18,66 @@ pub trait RouteMatcher: Send + Sync {
 #[derive(Clone, Copy, Debug)]
 pub struct All;
 
-impl RouteMatcher for All {
-    fn matches(&self, _inbound_email: &InboundEmail, _mail: &ParsedMail) -> bool {
-        true
-    }
-}
+type MatchFn = Arc<dyn Fn(&InboundEmail, &ParsedMail) -> bool + Send + Sync>;
+type ReceiveFn = Arc<dyn Fn(&mut InboundEmail) -> Result<()> + Send + Sync>;
 
-/// Case-insensitive exact recipient address matcher (`routing "help@example.com" => :help`).
-#[derive(Clone, Debug)]
-pub struct ExactAddress(pub String);
-
-impl RouteMatcher for ExactAddress {
-    fn matches(&self, _inbound_email: &InboundEmail, mail: &ParsedMail) -> bool {
-        mail.recipients().iter().any(|r| r.eq_ignore_ascii_case(&self.0))
-    }
-}
-
-/// Regex recipient address matcher (`routing /^replies@/i => :replies`).
-#[derive(Clone, Debug)]
-pub struct RegexAddress(pub Regex);
-
-impl RouteMatcher for RegexAddress {
-    fn matches(&self, _inbound_email: &InboundEmail, mail: &ParsedMail) -> bool {
-        mail.recipients().iter().any(|r| self.0.is_match(r))
-    }
-}
-
-/// Closure matcher (`routing ->(inbound_email) { ... } => :custom`).
-pub struct FnMatcher<F>(pub F);
-
-impl<F> RouteMatcher for FnMatcher<F>
-where
-    F: Fn(&InboundEmail, &ParsedMail) -> bool + Send + Sync,
-{
-    fn matches(&self, inbound_email: &InboundEmail, mail: &ParsedMail) -> bool {
-        (self.0)(inbound_email, mail)
-    }
-}
-
-/// Conversion into a [`RouteMatcher`] for ergonomic `router.routing::<M>(...)` calls.
+/// Conversion into a route matcher for ergonomic `router.routing::<M>(...)` calls.
 pub trait IntoRouteMatcher {
-    fn into_route_matcher(self) -> Arc<dyn RouteMatcher>;
+    fn into_match_fn(self) -> MatchFn;
 }
 
 impl IntoRouteMatcher for All {
-    fn into_route_matcher(self) -> Arc<dyn RouteMatcher> {
-        Arc::new(self)
+    fn into_match_fn(self) -> MatchFn {
+        Arc::new(|_, _| true)
     }
 }
 
 impl IntoRouteMatcher for &str {
-    fn into_route_matcher(self) -> Arc<dyn RouteMatcher> {
-        Arc::new(ExactAddress(self.to_string()))
+    fn into_match_fn(self) -> MatchFn {
+        let addr = self.to_string();
+        Arc::new(move |_, mail| mail.recipients().iter().any(|r| r.eq_ignore_ascii_case(&addr)))
     }
 }
 
 impl IntoRouteMatcher for String {
-    fn into_route_matcher(self) -> Arc<dyn RouteMatcher> {
-        Arc::new(ExactAddress(self))
+    fn into_match_fn(self) -> MatchFn {
+        Arc::new(move |_, mail| mail.recipients().iter().any(|r| r.eq_ignore_ascii_case(&self)))
     }
 }
 
 impl IntoRouteMatcher for Regex {
-    fn into_route_matcher(self) -> Arc<dyn RouteMatcher> {
-        Arc::new(RegexAddress(self))
+    fn into_match_fn(self) -> MatchFn {
+        Arc::new(move |_, mail| mail.recipients().iter().any(|r| self.is_match(r)))
     }
 }
 
 impl<M: RouteMatcher + 'static> IntoRouteMatcher for Arc<M> {
-    fn into_route_matcher(self) -> Arc<dyn RouteMatcher> {
-        self
+    fn into_match_fn(self) -> MatchFn {
+        Arc::new(move |email, mail| self.matches(email, mail))
     }
 }
 
 impl IntoRouteMatcher for Arc<dyn RouteMatcher> {
-    fn into_route_matcher(self) -> Arc<dyn RouteMatcher> {
-        self
+    fn into_match_fn(self) -> MatchFn {
+        Arc::new(move |email, mail| self.matches(email, mail))
     }
 }
-
-type ReceiveFn = Arc<dyn Fn(&mut InboundEmail) -> Result<()> + Send + Sync>;
 
 /// One route entry in [`Router`].
 #[derive(Clone)]
 pub struct Route {
-    matcher: Arc<dyn RouteMatcher>,
+    matcher: MatchFn,
     mailbox_name: &'static str,
     receiver: ReceiveFn,
 }
 
 impl Route {
     pub fn new<M: Mailbox>(matcher: impl IntoRouteMatcher) -> Self {
-        Self { matcher: matcher.into_route_matcher(), mailbox_name: M::class_name(), receiver: Arc::new(|email| receive::<M>(email)) }
+        Self { matcher: matcher.into_match_fn(), mailbox_name: M::class_name(), receiver: Arc::new(|email| receive::<M>(email)) }
     }
 
     pub fn matches(&self, inbound_email: &InboundEmail, mail: &ParsedMail) -> bool {
-        self.matcher.matches(inbound_email, mail)
+        (self.matcher)(inbound_email, mail)
     }
 
     pub fn mailbox_name(&self) -> &'static str {
@@ -137,46 +101,36 @@ impl Router {
         Self::default()
     }
 
-    /// Adds a route matching `matcher` (`All`, `&str`, `String`, `Regex`, or `Arc<dyn RouteMatcher>`)
-    /// to mailbox `M`.
     pub fn routing<M: Mailbox>(&mut self, matcher: impl IntoRouteMatcher) -> &mut Self {
         self.routes.push(Route::new::<M>(matcher));
         self
     }
 
-    /// Adds a regex route from a pattern string (`routing /^replies@/i => :replies`).
-    /// Panics if `pattern` is not a valid regex (compile-time constant route patterns).
     pub fn routing_regex<M: Mailbox>(&mut self, pattern: &str) -> &mut Self {
         let re = Regex::new(pattern).unwrap_or_else(|e| panic!("invalid mailbox route regex {pattern:?}: {e}"));
         self.routing::<M>(re)
     }
 
-    /// Adds a closure route (`routing ->(inbound_email) { ... } => :custom`).
     pub fn routing_fn<M: Mailbox>(&mut self, f: impl Fn(&InboundEmail, &ParsedMail) -> bool + Send + Sync + 'static) -> &mut Self {
-        self.routes.push(Route::new::<M>(Arc::new(FnMatcher(f))));
+        self.routes.push(Route { matcher: Arc::new(f), mailbox_name: M::class_name(), receiver: Arc::new(|email| receive::<M>(email)) });
         self
     }
 
-    /// Adds a custom [`RouteMatcher`] route (`routing CustomAddress.new => :custom`).
     pub fn routing_matcher<M: Mailbox>(&mut self, matcher: impl RouteMatcher + 'static) -> &mut Self {
-        self.routes.push(Route::new::<M>(Arc::new(matcher)));
-        self
+        self.routing::<M>(Arc::new(matcher))
     }
 
-    /// Adds a catch-all `:all` route (`routing :all => :backstop`).
     pub fn routing_all<M: Mailbox>(&mut self) -> &mut Self {
         self.routing::<M>(All)
     }
 
-    /// `ActionMailbox::Router#mailbox_for(inbound_email)`: returns the class name of
-    /// the first matching mailbox, or `None`.
+    /// Returns the class name of the first matching mailbox, or `None`.
     pub fn mailbox_for(&self, inbound_email: &InboundEmail) -> Result<Option<&'static str>> {
         let mail = inbound_email.mail()?;
         Ok(self.routes.iter().find(|r| r.matches(inbound_email, &mail)).map(Route::mailbox_name))
     }
 
-    /// `ActionMailbox::Router#route(inbound_email)`: dispatches to the first matching
-    /// mailbox, or bounces the email and returns [`MailboxError::RoutingError`].
+    /// Dispatches to the first matching mailbox, or bounces and returns [`MailboxError::RoutingError`].
     pub fn route(&self, inbound_email: &mut InboundEmail) -> Result<()> {
         let mail = inbound_email.mail()?;
         if let Some(route) = self.routes.iter().find(|r| r.matches(inbound_email, &mail)) {

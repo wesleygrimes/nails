@@ -63,7 +63,7 @@ impl BounceMessage for MessageDelivery {
         self.deliver_later()
     }
 
-    fn bounce_deliver_now(mut self) -> Result<Option<Message>> {
+    fn bounce_deliver_now(self) -> Result<Option<Message>> {
         self.deliver_now()
     }
 }

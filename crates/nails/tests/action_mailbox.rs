@@ -52,12 +52,12 @@ impl Mailbox for SupportMailbox {
 
     fn before_processing(&mut self, ctx: &mut MailboxCtx<'_>) -> Result<()> {
         record(format!("before:{}", ctx.inbound_email().status));
-        if ctx.mail().subject().as_deref() == Some("BOUNCE_SILENT") {
+        if ctx.mail().subject() == Some("BOUNCE_SILENT") {
             ctx.bounced_bang()?;
-        } else if ctx.mail().subject().as_deref() == Some("BOUNCE_WITH") {
+        } else if ctx.mail().subject() == Some("BOUNCE_WITH") {
             let reply = Mail::inline_body("Not allowed").to("sender@example.com").subject("Bounce notice");
             ctx.bounce_with(reply)?;
-        } else if ctx.mail().subject().as_deref() == Some("BOUNCE_NOW") {
+        } else if ctx.mail().subject() == Some("BOUNCE_NOW") {
             let reply = Mail::inline_body("Immediate bounce").to("sender@example.com").subject("Immediate bounce");
             ctx.bounce_now_with(reply)?;
         }
@@ -66,10 +66,10 @@ impl Mailbox for SupportMailbox {
 
     fn process(&mut self, ctx: &mut MailboxCtx<'_>) -> Result<()> {
         record(format!("process:{}", ctx.mail().subject().unwrap_or_default()));
-        if ctx.mail().subject().as_deref() == Some("RESCUED_ERROR") {
+        if ctx.mail().subject() == Some("RESCUED_ERROR") {
             return Err(Error::Other("verification failed".into()));
         }
-        if ctx.mail().subject().as_deref() == Some("UNHANDLED_ERROR") {
+        if ctx.mail().subject() == Some("UNHANDLED_ERROR") {
             return Err(Error::RecordNotFound("missing record".into()));
         }
         Ok(())
@@ -348,12 +348,16 @@ fn test_incineration_lifecycle() {
     });
 
     // Disabling incineration prevents scheduling IncinerationJob.
-    nails::mailbox::set_incinerate(false);
+    nails::mailbox::configure(|m| {
+        m.incinerate(false);
+    });
     let mut skipped = create_inbound_email_from_mail(InboundMailBuilder::new().to("a@example.com").subject("skip")).unwrap();
     assert_no_enqueued_jobs_with(JobFilter::new().only::<IncinerationJob>(), || {
         skipped.delivered_bang().unwrap();
     });
-    nails::mailbox::set_incinerate(true);
+    nails::mailbox::configure(|m| {
+        m.incinerate(true);
+    });
 }
 
 fn test_custom_raw_email_store() {
@@ -374,7 +378,9 @@ fn test_custom_raw_email_store() {
 
     let _db = setup(application);
     let store = Arc::new(MemoryStore(Mutex::new(HashMap::new())));
-    nails::mailbox::set_raw_email_store(Some(store.clone()));
+    nails::mailbox::configure(|m| {
+        m.raw_email_store(Some(store.clone()));
+    });
 
     let raw = b"From: mem@example.com\r\nTo: support@example.com\r\nMessage-ID: <mem-store@example.com>\r\nSubject: Stored\r\n\r\nExternal bytes";
     let email = InboundEmail::create_and_extract_message_id_with_status(raw, InboundEmailStatus::Processing).unwrap().unwrap();
@@ -387,7 +393,9 @@ fn test_custom_raw_email_store() {
 
     loaded.destroy().unwrap();
     assert!(store.0.lock().unwrap().is_empty());
-    nails::mailbox::set_raw_email_store(None);
+    nails::mailbox::configure(|m| {
+        m.raw_email_store(None);
+    });
 }
 
 // Rails: ActionMailbox::Ingresses::{Relay,Postmark,Sendgrid,Mailgun,Mandrill}::InboundEmailsController
@@ -397,18 +405,23 @@ fn test_all_five_ingresses() {
     let sample_eml = "From: sender@example.com\r\nTo: support@example.com\r\nMessage-ID: <ingress-1@example.com>\r\nSubject: Ingress\r\n\r\nHello";
 
     // Unconfigured ingress -> 404.
-    nails::mailbox::set_ingress(None);
+    nails::mailbox::configure(|m| {
+        m.clear_ingress();
+    });
     t.request_with_headers("POST", "/rails/action_mailbox/relay/inbound_emails", sample_eml.as_bytes().to_vec(), &[("content-type", "message/rfc822")]);
     t.assert_response(404);
 
     // 1. Relay ingress (both /rails/... and /nails/... alias)
-    nails::mailbox::set_ingress(Some(Ingress::Relay));
-    nails::mailbox::set_ingress_password(None::<String>);
+    nails::mailbox::configure(|m| {
+        m.ingress(Ingress::Relay);
+    });
     // Missing credentials -> 500
     t.request_with_headers("POST", "/rails/action_mailbox/relay/inbound_emails", sample_eml.as_bytes().to_vec(), &[("content-type", "message/rfc822")]);
     t.assert_response(500);
 
-    nails::mailbox::set_ingress_password(Some("secret-pass"));
+    nails::mailbox::configure(|m| {
+        m.ingress_password("secret-pass");
+    });
     // Wrong password -> 401 with WWW-Authenticate
     t.request_with_headers(
         "POST",
@@ -449,7 +462,9 @@ fn test_all_five_ingresses() {
     );
 
     // 2. Postmark ingress
-    nails::mailbox::set_ingress(Some(Ingress::Postmark));
+    nails::mailbox::configure(|m| {
+        m.ingress(Ingress::Postmark);
+    });
     let postmark_eml = "From: pm@example.com\r\nTo: other@example.com\r\nMessage-ID: <pm-1@example.com>\r\nSubject: PM\r\n\r\nHi";
     // Missing RawEmail -> 422
     t.request_with_headers(
@@ -469,10 +484,12 @@ fn test_all_five_ingresses() {
     );
     t.assert_response(204);
     let last = InboundEmail::last().unwrap().unwrap();
-    assert!(last.mail().unwrap().recipients().contains(&"support@example.com".to_string()));
+    assert!(last.mail().unwrap().recipients().contains(&"support@example.com"));
 
     // 3. SendGrid ingress (multipart/form-data with envelope)
-    nails::mailbox::set_ingress(Some(Ingress::Sendgrid));
+    nails::mailbox::configure(|m| {
+        m.ingress(Ingress::Sendgrid);
+    });
     let sg_eml = "From: sg@example.com\r\nTo: other@example.com\r\nMessage-ID: <sg-1@example.com>\r\nSubject: SG\r\n\r\nHi";
     let multipart_body = format!(
         "--sgbound\r\nContent-Disposition: form-data; name=\"email\"\r\n\r\n{sg_eml}\r\n--sgbound\r\nContent-Disposition: form-data; name=\"envelope\"\r\n\r\n{{\"to\":[\"support@example.com\"]}}\r\n--sgbound--\r\n"
@@ -486,7 +503,7 @@ fn test_all_five_ingresses() {
     t.assert_response(204);
     let last = InboundEmail::last().unwrap().unwrap();
     assert_eq!(last.message_id, "sg-1@example.com");
-    assert!(last.mail().unwrap().recipients().contains(&"support@example.com".to_string()));
+    assert!(last.mail().unwrap().recipients().contains(&"support@example.com"));
 
     // Malformed SendGrid envelope -> 422
     let bad_sg = "email=From%3A+a%40b.com%0A%0Ahi&envelope=not-json";
@@ -499,8 +516,9 @@ fn test_all_five_ingresses() {
     t.assert_response(422);
 
     // 4. Mailgun ingress (HMAC-SHA256 + timestamp)
-    nails::mailbox::set_ingress(Some(Ingress::Mailgun));
-    nails::mailbox::set_mailgun_signing_key(Some("mg-secret-key"));
+    nails::mailbox::configure(|m| {
+        m.ingress(Ingress::Mailgun).mailgun_signing_key("mg-secret-key");
+    });
     let ts = jiff::tz::Offset::UTC.to_timestamp(nails::now()).unwrap().as_second().to_string();
     let token = "tok-12345";
     let mut mac = Hmac::<Sha256>::new_from_slice(b"mg-secret-key").unwrap();
@@ -524,7 +542,7 @@ fn test_all_five_ingresses() {
     t.assert_response(204);
     let last = InboundEmail::last().unwrap().unwrap();
     assert_eq!(last.message_id, "mg-1@example.com");
-    assert!(last.mail().unwrap().recipients().contains(&"support@example.com".to_string()));
+    assert!(last.mail().unwrap().recipients().contains(&"support@example.com"));
 
     // Bad Mailgun signature -> 401
     t.request_with_headers(
@@ -536,8 +554,9 @@ fn test_all_five_ingresses() {
     t.assert_response(401);
 
     // 5. Mandrill ingress (GET/HEAD health check + HMAC-SHA1 POST)
-    nails::mailbox::set_ingress(Some(Ingress::Mandrill));
-    nails::mailbox::set_mandrill_api_key(Some("mandrill-key"));
+    nails::mailbox::configure(|m| {
+        m.ingress(Ingress::Mandrill).mandrill_api_key("mandrill-key");
+    });
     t.head("/rails/action_mailbox/mandrill/inbound_emails");
     t.assert_response(200);
     t.get("/rails/action_mailbox/mandrill/inbound_emails");
@@ -571,7 +590,9 @@ fn test_all_five_ingresses() {
     assert_eq!(InboundEmail::last().unwrap().unwrap().message_id, "md-1@example.com");
 
     // Reset ingress config
-    nails::mailbox::set_ingress(None);
+    nails::mailbox::configure(|m| {
+        m.clear_ingress();
+    });
 }
 
 // Rails: Rails::Conductor::ActionMailbox::{InboundEmailsController,SourcesController,ReroutesController,IncineratesController}

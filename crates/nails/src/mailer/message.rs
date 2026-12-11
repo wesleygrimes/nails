@@ -1,11 +1,9 @@
 //! `Mail`, `Message`, `Attachment`, `Collector`, and RFC 5322 serialization for Action Mailer.
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use jiff::SignedDuration;
-use lettre::message::header::{ContentType, HeaderName, HeaderValue};
+use lettre::message::header::{ContentTransferEncoding, ContentType, HeaderName, HeaderValue};
 use lettre::message::{MultiPart, SinglePart};
 use minijinja::Value;
 use serde::{Deserialize, Serialize};
@@ -13,37 +11,28 @@ use serde::{Deserialize, Serialize};
 use crate::DateTime;
 use crate::error::{Error, Result};
 use crate::jobs::Job;
-use crate::mailer::delivery::{deliver_message, resolve_default_options};
+use crate::mailer::delivery::{self, deliver_message};
 
 /// Errors produced by Action Mailer (`ActionMailer::*`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MailError {
-    /// Accessing a `MessageDelivery` before calling `deliver_later`.
     AlreadyProcessed(String),
-    /// Unknown or nil delivery method.
     InvalidDeliveryMethod(String),
-    /// Adding attachments after `mail` was already called (`LateAttachmentsProxy`).
     LateAttachment(String),
-    /// Unknown registered mailer or action in `MailerDeliveryJob`.
     UnknownMailer(String),
-    /// Missing mailer template (`ActionView::MissingTemplate`).
     MissingTemplate(String),
-    /// SMTP / sendmail / custom delivery transport error.
-    DeliveryFailed(String),
-    /// Invalid RFC 5322 address or header construction error.
+    Delivery(String),
     InvalidMessage(String),
 }
 
 impl MailError {
     pub fn class_name(&self) -> &'static str {
         match self {
-            MailError::MissingTemplate(_) => "ActionView::MissingTemplate",
-            MailError::AlreadyProcessed(_) => "RuntimeError",
-            MailError::InvalidDeliveryMethod(_) => "RuntimeError",
-            MailError::LateAttachment(_) => "RuntimeError",
-            MailError::UnknownMailer(_) => "ActionMailer::UnknownMailerError",
-            MailError::DeliveryFailed(_) => "ActionMailer::DeliveryError",
-            MailError::InvalidMessage(_) => "Mail::Field::ParseError",
+            Self::MissingTemplate(_) => "ActionView::MissingTemplate",
+            Self::AlreadyProcessed(_) | Self::InvalidDeliveryMethod(_) | Self::LateAttachment(_) => "RuntimeError",
+            Self::UnknownMailer(_) => "ActionMailer::UnknownMailerError",
+            Self::Delivery(_) => "ActionMailer::DeliveryError",
+            Self::InvalidMessage(_) => "Mail::Field::ParseError",
         }
     }
 }
@@ -51,13 +40,13 @@ impl MailError {
 impl fmt::Display for MailError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            MailError::AlreadyProcessed(m)
-            | MailError::InvalidDeliveryMethod(m)
-            | MailError::LateAttachment(m)
-            | MailError::UnknownMailer(m)
-            | MailError::MissingTemplate(m)
-            | MailError::DeliveryFailed(m)
-            | MailError::InvalidMessage(m) => f.write_str(m),
+            Self::AlreadyProcessed(m)
+            | Self::InvalidDeliveryMethod(m)
+            | Self::LateAttachment(m)
+            | Self::UnknownMailer(m)
+            | Self::MissingTemplate(m)
+            | Self::Delivery(m)
+            | Self::InvalidMessage(m) => f.write_str(m),
         }
     }
 }
@@ -102,24 +91,24 @@ impl DeliveryOptions {
     }
 
     pub(crate) fn apply_to<J: Job>(&self, job: J) -> crate::jobs::JobBuilder<J> {
-        let mut builder = job.set();
+        let mut b = job.set();
         if let Some(wait) = self.wait {
-            builder = builder.wait(wait);
+            b = b.wait(wait);
         }
         if let Some(at) = self.wait_until {
-            builder = builder.wait_until(at);
+            b = b.wait_until(at);
         }
         if let Some(queue) = &self.queue {
-            builder = builder.queue(queue.clone());
+            b = b.queue(queue.clone());
         }
         if let Some(priority) = self.priority {
-            builder = builder.priority(priority);
+            b = b.priority(priority);
         }
-        builder
+        b
     }
 }
 
-/// An explicit MIME part added via `ActionMailer::Collector` (`mail.format(|f| ...)`).
+/// An explicit MIME part added via [`Collector`] (`mail.format(|f| ...)`).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct CustomPart {
     pub content_type: String,
@@ -135,21 +124,6 @@ pub struct CustomPart {
 impl CustomPart {
     pub fn new(content_type: impl Into<String>, body: impl Into<String>) -> Self {
         Self { content_type: content_type.into(), body: body.into(), charset: None, content_transfer_encoding: None, headers: Vec::new() }
-    }
-
-    pub fn charset(mut self, charset: impl Into<String>) -> Self {
-        self.charset = Some(charset.into());
-        self
-    }
-
-    pub fn content_transfer_encoding(mut self, encoding: impl Into<String>) -> Self {
-        self.content_transfer_encoding = Some(encoding.into());
-        self
-    }
-
-    pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        self.headers.push((name.into(), value.into()));
-        self
     }
 }
 
@@ -170,99 +144,47 @@ pub(crate) struct CollectedPart {
 }
 
 impl Collector {
-    /// Renders the mailer's `.text.jinja` template as a `text/plain` part.
+    fn push(&mut self, format: impl Into<String>, content_type: impl Into<String>, body: Option<String>, template: Option<String>) -> &mut Self {
+        self.parts.push(CollectedPart {
+            format: format.into(),
+            content_type: content_type.into(),
+            body,
+            template,
+            content_transfer_encoding: None,
+            headers: Vec::new(),
+        });
+        self
+    }
+
     pub fn text(&mut self) -> &mut Self {
-        self.parts.push(CollectedPart {
-            format: "text".into(),
-            content_type: "text/plain".into(),
-            body: None,
-            template: None,
-            content_transfer_encoding: None,
-            headers: Vec::new(),
-        });
-        self
+        self.push("text", "text/plain", None, None)
     }
 
-    /// Adds a `text/plain` part with an inline body string (`format.text { render plain: "..." }`).
     pub fn text_body(&mut self, body: impl Into<String>) -> &mut Self {
-        self.parts.push(CollectedPart {
-            format: "text".into(),
-            content_type: "text/plain".into(),
-            body: Some(body.into()),
-            template: None,
-            content_transfer_encoding: None,
-            headers: Vec::new(),
-        });
-        self
+        self.push("text", "text/plain", Some(body.into()), None)
     }
 
-    /// Renders a specific template as a `text/plain` part (`format.text { render "other" }`).
     pub fn text_template(&mut self, template: impl Into<String>) -> &mut Self {
-        self.parts.push(CollectedPart {
-            format: "text".into(),
-            content_type: "text/plain".into(),
-            body: None,
-            template: Some(template.into()),
-            content_transfer_encoding: None,
-            headers: Vec::new(),
-        });
-        self
+        self.push("text", "text/plain", None, Some(template.into()))
     }
 
-    /// Renders the mailer's `.html.jinja` template as a `text/html` part.
     pub fn html(&mut self) -> &mut Self {
-        self.parts.push(CollectedPart {
-            format: "html".into(),
-            content_type: "text/html".into(),
-            body: None,
-            template: None,
-            content_transfer_encoding: None,
-            headers: Vec::new(),
-        });
-        self
+        self.push("html", "text/html", None, None)
     }
 
-    /// Adds a `text/html` part with an inline body string (`format.html { render html: "..." }`).
     pub fn html_body(&mut self, body: impl Into<String>) -> &mut Self {
-        self.parts.push(CollectedPart {
-            format: "html".into(),
-            content_type: "text/html".into(),
-            body: Some(body.into()),
-            template: None,
-            content_transfer_encoding: None,
-            headers: Vec::new(),
-        });
-        self
+        self.push("html", "text/html", Some(body.into()), None)
     }
 
-    /// Renders a specific template as a `text/html` part.
     pub fn html_template(&mut self, template: impl Into<String>) -> &mut Self {
-        self.parts.push(CollectedPart {
-            format: "html".into(),
-            content_type: "text/html".into(),
-            body: None,
-            template: Some(template.into()),
-            content_transfer_encoding: None,
-            headers: Vec::new(),
-        });
-        self
+        self.push("html", "text/html", None, Some(template.into()))
     }
 
-    /// Adds a custom MIME part (`format.custom("text/calendar", body)`).
     pub fn custom(&mut self, content_type: impl Into<String>, body: impl Into<String>) -> &mut Self {
         let ct = content_type.into();
-        self.parts.push(CollectedPart {
-            format: ct.clone(),
-            content_type: ct,
-            body: Some(body.into()),
-            template: None,
-            content_transfer_encoding: None,
-            headers: Vec::new(),
-        });
-        self
+        self.push(ct.clone(), ct, Some(body.into()), None)
     }
 
-    /// Sets `Content-Transfer-Encoding` on the most recently added part.
     pub fn content_transfer_encoding(&mut self, encoding: impl Into<String>) -> &mut Self {
         if let Some(last) = self.parts.last_mut() {
             last.content_transfer_encoding = Some(encoding.into());
@@ -270,7 +192,6 @@ impl Collector {
         self
     }
 
-    /// Adds a custom header to the most recently added part.
     pub fn part_header(&mut self, name: impl Into<String>, value: impl Into<String>) -> &mut Self {
         if let Some(last) = self.parts.last_mut() {
             last.headers.push((name.into(), value.into()));
@@ -280,7 +201,7 @@ impl Collector {
 }
 
 /// `attachments["invoice.pdf"] = bytes`. An inline attachment's Content-ID defaults
-/// to its filename, so the HTML part shows it with `<img src="cid:logo.png">`.
+/// to its filename, so HTML templates show it with `<img src="cid:logo.png">`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Attachment {
     pub filename: String,
@@ -320,39 +241,39 @@ impl Attachment {
     }
 
     pub fn with_content_id(mut self, cid: impl Into<String>) -> Self {
-        self.content_id = Some(cid.into().trim_start_matches('<').trim_end_matches('>').to_string());
+        self.content_id = Some(cid.into().trim_matches(|c| c == '<' || c == '>').to_string());
         self
     }
 
-    /// Content-ID value used for `cid:` references (custom `content_id` or `filename`).
     pub fn cid(&self) -> &str {
         self.content_id.as_deref().unwrap_or(&self.filename)
     }
 
-    /// `attachments['photo.png'].url` -> `"cid:<cid>"`.
+    /// `attachments['logo.png'].url` -> `"cid:<content_id>"`.
     pub fn url(&self) -> String {
         format!("cid:{}", self.cid())
     }
 
     fn part(&self) -> SinglePart {
-        let content_type = ContentType::parse(&self.content_type).unwrap_or_else(|_| ContentType::parse("application/octet-stream").expect("valid mime"));
-        let attachment = if self.inline {
+        let ct = ContentType::parse(&self.content_type).unwrap_or_else(|_| ContentType::parse("application/octet-stream").expect("valid mime"));
+        let att = if self.inline {
             lettre::message::Attachment::new_inline_with_name(self.cid().to_string(), self.filename.clone())
         } else {
             lettre::message::Attachment::new(self.filename.clone())
         };
-        attachment.body(self.body.clone(), content_type)
+        att.body(self.body.clone(), ct)
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 enum LayoutChoice {
+    #[default]
     Default,
     Named(String),
     None,
 }
 
-/// `mail(to:, subject:)`: an unrendered message builder.
+/// `mail(to:, subject:, ...)`: an unrendered outbound message.
 #[derive(Clone, Debug)]
 pub struct Mail {
     template: String,
@@ -389,9 +310,9 @@ impl Mail {
             template_path: None,
             template_name: None,
             layout: LayoutChoice::Default,
-            to: vec![],
-            cc: vec![],
-            bcc: vec![],
+            to: Vec::new(),
+            cc: Vec::new(),
+            bcc: Vec::new(),
             from: None,
             sender: None,
             return_path: None,
@@ -404,23 +325,22 @@ impl Mail {
             body: None,
             parts_order: None,
             collector: None,
-            headers: vec![],
+            headers: Vec::new(),
             locals: Value::from(()),
-            attachments: vec![],
+            attachments: Vec::new(),
             delivery_method: None,
             mailer_class: None,
         }
     }
 
-    /// Creates a `Mail` with an explicit inline body and no template lookup (`mail(body: ...)`).
+    /// `mail(body: "...")`: an inline message without template lookup.
     pub fn inline_body(body: impl Into<String>) -> Self {
         Self::new("").body(body)
     }
 
     pub fn to(mut self, address: impl AsRef<str>) -> Self {
-        let addr = address.as_ref().trim();
-        if !addr.is_empty() {
-            self.to.push(addr.to_string());
+        if !address.as_ref().trim().is_empty() {
+            self.to.push(address.as_ref().to_string());
         }
         self
     }
@@ -430,16 +350,15 @@ impl Mail {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        for addr in addresses {
-            self = self.to(addr);
+        for a in addresses {
+            self = self.to(a);
         }
         self
     }
 
     pub fn cc(mut self, address: impl AsRef<str>) -> Self {
-        let addr = address.as_ref().trim();
-        if !addr.is_empty() {
-            self.cc.push(addr.to_string());
+        if !address.as_ref().trim().is_empty() {
+            self.cc.push(address.as_ref().to_string());
         }
         self
     }
@@ -449,16 +368,15 @@ impl Mail {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        for addr in addresses {
-            self = self.cc(addr);
+        for a in addresses {
+            self = self.cc(a);
         }
         self
     }
 
     pub fn bcc(mut self, address: impl AsRef<str>) -> Self {
-        let addr = address.as_ref().trim();
-        if !addr.is_empty() {
-            self.bcc.push(addr.to_string());
+        if !address.as_ref().trim().is_empty() {
+            self.bcc.push(address.as_ref().to_string());
         }
         self
     }
@@ -468,25 +386,22 @@ impl Mail {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        for addr in addresses {
-            self = self.bcc(addr);
+        for a in addresses {
+            self = self.bcc(a);
         }
         self
     }
 
-    /// Defaults to `default_options[:from]`, `MAIL_FROM`, then `from@example.com`.
     pub fn from(mut self, address: impl Into<String>) -> Self {
         self.from = Some(address.into());
         self
     }
 
-    /// `Sender` header.
     pub fn sender(mut self, address: impl Into<String>) -> Self {
         self.sender = Some(address.into());
         self
     }
 
-    /// `return_path:` envelope sender override.
     pub fn return_path(mut self, address: impl Into<String>) -> Self {
         self.return_path = Some(address.into());
         self
@@ -497,55 +412,46 @@ impl Mail {
         self
     }
 
-    /// Defaults to the humanized action name: `welcome` -> "Welcome".
     pub fn subject(mut self, subject: impl Into<String>) -> Self {
         self.subject = Some(subject.into());
         self
     }
 
-    /// Overrides the RFC 2822 `Date` header.
     pub fn date(mut self, date: impl Into<String>) -> Self {
         self.date = Some(date.into());
         self
     }
 
-    /// Overrides `charset:` (default `"UTF-8"`).
     pub fn charset(mut self, charset: impl Into<String>) -> Self {
         self.charset = Some(charset.into());
         self
     }
 
-    /// Overrides `content_type:` (e.g. `"text/html"`, `"text/plain"`, `"multipart/mixed"`).
     pub fn content_type(mut self, content_type: impl Into<String>) -> Self {
         self.content_type = Some(content_type.into());
         self
     }
 
-    /// Overrides `mime_version:` (default `"1.0"`).
     pub fn mime_version(mut self, mime_version: impl Into<String>) -> Self {
         self.mime_version = Some(mime_version.into());
         self
     }
 
-    /// Explicit body (`mail(body: "...", content_type: "...")`), skipping template rendering.
     pub fn body(mut self, body: impl Into<String>) -> Self {
         self.body = Some(body.into());
         self
     }
 
-    /// Overrides the view folder (`mail(template_path: "notifications")`).
     pub fn template_path(mut self, path: impl Into<String>) -> Self {
         self.template_path = Some(path.into());
         self
     }
 
-    /// Overrides the template filename (`mail(template_name: "another")`).
     pub fn template_name(mut self, name: impl Into<String>) -> Self {
         self.template_name = Some(name.into());
         self
     }
 
-    /// Overrides the mailer layout (`Some("custom")` or `None` to render without a layout).
     pub fn layout(mut self, layout: Option<&str>) -> Self {
         self.layout = match layout {
             Some(name) => LayoutChoice::Named(name.to_string()),
@@ -554,7 +460,6 @@ impl Mail {
         self
     }
 
-    /// Overrides `parts_order:` (defaults to `["text/plain", "text/enriched", "text/html"]`).
     pub fn parts_order<I, S>(mut self, order: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -564,22 +469,18 @@ impl Mail {
         self
     }
 
-    /// `mail(to: ...) do |format| ... end`: explicitly control rendered MIME parts.
     pub fn format(mut self, f: impl FnOnce(&mut Collector)) -> Self {
-        let mut collector = self.collector.take().unwrap_or_default();
-        f(&mut collector);
-        self.collector = Some(collector);
+        let mut c = self.collector.take().unwrap_or_default();
+        f(&mut c);
+        self.collector = Some(c);
         self
     }
 
-    /// Adds a custom RFC 5322 header (`headers["X-Custom"] = "val"`).
-    /// Multiple calls with the same header name append additional header fields, like Rails.
     pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.push((name.into(), value.into()));
         self
     }
 
-    /// Adds multiple custom RFC 5322 headers.
     pub fn headers<I, K, V>(mut self, headers: I) -> Self
     where
         I: IntoIterator<Item = (K, V)>,
@@ -592,41 +493,46 @@ impl Mail {
         self
     }
 
-    /// Clears any previously set custom header matching `name` (case-insensitive),
-    /// matching Rails' `headers["X-Foo"] = nil`.
     pub fn clear_header(mut self, name: &str) -> Self {
         self.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
         self
     }
 
-    /// The template's variables: `.with(context! { user })`.
     pub fn with(mut self, locals: Value) -> Self {
         self.locals = locals;
         self
     }
 
-    /// `attachments["invoice.pdf"] = bytes`, content type guessed from the name.
     pub fn attach(mut self, filename: &str, body: impl Into<Vec<u8>>) -> Self {
         self.attachments.push(Attachment::new(filename, body, false));
         self
     }
 
-    /// `attachments.inline["logo.png"] = bytes`, shown with `<img src="cid:logo.png">`.
     pub fn attach_inline(mut self, filename: &str, body: impl Into<Vec<u8>>) -> Self {
         self.attachments.push(Attachment::new(filename, body, true));
         self
     }
 
-    /// Adds a pre-configured [`Attachment`] (custom content type or Content-ID).
     pub fn attach_with(mut self, attachment: Attachment) -> Self {
         self.attachments.push(attachment);
         self
     }
 
-    /// Overrides the delivery method for this message (`delivery_method: :file`).
     pub fn delivery_method(mut self, method: impl Into<String>) -> Self {
         self.delivery_method = Some(method.into());
         self
+    }
+
+    pub(crate) fn template_is_empty(&self) -> bool {
+        self.template.is_empty() && self.template_path.is_none() && self.template_name.is_none()
+    }
+
+    pub(crate) fn has_explicit_layout(&self) -> bool {
+        !matches!(self.layout, LayoutChoice::Default)
+    }
+
+    pub(crate) fn has_delivery_method(&self) -> bool {
+        self.delivery_method.is_some()
     }
 
     pub(crate) fn mailer_class_name(mut self, name: impl Into<String>) -> Self {
@@ -634,75 +540,46 @@ impl Mail {
         self
     }
 
-    pub(crate) fn apply_defaults(mut self, defaults: &super::base::MailerDefaults) -> Self {
-        if self.from.is_none()
-            && let Some(from) = &defaults.from
-        {
-            self.from = Some(from.clone());
+    pub(crate) fn apply_defaults(mut self, d: &super::base::MailerDefaults) -> Self {
+        if self.from.is_none() {
+            self.from.clone_from(&d.from);
         }
-        if self.reply_to.is_none()
-            && let Some(reply_to) = &defaults.reply_to
-        {
-            self.reply_to = Some(reply_to.clone());
+        if self.reply_to.is_none() {
+            self.reply_to.clone_from(&d.reply_to);
         }
-        if self.sender.is_none()
-            && let Some(sender) = &defaults.sender
-        {
-            self.sender = Some(sender.clone());
+        if self.sender.is_none() {
+            self.sender.clone_from(&d.sender);
         }
-        if self.return_path.is_none()
-            && let Some(rp) = &defaults.return_path
-        {
-            self.return_path = Some(rp.clone());
+        if self.return_path.is_none() {
+            self.return_path.clone_from(&d.return_path);
         }
-        if self.to.is_empty() && !defaults.to.is_empty() {
-            self.to.clone_from(&defaults.to);
+        if self.to.is_empty() {
+            self.to.clone_from(&d.to);
         }
-        if self.cc.is_empty() && !defaults.cc.is_empty() {
-            self.cc.clone_from(&defaults.cc);
+        if self.cc.is_empty() {
+            self.cc.clone_from(&d.cc);
         }
-        if self.bcc.is_empty() && !defaults.bcc.is_empty() {
-            self.bcc.clone_from(&defaults.bcc);
+        if self.bcc.is_empty() {
+            self.bcc.clone_from(&d.bcc);
         }
-        if self.subject.is_none()
-            && let Some(subj) = &defaults.subject
-        {
-            self.subject = Some(subj.clone());
+        if self.subject.is_none() {
+            self.subject.clone_from(&d.subject);
         }
-        if self.charset.is_none()
-            && let Some(cs) = &defaults.charset
-        {
-            self.charset = Some(cs.clone());
+        if self.charset.is_none() {
+            self.charset.clone_from(&d.charset);
         }
-        if self.content_type.is_none()
-            && let Some(ct) = &defaults.content_type
-        {
-            self.content_type = Some(ct.clone());
+        if self.content_type.is_none() {
+            self.content_type.clone_from(&d.content_type);
         }
-        if self.mime_version.is_none()
-            && let Some(mv) = &defaults.mime_version
-        {
-            self.mime_version = Some(mv.clone());
+        if self.mime_version.is_none() {
+            self.mime_version.clone_from(&d.mime_version);
         }
-        if self.parts_order.is_none()
-            && let Some(order) = &defaults.parts_order
-        {
-            self.parts_order = Some(order.clone());
+        if self.parts_order.is_none() {
+            self.parts_order.clone_from(&d.parts_order);
         }
-        if self.delivery_method.is_none()
-            && let Some(dm) = &defaults.delivery_method
-        {
-            self.delivery_method = Some(dm.clone());
-        }
-        // Only apply default custom headers that weren't explicitly provided on this mail.
-        let mut merged_headers = Vec::new();
-        for (k, v) in &defaults.headers {
-            if !self.headers.iter().any(|(ek, _)| ek.eq_ignore_ascii_case(k)) {
-                merged_headers.push((k.clone(), v.clone()));
-            }
-        }
-        merged_headers.extend(self.headers);
-        self.headers = merged_headers;
+        let mut merged: Vec<_> = d.headers.iter().filter(|(k, _)| !self.headers.iter().any(|(ek, _)| ek.eq_ignore_ascii_case(k))).cloned().collect();
+        merged.extend(self.headers);
+        self.headers = merged;
         self
     }
 
@@ -716,8 +593,8 @@ impl Mail {
 
     /// Renders the HTML, text, and custom parts into a [`Message`].
     pub fn render(&self) -> Result<Message> {
-        let global_defaults = resolve_default_options();
-        let mail = self.clone().apply_defaults(&global_defaults);
+        let cfg = delivery::config();
+        let mail = self.clone().apply_defaults(&cfg.default_options);
         let (dir, action, full_template) = mail.effective_template();
         let layout_opt = match &mail.layout {
             LayoutChoice::Default => Some("mailer"),
@@ -728,53 +605,44 @@ impl Mail {
         let mut html: Option<String> = None;
         let mut text: Option<String> = None;
         let mut custom_parts: Vec<CustomPart> = Vec::new();
-        let mut explicit_content_type = mail.content_type.clone();
+        let mut explicit_ct = mail.content_type.clone();
 
         if let Some(collector) = &mail.collector {
-            for collected in &collector.parts {
-                let rendered = if let Some(b) = &collected.body {
+            for c in &collector.parts {
+                let rendered = if let Some(b) = &c.body {
                     b.clone()
                 } else {
-                    let tpl = match &collected.template {
-                        Some(t) if t.contains('/') => t.clone(),
-                        Some(t) if !dir.is_empty() => format!("{dir}/{t}"),
-                        Some(t) => t.clone(),
+                    let tpl = match &c.template {
+                        Some(t) if t.contains('/') || dir.is_empty() => t.clone(),
+                        Some(t) => format!("{dir}/{t}"),
                         None => full_template.clone(),
                     };
-                    let fmt = if collected.format == "text" { "text" } else { "html" };
+                    let fmt = if c.format == "text" { "text" } else { "html" };
                     crate::view::render_mail_with_layout(&tpl, fmt, layout_opt, &mail.locals)?
                         .ok_or_else(|| Error::Mailer(MailError::MissingTemplate(format!("Missing template {tpl}.{fmt}.jinja in app/views"))))?
                 };
-                if collected.content_type == "text/html" && collected.content_transfer_encoding.is_none() && collected.headers.is_empty() && html.is_none() {
+                if c.content_type == "text/html" && c.content_transfer_encoding.is_none() && c.headers.is_empty() && html.is_none() {
                     html = Some(rendered);
-                } else if collected.content_type == "text/plain"
-                    && collected.content_transfer_encoding.is_none()
-                    && collected.headers.is_empty()
-                    && text.is_none()
-                {
+                } else if c.content_type == "text/plain" && c.content_transfer_encoding.is_none() && c.headers.is_empty() && text.is_none() {
                     text = Some(rendered);
                 } else {
                     custom_parts.push(CustomPart {
-                        content_type: collected.content_type.clone(),
+                        content_type: c.content_type.clone(),
                         body: rendered,
                         charset: mail.charset.clone(),
-                        content_transfer_encoding: collected.content_transfer_encoding.clone(),
-                        headers: collected.headers.clone(),
+                        content_transfer_encoding: c.content_transfer_encoding.clone(),
+                        headers: c.headers.clone(),
                     });
                 }
             }
         } else if let Some(body) = &mail.body {
-            let ct = explicit_content_type.clone().unwrap_or_else(|| "text/plain".to_string());
-            let base_ct = ct.split(';').next().unwrap_or(&ct).trim().to_ascii_lowercase();
-            match base_ct.as_str() {
+            let ct = explicit_ct.clone().unwrap_or_else(|| "text/plain".to_string());
+            match ct.split(';').next().unwrap_or(&ct).trim().to_ascii_lowercase().as_str() {
                 "text/html" => html = Some(body.clone()),
                 "text/plain" => text = Some(body.clone()),
-                _ => {
-                    custom_parts.push(CustomPart::new(ct.clone(), body.clone()));
-                }
+                _ => custom_parts.push(CustomPart::new(ct, body.clone())),
             }
         } else {
-            // Standard template rendering (`.html.jinja` and/or `.text.jinja`).
             html = crate::view::render_mail_with_layout(&full_template, "html", layout_opt, &mail.locals)?;
             text = crate::view::render_mail_with_layout(&full_template, "text", layout_opt, &mail.locals)?;
             if html.is_none() && text.is_none() {
@@ -784,20 +652,19 @@ impl Mail {
             }
         }
 
-        // Apply Rails' `set_content_type` rules when not explicitly overridden.
-        if explicit_content_type.is_none() {
+        if explicit_ct.is_none() {
             let part_count = usize::from(html.is_some()) + usize::from(text.is_some()) + custom_parts.len();
-            if !mail.attachments.is_empty() {
-                explicit_content_type = Some(if mail.attachments.iter().all(|a| a.inline) { "multipart/related".into() } else { "multipart/mixed".into() });
+            explicit_ct = Some(if !mail.attachments.is_empty() {
+                if mail.attachments.iter().all(|a| a.inline) { "multipart/related".into() } else { "multipart/mixed".into() }
             } else if part_count > 1 {
-                explicit_content_type = Some("multipart/alternative".into());
+                "multipart/alternative".into()
             } else if html.is_some() {
-                explicit_content_type = Some("text/html".into());
+                "text/html".into()
             } else if let Some(first) = custom_parts.first() {
-                explicit_content_type = Some(first.content_type.clone());
+                first.content_type.clone()
             } else {
-                explicit_content_type = Some("text/plain".into());
-            }
+                "text/plain".into()
+            });
         }
 
         let host = crate::app::current().map_or_else(|| "localhost".into(), |a| a.default_host.clone());
@@ -837,52 +704,42 @@ impl Mail {
             parts: custom_parts,
             return_path: mail.return_path,
             charset: mail.charset.unwrap_or_else(|| "UTF-8".into()),
-            content_type: explicit_content_type,
-            parts_order: mail.parts_order.unwrap_or_else(|| DEFAULT_PARTS_ORDER.iter().map(|s| (*s).to_string()).collect()),
-            perform_deliveries: super::delivery::perform_deliveries(),
-            raise_delivery_errors: super::delivery::raise_delivery_errors(),
+            content_type: explicit_ct,
+            parts_order: mail.parts_order.unwrap_or_else(default_parts_order),
+            perform_deliveries: cfg.perform_deliveries,
+            raise_delivery_errors: cfg.raise_delivery_errors,
             delivery_method: mail.delivery_method,
         })
     }
 
-    /// `.deliver_now`: renders and delivers using the configured delivery pipeline.
     pub fn deliver_now(self) -> Result<Message> {
-        let started = Instant::now();
-        let mut message = self.render()?;
-        crate::log(format!("{}: processed outbound mail in {:.1}ms", message.mailer, started.elapsed().as_secs_f64() * 1000.0));
-        deliver_message(&mut message, false)?;
-        Ok(message)
+        self.deliver_now_inner(false)
     }
 
-    /// `.deliver_now!`: renders and delivers, bypassing `perform_deliveries` and `raise_delivery_errors`.
     pub fn deliver_now_bang(self) -> Result<Message> {
+        self.deliver_now_inner(true)
+    }
+
+    fn deliver_now_inner(self, force: bool) -> Result<Message> {
         let started = Instant::now();
         let mut message = self.render()?;
         crate::log(format!("{}: processed outbound mail in {:.1}ms", message.mailer, started.elapsed().as_secs_f64() * 1000.0));
-        deliver_message(&mut message, true)?;
+        deliver_message(&mut message, force)?;
         Ok(message)
     }
 
-    /// `.deliver_later`: renders now, delivers from a background `MailDeliveryJob`.
     pub fn deliver_later(self) -> Result<crate::jobs::EnqueuedJob> {
-        MailDeliveryJob { message: self.render()? }.perform_later()
+        self.deliver_later_with(DeliveryOptions::new())
     }
 
-    /// `.deliver_later(wait:, wait_until:, queue:, priority:)`.
     pub fn deliver_later_with(self, options: DeliveryOptions) -> Result<crate::jobs::EnqueuedJob> {
         options.apply_to(MailDeliveryJob { message: self.render()? }).perform_later()
     }
 
-    /// `.deliver_later!`: renders now, enqueues a forced delivery bypassing `perform_deliveries`
-    /// and `raise_delivery_errors`.
     pub fn deliver_later_bang(self) -> Result<crate::jobs::EnqueuedJob> {
-        let mut message = self.render()?;
-        message.perform_deliveries = true;
-        message.raise_delivery_errors = true;
-        MailDeliveryJob { message }.perform_later()
+        self.deliver_later_bang_with(DeliveryOptions::new())
     }
 
-    /// `.deliver_later!(wait:, wait_until:, queue:, priority:)`.
     pub fn deliver_later_bang_with(self, options: DeliveryOptions) -> Result<crate::jobs::EnqueuedJob> {
         let mut message = self.render()?;
         message.perform_deliveries = true;
@@ -968,55 +825,45 @@ impl Default for Message {
 }
 
 impl Message {
-    /// Returns the first custom header matching `name` (case-insensitive).
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
     }
 
-    /// Returns all custom header values matching `name` (case-insensitive).
     pub fn headers_named(&self, name: &str) -> Vec<&str> {
         self.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str()).collect()
     }
 
-    /// Replaces any existing custom header matching `name` with a single `value`.
     pub fn set_header(&mut self, name: impl Into<String>, value: impl Into<String>) {
         let name = name.into();
         self.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(&name));
         self.headers.push((name, value.into()));
     }
 
-    /// Appends a custom header without removing prior headers of the same name.
     pub fn add_header(&mut self, name: impl Into<String>, value: impl Into<String>) {
         self.headers.push((name.into(), value.into()));
     }
 
-    /// Removes all custom headers matching `name` (case-insensitive).
     pub fn remove_header(&mut self, name: &str) {
         self.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
     }
 
-    /// Envelope sender address: `return_path`, else `Sender` header, else `from` (Rails / Mail gem precedence).
+    /// Envelope sender address: `return_path`, else `Sender` header, else `from`.
     pub fn envelope_from(&self) -> &str {
         self.return_path.as_deref().or_else(|| self.header("sender")).unwrap_or(&self.from)
     }
 
-    /// Delivers this message through the configured pipeline (interceptors, delivery method, observers).
     pub fn deliver(&self) -> Result<()> {
-        let mut cloned = self.clone();
-        deliver_message(&mut cloned, false)
+        deliver_message(&mut self.clone(), false)
     }
 
-    /// Delivers this message bypassing `perform_deliveries` and `raise_delivery_errors`.
     pub fn deliver_bang(&self) -> Result<()> {
-        let mut cloned = self.clone();
-        deliver_message(&mut cloned, true)
+        deliver_message(&mut self.clone(), true)
     }
 
     pub(crate) fn file_id(&self) -> String {
         self.id.split('@').next().unwrap_or(&self.id).replace('.', "-")
     }
 
-    /// Returns the MIME types of all body and attachment parts present in this message.
     pub fn part_mime_types(&self) -> Vec<String> {
         let mut types = Vec::new();
         if self.text.is_some() {
@@ -1025,16 +872,12 @@ impl Message {
         if self.html.is_some() {
             types.push("text/html".into());
         }
-        for part in &self.parts {
-            types.push(part.content_type.split(';').next().unwrap_or(&part.content_type).trim().to_ascii_lowercase());
-        }
-        for att in &self.attachments {
-            types.push(att.content_type.split(';').next().unwrap_or(&att.content_type).trim().to_ascii_lowercase());
+        for ct in self.parts.iter().map(|p| &p.content_type).chain(self.attachments.iter().map(|a| &a.content_type)) {
+            types.push(ct.split(';').next().unwrap_or(ct).trim().to_ascii_lowercase());
         }
         types
     }
 
-    /// Finds the decoded body of a part matching `content_type` (`"text"`, `"html"`, `"text/plain"`, etc.).
     pub fn part_body(&self, content_type: &str) -> Option<String> {
         let mime = normalize_part_mime(content_type);
         if mime == "text/plain"
@@ -1047,34 +890,16 @@ impl Message {
         {
             return Some(h.clone());
         }
-        if let Some(p) = self.parts.iter().find(|p| p.content_type.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(mime)) {
-            return Some(p.body.clone());
-        }
-        if let Some(a) = self.attachments.iter().find(|a| a.content_type.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(mime)) {
-            return Some(String::from_utf8_lossy(&a.body).into_owned());
-        }
-        None
+        self.parts.iter().find(|p| p.content_type.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(mime)).map(|p| p.body.clone()).or_else(|| {
+            self.attachments
+                .iter()
+                .find(|a| a.content_type.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(mime))
+                .map(|a| String::from_utf8_lossy(&a.body).into_owned())
+        })
     }
 
     /// The RFC 5322 message, for SMTP or saving as `.eml`.
     pub fn to_lettre(&self) -> Result<lettre::Message> {
-        self.build_lettre(false)
-    }
-
-    /// Serializes this message to RFC 5322 bytes. When `include_bcc` is true,
-    /// includes the `Bcc:` header (matching Rails' `ActionMailbox::TestHelper` and Conductor).
-    pub fn to_rfc822(&self, include_bcc: bool) -> Result<Vec<u8>> {
-        let mut raw = self.build_lettre(false)?.formatted();
-        if include_bcc && !self.bcc.is_empty() {
-            let bcc_line = format!("Bcc: {}\r\n", self.bcc.join(", "));
-            let mut prefixed = bcc_line.into_bytes();
-            prefixed.extend_from_slice(&raw);
-            raw = prefixed;
-        }
-        Ok(raw)
-    }
-
-    fn build_lettre(&self, _unused: bool) -> Result<lettre::Message> {
         let addr = |a: &str| a.parse().map_err(|e| Error::Mailer(MailError::InvalidMessage(format!("invalid address {a:?}: {e}"))));
         let mut b = lettre::Message::builder().message_id(Some(format!("<{}>", self.id))).from(addr(&self.from)?).subject(self.subject.clone());
         if let Ok(zoned) = jiff::fmt::rfc2822::parse(&self.date)
@@ -1095,7 +920,6 @@ impl Message {
             b = b.reply_to(addr(r)?);
         }
         for (name, value) in &self.headers {
-            // Skip headers already handled by lettre's dedicated builders.
             if matches!(
                 name.to_ascii_lowercase().as_str(),
                 "from" | "to" | "cc" | "bcc" | "reply-to" | "subject" | "date" | "message-id" | "content-type" | "mime-version"
@@ -1104,11 +928,9 @@ impl Message {
             }
             let header_name =
                 HeaderName::new_from_ascii(name.clone()).map_err(|e| Error::Mailer(MailError::InvalidMessage(format!("invalid header name {name:?}: {e}"))))?;
-            let header_val = HeaderValue::new(header_name, value.clone());
-            b = b.raw_header(header_val);
+            b = b.raw_header(HeaderValue::new(header_name, value.clone()));
         }
 
-        // Collect all body parts ordered according to `parts_order`.
         let mut body_parts: Vec<(String, Part)> = Vec::new();
         if let Some(text) = &self.text {
             body_parts.push(("text/plain".into(), Part::Single(SinglePart::plain(text.clone()))));
@@ -1123,81 +945,59 @@ impl Message {
             body_parts.push(("text/html".into(), html_part));
         }
         for cp in &self.parts {
-            let ct = ContentType::parse(&cp.content_type).unwrap_or(ContentType::TEXT_PLAIN);
-            let mut sp = SinglePart::builder().header(ct);
-            if let Some(enc) = &cp.content_transfer_encoding {
-                use lettre::message::header::ContentTransferEncoding;
-                let cte = match enc.trim().to_ascii_lowercase().as_str() {
-                    "base64" => Some(ContentTransferEncoding::Base64),
-                    "quoted-printable" => Some(ContentTransferEncoding::QuotedPrintable),
-                    "7bit" => Some(ContentTransferEncoding::SevenBit),
-                    "8bit" => Some(ContentTransferEncoding::EightBit),
-                    "binary" => Some(ContentTransferEncoding::Binary),
-                    _ => None,
-                };
-                if let Some(cte) = cte {
-                    sp = sp.header(cte);
-                }
+            let mut sp = SinglePart::builder().header(ContentType::parse(&cp.content_type).unwrap_or(ContentType::TEXT_PLAIN));
+            if let Some(cte) = cp.content_transfer_encoding.as_deref().and_then(|e| match e.trim().to_ascii_lowercase().as_str() {
+                "base64" => Some(ContentTransferEncoding::Base64),
+                "quoted-printable" => Some(ContentTransferEncoding::QuotedPrintable),
+                "7bit" => Some(ContentTransferEncoding::SevenBit),
+                "8bit" => Some(ContentTransferEncoding::EightBit),
+                "binary" => Some(ContentTransferEncoding::Binary),
+                _ => None,
+            }) {
+                sp = sp.header(cte);
             }
-            let part = sp.body(cp.body.clone());
             let base = cp.content_type.split(';').next().unwrap_or(&cp.content_type).trim().to_ascii_lowercase();
-            body_parts.push((base, Part::Single(part)));
+            body_parts.push((base, Part::Single(sp.body(cp.body.clone()))));
         }
 
-        // Sort body parts by `parts_order` (matching `ActionMailer::Base`'s `sort_parts!`).
-        let order_rank = |mime: &str| -> usize { self.parts_order.iter().position(|p| p.eq_ignore_ascii_case(mime)).unwrap_or(self.parts_order.len()) };
-        body_parts.sort_by_key(|(mime, _)| order_rank(mime));
-
-        // If there are inline attachments without an HTML part, keep them alongside attachments.
+        let rank = |mime: &str| self.parts_order.iter().position(|p| p.eq_ignore_ascii_case(mime)).unwrap_or(self.parts_order.len());
+        body_parts.sort_by_key(|(mime, _)| rank(mime));
         let orphan_inlines: Vec<&Attachment> = if self.html.is_none() { inline } else { Vec::new() };
 
-        if body_parts.is_empty() && attached.is_empty() && orphan_inlines.is_empty() {
-            return Err(Error::Mailer(MailError::InvalidMessage("message has no body".into())));
-        }
-
-        if attached.is_empty() && orphan_inlines.is_empty() && body_parts.len() == 1 {
-            let Some((_, only)) = body_parts.into_iter().next() else {
-                return Err(Error::Mailer(MailError::InvalidMessage("message has no body".into())));
-            };
-            let built = match only {
-                Part::Single(sp) => b.singlepart(sp),
-                Part::Multi(mp) => b.multipart(mp),
-            };
-            return built.map_err(|e| Error::Mailer(MailError::InvalidMessage(format!("could not build message: {e}"))));
-        }
-
-        let body_tree = if body_parts.len() > 1 {
-            let mut alt = MultiPart::alternative().build();
-            for (_, p) in body_parts {
-                alt = p.add_to(alt);
-            }
-            Some(Part::Multi(alt))
-        } else {
-            body_parts.into_iter().next().map(|(_, p)| p)
+        let body_tree = match body_parts.len() {
+            0 => None,
+            1 => body_parts.into_iter().next().map(|(_, p)| p),
+            _ => Some(Part::Multi(body_parts.into_iter().fold(MultiPart::alternative().build(), |alt, (_, p)| p.add_to(alt)))),
         };
 
         if attached.is_empty() && orphan_inlines.is_empty() {
-            let Some(tree) = body_tree else {
-                return Err(Error::Mailer(MailError::InvalidMessage("message has no body".into())));
-            };
-            let built = match tree {
+            let tree = body_tree.ok_or_else(|| Error::Mailer(MailError::InvalidMessage("message has no body".into())))?;
+            return match tree {
                 Part::Single(sp) => b.singlepart(sp),
                 Part::Multi(mp) => b.multipart(mp),
-            };
-            return built.map_err(|e| Error::Mailer(MailError::InvalidMessage(format!("could not build message: {e}"))));
+            }
+            .map_err(|e| Error::Mailer(MailError::InvalidMessage(format!("could not build message: {e}"))));
         }
 
         let mut container = if attached.is_empty() && !orphan_inlines.is_empty() { MultiPart::related().build() } else { MultiPart::mixed().build() };
         if let Some(tree) = body_tree {
             container = tree.add_to(container);
         }
-        for a in orphan_inlines {
-            container = container.singlepart(a.part());
-        }
-        for a in attached {
+        for a in orphan_inlines.into_iter().chain(attached) {
             container = container.singlepart(a.part());
         }
         b.multipart(container).map_err(|e| Error::Mailer(MailError::InvalidMessage(format!("could not build message: {e}"))))
+    }
+
+    /// Serializes this message to RFC 5322 bytes (preserving `Bcc:` when `include_bcc` is true).
+    pub fn to_rfc822(&self, include_bcc: bool) -> Result<Vec<u8>> {
+        let mut raw = self.to_lettre()?.formatted();
+        if include_bcc && !self.bcc.is_empty() {
+            let mut prefixed = format!("Bcc: {}\r\n", self.bcc.join(", ")).into_bytes();
+            prefixed.extend_from_slice(&raw);
+            raw = prefixed;
+        }
+        Ok(raw)
     }
 }
 
@@ -1219,52 +1019,37 @@ enum Part {
 impl Part {
     fn add_to(self, multipart: MultiPart) -> MultiPart {
         match self {
-            Part::Single(p) => multipart.singlepart(p),
-            Part::Multi(p) => multipart.multipart(p),
+            Self::Single(p) => multipart.singlepart(p),
+            Self::Multi(p) => multipart.multipart(p),
         }
     }
 }
 
-/// `<timestamp>.<random hex>@<host>.mail`: the timestamp keeps the dev inbox in
-/// order, the random part keeps ids unique across threads and processes.
+/// Unique Message-ID even when two mails render within the same microsecond.
 pub(crate) fn message_id(timestamp_micros: i64, host: &str) -> String {
-    let mut bytes = [0u8; 8];
-    rand::fill(&mut bytes);
-    format!("{timestamp_micros}.{}@{host}.mail", hex::encode(bytes))
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    format!("{timestamp_micros}.{}.nails@{host}.mail", SEQ.fetch_add(1, Ordering::Relaxed))
 }
 
-/// `ActionMailer::MailDeliveryJob` for pre-rendered [`Message`]s (backwards-compatible
-/// with `Mail::deliver_later` and direct `MailDeliveryJob { message }` calls).
+/// Background job that delivers a pre-rendered [`Message`] (`Mail::deliver_later`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MailDeliveryJob {
     pub message: Message,
 }
 
 impl Job for MailDeliveryJob {
-    fn queue(&self) -> &str {
-        "mailers"
-    }
-
     fn perform(&mut self, _ctx: &mut crate::jobs::JobCtx) -> Result<()> {
-        self.message.deliver()
+        let force = self.message.perform_deliveries && self.message.raise_delivery_errors && !delivery::config().perform_deliveries;
+        deliver_message(&mut self.message, force)
     }
 }
 
-/// Helper to build RFC 5322 source from a quick map of fields (used by Action Mailbox
+/// Thin RFC 5322 builder backed directly by [`Message`] (used by Action Mailbox
 /// Conductor and `create_inbound_email_from_mail`).
 #[derive(Clone, Debug, Default)]
 pub struct InboundMailBuilder {
-    pub from: Option<String>,
-    pub to: Vec<String>,
-    pub cc: Vec<String>,
-    pub bcc: Vec<String>,
-    pub reply_to: Option<String>,
-    pub x_original_to: Option<String>,
-    pub in_reply_to: Option<String>,
-    pub subject: Option<String>,
-    pub text: Option<String>,
-    pub html: Option<String>,
-    pub headers: Vec<(String, String)>,
+    msg: Message,
     pub attachments: Vec<Attachment>,
 }
 
@@ -1274,14 +1059,17 @@ impl InboundMailBuilder {
     }
 
     pub fn from(mut self, addr: impl Into<String>) -> Self {
-        self.from = Some(addr.into());
+        let s = addr.into();
+        if !s.trim().is_empty() {
+            self.msg.from = s;
+        }
         self
     }
 
     pub fn to(mut self, addr: impl Into<String>) -> Self {
         let s = addr.into();
         if !s.trim().is_empty() {
-            self.to.push(s);
+            self.msg.to.push(s);
         }
         self
     }
@@ -1289,7 +1077,7 @@ impl InboundMailBuilder {
     pub fn cc(mut self, addr: impl Into<String>) -> Self {
         let s = addr.into();
         if !s.trim().is_empty() {
-            self.cc.push(s);
+            self.msg.cc.push(s);
         }
         self
     }
@@ -1297,43 +1085,49 @@ impl InboundMailBuilder {
     pub fn bcc(mut self, addr: impl Into<String>) -> Self {
         let s = addr.into();
         if !s.trim().is_empty() {
-            self.bcc.push(s);
+            self.msg.bcc.push(s);
         }
         self
     }
 
     pub fn reply_to(mut self, addr: impl Into<String>) -> Self {
-        self.reply_to = Some(addr.into());
+        self.msg.reply_to = Some(addr.into());
         self
     }
 
     pub fn x_original_to(mut self, addr: impl Into<String>) -> Self {
-        self.x_original_to = Some(addr.into());
+        let s = addr.into();
+        if !s.trim().is_empty() {
+            self.msg.headers.push(("X-Original-To".into(), s));
+        }
         self
     }
 
     pub fn in_reply_to(mut self, id: impl Into<String>) -> Self {
-        self.in_reply_to = Some(id.into());
+        let s = id.into();
+        if !s.trim().is_empty() {
+            self.msg.headers.push(("In-Reply-To".into(), s));
+        }
         self
     }
 
     pub fn subject(mut self, subject: impl Into<String>) -> Self {
-        self.subject = Some(subject.into());
+        self.msg.subject = subject.into();
         self
     }
 
     pub fn body(mut self, body: impl Into<String>) -> Self {
-        self.text = Some(body.into());
+        self.msg.text = Some(body.into());
         self
     }
 
     pub fn html_body(mut self, html: impl Into<String>) -> Self {
-        self.html = Some(html.into());
+        self.msg.html = Some(html.into());
         self
     }
 
     pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        self.headers.push((name.into(), value.into()));
+        self.msg.headers.push((name.into(), value.into()));
         self
     }
 
@@ -1349,50 +1143,16 @@ impl InboundMailBuilder {
 
     /// Renders this builder to raw RFC 5322 bytes with `Bcc` preserved in headers.
     pub fn to_rfc822(&self) -> Result<Vec<u8>> {
-        let mut headers = self.headers.clone();
-        if let Some(xot) = &self.x_original_to
-            && !xot.trim().is_empty()
-        {
-            headers.push(("X-Original-To".into(), xot.clone()));
-        }
-        if let Some(irt) = &self.in_reply_to
-            && !irt.trim().is_empty()
-        {
-            headers.push(("In-Reply-To".into(), irt.clone()));
-        }
         let now = jiff::tz::Offset::UTC.to_timestamp(crate::now()).expect("UTC civil time");
-        let text = if self.text.is_none() && self.html.is_none() { Some(String::new()) } else { self.text.clone() };
-        let msg = Message {
-            id: message_id(now.as_microsecond(), "example.com"),
-            mailer: String::new(),
-            from: self.from.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "from@example.com".into()),
-            to: self.to.clone(),
-            cc: self.cc.clone(),
-            bcc: self.bcc.clone(),
-            reply_to: self.reply_to.clone(),
-            subject: self.subject.clone().unwrap_or_default(),
-            html: self.html.clone(),
-            text,
-            date: jiff::fmt::rfc2822::to_string(&now.to_zoned_datetime(jiff::tz::TimeZone::UTC)).expect("RFC 2822 date"),
-            attachments: self.attachments.clone(),
-            headers,
-            ..Default::default()
-        };
+        let mut msg = self.msg.clone();
+        msg.id = message_id(now.as_microsecond(), "example.com");
+        msg.date = jiff::fmt::rfc2822::to_string(&now.to_zoned_datetime(jiff::tz::TimeZone::UTC)).expect("RFC 2822 date");
+        msg.attachments.clone_from(&self.attachments);
+        if msg.text.is_none() && msg.html.is_none() {
+            msg.text = Some(String::new());
+        }
         msg.to_rfc822(true)
     }
-}
-
-/// Computes `now + duration` as a UTC `DateTime`.
-#[allow(dead_code)]
-pub(crate) fn add_duration(base: DateTime, duration: Duration) -> DateTime {
-    let signed = SignedDuration::try_from(duration).unwrap_or_default();
-    base + signed
-}
-
-/// Helper to build a `BTreeMap` of message headers for template context.
-#[allow(dead_code)]
-pub(crate) fn headers_map(headers: &[(String, String)]) -> BTreeMap<String, String> {
-    headers.iter().cloned().collect()
 }
 
 #[cfg(test)]
@@ -1431,7 +1191,6 @@ mod tests {
             .unwrap();
         let eml = String::from_utf8(multi.to_rfc822(false).unwrap()).unwrap();
         assert!(eml.contains("text/plain") && eml.contains("text/html") && eml.contains("text/calendar"), "{eml}");
-        // Default parts_order places text/plain before text/html.
         assert!(eml.find("text/plain").unwrap() < eml.find("text/html").unwrap(), "{eml}");
     }
 }

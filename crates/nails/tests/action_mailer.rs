@@ -12,10 +12,8 @@ use std::time::Duration;
 
 use nails::mailer::{
     DeliveryMethod, DeliveryOptions, FileSettings, Mail, MailError, MailInterceptor, MailObserver, Mailer, MailerConfig, MailerCtx, MailerDefaults,
-    MailerDeliveryJob, MailerPreviews, Message, PreviewInterceptor, add_delivery_method, clear_interceptors, clear_observers, deliver_all_later,
-    preview_with_params, register_interceptor, register_observer, register_preview_interceptor, reset_preview_interceptors, set_delivery_method,
-    set_file_settings, set_perform_deliveries, set_raise_delivery_errors, set_show_previews, unregister_interceptor, unregister_observer,
-    unregister_preview_interceptor,
+    MailerDeliveryJob, MailerPreviews, Message, PreviewInterceptor, configure, deliver_all_later, preview_with_params, register_preview_interceptor,
+    reset_preview_interceptors, unregister_preview_interceptor,
 };
 use nails::prelude::*;
 use nails::testing::{
@@ -56,7 +54,7 @@ impl Mailer for InvitationsMailer {
         "custom_mailers"
     }
 
-    fn around_action(&mut self, ctx: &mut MailerCtx, next: nails::mailer::MailerActionNext<'_, Self>) -> Result<()> {
+    fn around_action(&mut self, ctx: &mut MailerCtx, next: nails::mailer::MailerActionNext<'_, Self>) -> Result<Option<Mail>> {
         push_log("around_action:before");
         let r = next.call(self, ctx);
         push_log("around_action:after");
@@ -128,7 +126,7 @@ impl Mailer for InvitationsMailer {
 }
 
 fn configure_mailer(m: &mut MailerConfig) {
-    m.register::<InvitationsMailer>();
+    m.register_mailer::<InvitationsMailer>();
 }
 
 fn configure_previews(p: &mut MailerPreviews) {
@@ -178,7 +176,7 @@ fn test_parameterized_mailer_callbacks_and_defaults() {
     let _db = setup(application);
 
     take_log();
-    let mut delivery = InvitationsMailer::with(json!({
+    let delivery = InvitationsMailer::with(json!({
         "inviter": "boss@example.com",
         "invitee": "new@example.com"
     }))
@@ -218,7 +216,7 @@ fn test_parameterized_mailer_callbacks_and_defaults() {
     // Halting in before_action skips action, after_action, and delivery.
     take_log();
     assert_no_emails(|| {
-        let mut d = InvitationsMailer::with(json!({ "halt_action": "yes" })).action("invite", vec![]);
+        let d = InvitationsMailer::with(json!({ "halt_action": "yes" })).action("invite", vec![]);
         assert!(d.deliver_now().unwrap().is_none());
     });
     assert_eq!(take_log(), vec!["around_action:before", "before_action:invite", "around_action:after"]);
@@ -226,7 +224,7 @@ fn test_parameterized_mailer_callbacks_and_defaults() {
     // Halting in before_deliver skips delivery and after_deliver.
     take_log();
     assert_no_emails(|| {
-        let mut d = InvitationsMailer::with(json!({ "invitee": "a@b.com", "halt_deliver": "yes" })).action("invite", vec![]);
+        let d = InvitationsMailer::with(json!({ "invitee": "a@b.com", "halt_deliver": "yes" })).action("invite", vec![]);
         let _ = d.deliver_now().unwrap();
     });
     assert_eq!(
@@ -245,13 +243,13 @@ fn test_parameterized_mailer_callbacks_and_defaults() {
     // NullMail (action returns Ok(None)) skips deliver callbacks and sends nothing.
     take_log();
     assert_no_emails(|| {
-        let mut d = InvitationsMailer::action("null_mail", vec![]);
+        let d = InvitationsMailer::action("null_mail", vec![]);
         assert!(d.deliver_now().unwrap().is_none());
     });
     assert_eq!(take_log(), vec!["around_action:before", "before_action:null_mail", "after_action", "around_action:after"]);
 
     // LateAttachmentsProxy rejects attaching after `ctx.mail()`.
-    let mut late = InvitationsMailer::with(json!({ "invitee": "a@b.com", "late_attach": "yes" })).action("invite", vec![]);
+    let late = InvitationsMailer::with(json!({ "invitee": "a@b.com", "late_attach": "yes" })).action("invite", vec![]);
     let err = late.deliver_now().unwrap_err();
     assert!(matches!(err, Error::Mailer(MailError::LateAttachment(_))), "{err:?}");
 }
@@ -262,7 +260,7 @@ fn test_lazy_delivery_and_deliver_later_and_rescue() {
     let _db = setup(application);
 
     // Accessing `.message()` before `.deliver_later()` fails with ALREADY_PROCESSED_MESSAGE.
-    let mut delivery = InvitationsMailer::with(json!({ "invitee": "lazy@example.com" })).action("invite", vec![json!("Lazy")]);
+    let delivery = InvitationsMailer::with(json!({ "invitee": "lazy@example.com" })).action("invite", vec![json!("Lazy")]);
     assert!(delivery.message().unwrap().is_some());
     assert!(delivery.is_processed());
     let err = delivery.deliver_later().unwrap_err();
@@ -338,8 +336,9 @@ fn test_interceptors_observers_and_delivery_flags() {
 
     let _db = setup(application);
     let observed = Arc::new(Mutex::new(Vec::new()));
-    register_interceptor(Arc::new(RewriteInterceptor));
-    register_observer(Arc::new(AuditObserver(observed.clone())));
+    configure(|c| {
+        c.register_interceptor(Arc::new(RewriteInterceptor)).register_observer(Arc::new(AuditObserver(observed.clone())));
+    });
 
     // Interceptor rewrites subject; observer sees delivered message.
     assert_emails(1, || {
@@ -355,19 +354,18 @@ fn test_interceptors_observers_and_delivery_flags() {
     assert_eq!(observed.lock().unwrap().len(), 1);
 
     // deliver_now_bang bypasses perform_deliveries = false!
-    set_perform_deliveries(false);
+    configure(|c| {
+        c.perform_deliveries(false);
+    });
     assert_no_emails(|| {
         Mail::inline_body("skipped").to("ok@example.com").subject("Skipped").deliver_now().unwrap();
     });
     assert_emails(1, || {
         Mail::inline_body("forced").to("ok@example.com").subject("Forced").deliver_now_bang().unwrap();
     });
-    set_perform_deliveries(true);
-
-    unregister_interceptor("rewrite");
-    unregister_observer("audit");
-    clear_interceptors();
-    clear_observers();
+    configure(|c| {
+        c.perform_deliveries(true).unregister_interceptor("rewrite").unregister_observer("audit").clear_interceptors().clear_observers();
+    });
 }
 
 // Rails: ActionMailer::DeliveryMethods#add_delivery_method, raise_delivery_errors, file_settings
@@ -375,7 +373,7 @@ fn test_custom_and_file_delivery_methods(root: &std::path::Path) {
     struct FailingTransport;
     impl DeliveryMethod for FailingTransport {
         fn deliver(&self, _message: &Message) -> Result<()> {
-            Err(Error::Mailer(MailError::DeliveryFailed("upstream 550".into())))
+            Err(Error::Mailer(MailError::Delivery("upstream 550".into())))
         }
     }
 
@@ -389,27 +387,36 @@ fn test_custom_and_file_delivery_methods(root: &std::path::Path) {
 
     let _db = setup(application);
     let recorded = Arc::new(Mutex::new(Vec::new()));
-    add_delivery_method("failing", Arc::new(FailingTransport));
-    add_delivery_method("recording", Arc::new(RecordingTransport(recorded.clone())));
+    configure(|c| {
+        c.add_delivery_method("failing", Arc::new(FailingTransport)).add_delivery_method("recording", Arc::new(RecordingTransport(recorded.clone())));
+    });
 
     // Custom delivery method per mail
     Mail::inline_body("custom").to("a@example.com").subject("Recorded").delivery_method("recording").deliver_now().unwrap();
     assert_eq!(*recorded.lock().unwrap(), vec!["Recorded".to_string()]);
 
     // raise_delivery_errors = false suppresses transport error in deliver_now, but deliver_now_bang still raises!
-    set_raise_delivery_errors(false);
+    configure(|c| {
+        c.raise_delivery_errors(false);
+    });
     Mail::inline_body("err").to("a@example.com").subject("Suppressed").delivery_method("failing").deliver_now().unwrap();
     let err = Mail::inline_body("err").to("a@example.com").subject("Forced").delivery_method("failing").deliver_now_bang().unwrap_err();
-    assert!(matches!(err, Error::Mailer(MailError::DeliveryFailed(_))), "{err:?}");
-    set_raise_delivery_errors(true);
+    assert!(matches!(err, Error::Mailer(MailError::Delivery(_))), "{err:?}");
+    configure(|c| {
+        c.raise_delivery_errors(true);
+    });
 
     // Custom FileSettings location
     let mail_dir = root.join("tmp/custom_mails");
-    set_file_settings(FileSettings { location: Some(mail_dir.clone()) });
+    configure(|c| {
+        c.file_settings(FileSettings { location: mail_dir.clone(), extension: None });
+    });
     Mail::inline_body("on disk").to("a@example.com").subject("Saved").delivery_method("file").deliver_now().unwrap();
     let entries: Vec<_> = std::fs::read_dir(&mail_dir).unwrap().flatten().collect();
     assert_eq!(entries.len(), 1);
-    set_delivery_method(None::<String>);
+    configure(|c| {
+        c.clear_delivery_method();
+    });
 }
 
 // Rails: ActionMailer::Preview, InlinePreviewInterceptor, /rails/mailers & /nails/mailers
@@ -426,7 +433,9 @@ fn test_previews_and_downloads_and_helpers() {
     }
 
     let mut t = IntegrationTest::new(application);
-    set_show_previews(Some(true));
+    configure(|c| {
+        c.show_previews(true);
+    });
     register_preview_interceptor(Arc::new(TagPreviewInterceptor));
 
     let p = preview_with_params("invitations_mailer/invite", &Params::from_pairs(&[("project", "Alpha")])).unwrap();
@@ -457,7 +466,9 @@ fn test_previews_and_downloads_and_helpers() {
 
     unregister_preview_interceptor("tag_preview");
     reset_preview_interceptors();
-    set_show_previews(None);
+    configure(|c| {
+        c.show_previews = None;
+    });
 
     // Verify MailerDeliveryJob wire name
     assert_eq!(MailerDeliveryJob::name(), "MailerDeliveryJob");

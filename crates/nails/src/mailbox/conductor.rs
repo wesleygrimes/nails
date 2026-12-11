@@ -6,7 +6,8 @@
 use crate::controller::{Request, Response};
 use crate::error::Result;
 use crate::mailbox::inbound_email::InboundEmail;
-use crate::mailbox::ingresses::parse_multipart_form;
+use crate::mailer::previews::dev_page;
+use crate::mailer::rfc5322::parse_multipart_form;
 use crate::mailer::{Attachment, InboundMailBuilder};
 use crate::params::Params;
 use crate::view::h;
@@ -66,14 +67,7 @@ pub(crate) fn handle_conductor(env: &str, request: &Request, params: &Params, bo
 }
 
 fn layout(title: &str, status: u16, body: String) -> Response {
-    let style = "body{font-family:system-ui,sans-serif;margin:0;color:#261b23}header{background:#c52f24;color:#fff;padding:1rem 2rem}h1{margin:0;font-size:1.4rem}main{padding:1rem 2rem}table{border-collapse:collapse;width:100%;margin-top:1rem}td,th{padding:.4rem .6rem;border-bottom:1px solid #eee;text-align:left}a{color:#c52f24}pre{background:#f6f6f6;padding:1rem;white-space:pre-wrap}label{font-weight:600;display:block;margin-top:.6rem}input[type=text],textarea{width:min(40rem,100%);padding:.4rem;font-family:inherit}button,input[type=submit]{margin-top:.8rem;padding:.4rem .9rem;cursor:pointer}ul.actions{display:flex;gap:.5rem;list-style:none;padding:0}";
-    Response::html(
-        status,
-        format!(
-            "<!DOCTYPE html><html><head><title>Rails Conductor: {0}</title><style>{style}</style></head><body><header><h1>Rails Conductor: {0}</h1></header><main>{body}</main></body></html>",
-            h(title)
-        ),
-    )
+    dev_page(status, &format!("Rails Conductor: {title}"), body)
 }
 
 fn index(prefix: &str) -> Result<Response> {
@@ -126,8 +120,8 @@ fn create(prefix: &str, request: &Request, params: &Params, body: &[u8]) -> Resu
     if ct.to_ascii_lowercase().starts_with("multipart/form-data") {
         for field in parse_multipart_form(ct, body) {
             if let Some(filename) = field.filename {
-                if !filename.is_empty() && !field.data.is_empty() {
-                    let mut att = Attachment::new(filename, field.data, false);
+                if !filename.is_empty() && !field.body.is_empty() {
+                    let mut att = Attachment::new(filename, field.body, false);
                     if let Some(fct) = field.content_type {
                         att = att.with_content_type(fct);
                     }
@@ -135,8 +129,8 @@ fn create(prefix: &str, request: &Request, params: &Params, body: &[u8]) -> Resu
                 }
                 continue;
             }
-            let val = String::from_utf8_lossy(&field.data).into_owned();
-            apply_mail_field(&mut builder, &field.name, val);
+            let val = String::from_utf8_lossy(&field.body).into_owned();
+            builder = apply_mail_field(builder, &field.name, val);
         }
     } else {
         for (name, key) in [
@@ -150,7 +144,7 @@ fn create(prefix: &str, request: &Request, params: &Params, body: &[u8]) -> Resu
             ("mail[body]", "body"),
         ] {
             if let Some(v) = params.get(name).or_else(|| params.get(key)) {
-                apply_mail_field(&mut builder, name, v.to_string());
+                builder = apply_mail_field(builder, name, v.to_string());
             }
         }
     }
@@ -163,33 +157,34 @@ fn create(prefix: &str, request: &Request, params: &Params, body: &[u8]) -> Resu
     }
 }
 
-fn apply_mail_field(builder: &mut InboundMailBuilder, field_name: &str, value: String) {
+fn apply_mail_field(mut builder: InboundMailBuilder, field_name: &str, value: String) -> InboundMailBuilder {
     if value.is_empty() {
-        return;
+        return builder;
     }
     match field_name {
-        "mail[from]" | "from" => builder.from = Some(value),
+        "mail[from]" | "from" => builder = builder.from(value),
         "mail[to]" | "to" => {
             for addr in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                builder.to.push(addr.to_string());
+                builder = builder.to(addr);
             }
         }
         "mail[cc]" | "cc" => {
             for addr in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                builder.cc.push(addr.to_string());
+                builder = builder.cc(addr);
             }
         }
         "mail[bcc]" | "bcc" => {
             for addr in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                builder.bcc.push(addr.to_string());
+                builder = builder.bcc(addr);
             }
         }
-        "mail[x_original_to]" | "x_original_to" => builder.x_original_to = Some(value),
-        "mail[in_reply_to]" | "in_reply_to" => builder.in_reply_to = Some(value),
-        "mail[subject]" | "subject" => builder.subject = Some(value),
-        "mail[body]" | "body" => builder.text = Some(value),
+        "mail[x_original_to]" | "x_original_to" => builder = builder.x_original_to(value),
+        "mail[in_reply_to]" | "in_reply_to" => builder = builder.in_reply_to(value),
+        "mail[subject]" | "subject" => builder = builder.subject(value),
+        "mail[body]" | "body" => builder = builder.body(value),
         _ => {}
     }
+    builder
 }
 
 fn new_source_form(prefix: &str) -> Response {
@@ -295,8 +290,8 @@ mod tests {
         assert_eq!(created_resp.status, 302);
         let email = InboundEmail::last().unwrap().unwrap();
         let parsed = email.mail().unwrap();
-        assert_eq!(parsed.subject().as_deref(), Some("Conductor Form"));
-        assert!(parsed.recipients().contains(&"audit@example.com".to_string()));
+        assert_eq!(parsed.subject(), Some("Conductor Form"));
+        assert!(parsed.recipients().contains(&"audit@example.com"));
         assert_eq!(parsed.attachments().len(), 1);
         assert_eq!(parsed.attachments()[0].body, b"file-bytes");
 

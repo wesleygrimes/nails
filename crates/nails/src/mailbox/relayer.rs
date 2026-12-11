@@ -1,12 +1,12 @@
 //! `ActionMailbox::Relayer` and Exim / Postfix / Qmail CLI ingress tasks.
 
+use std::io::{self, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 
 /// Result of relaying an email to an Action Mailbox Relay ingress (`ActionMailbox::Relayer::Result`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,35 +83,18 @@ impl Relayer {
     /// Relays `source` synchronously to the configured URL, mapping HTTP and transport
     /// outcomes to Rails' SMTP enhanced status codes (`2.0.0`, `4.7.0`, `4.4.2`, `4.0.0`).
     pub fn relay(&self, source: impl AsRef<[u8]>) -> RelayerResult {
-        let source = source.as_ref().to_vec();
-        let relayer = self.clone();
-        let run = move || {
-            let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
-                return RelayerResult::new("4.0.0", "Error relaying to ingress: failed to build async runtime");
-            };
-            rt.block_on(relayer.post(&source))
-        };
-        // If already inside a Tokio runtime (e.g. async test), run on a dedicated OS thread.
-        if tokio::runtime::Handle::try_current().is_ok() {
-            std::thread::spawn(run).join().unwrap_or_else(|_| RelayerResult::new("4.0.0", "Error relaying to ingress: worker thread panicked"))
-        } else {
-            run()
-        }
-    }
-
-    async fn post(&self, source: &[u8]) -> RelayerResult {
-        let parsed = match parse_url(&self.url) {
+        let source = source.as_ref();
+        let (https, host, port, path_and_query) = match parse_url(&self.url) {
             Ok(p) => p,
             Err(e) => return RelayerResult::new("4.0.0", format!("Error relaying to ingress: {e}")),
         };
         let auth = B64.encode(format!("{}:{}", self.username, self.password));
-        let host_header = match (parsed.https, parsed.port) {
-            (false, 80) | (true, 443) => parsed.host.clone(),
-            _ => format!("{}:{}", parsed.host, parsed.port),
+        let host_header = match (https, port) {
+            (false, 80) | (true, 443) => host.clone(),
+            _ => format!("{host}:{port}"),
         };
         let mut req = format!(
-            "POST {} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: {}\r\nUser-Agent: {}\r\nAuthorization: Basic {auth}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            parsed.path_and_query,
+            "POST {path_and_query} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: {}\r\nUser-Agent: {}\r\nAuthorization: Basic {auth}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             Self::CONTENT_TYPE,
             Self::user_agent(),
             source.len()
@@ -119,115 +102,87 @@ impl Relayer {
         .into_bytes();
         req.extend_from_slice(source);
 
-        let addr = format!("{}:{}", parsed.host, parsed.port);
-        let stream = match tokio::time::timeout(self.open_timeout, TcpStream::connect(&addr)).await {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => return RelayerResult::new("4.4.2", format!("Network error relaying to ingress: {e}")),
-            Err(_) => return RelayerResult::new("4.4.2", "Timed out relaying to ingress"),
+        let Ok(mut addrs) = (host.as_str(), port).to_socket_addrs() else {
+            return RelayerResult::new("4.4.2", format!("Network error relaying to ingress: failed to resolve {host}:{port}"));
         };
+        let Some(sock_addr) = addrs.next() else {
+            return RelayerResult::new("4.4.2", format!("Network error relaying to ingress: no address for {host}:{port}"));
+        };
+        let mut stream = match TcpStream::connect_timeout(&sock_addr, self.open_timeout) {
+            Ok(s) => s,
+            Err(e) => return io_err(e),
+        };
+        let _ = stream.set_read_timeout(Some(self.read_timeout));
+        let _ = stream.set_write_timeout(Some(self.read_timeout));
 
-        let response_bytes = if parsed.https {
-            match send_https(stream, &parsed.host, &req, self.open_timeout, self.read_timeout).await {
-                Ok(b) => b,
-                Err(res) => return res,
-            }
+        let response = if https {
+            let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            let Ok(builder) = rustls::ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions() else {
+                return RelayerResult::new("4.0.0", "Error relaying to ingress: TLS initialization failed");
+            };
+            let config = Arc::new(builder.with_root_certificates(roots).with_no_client_auth());
+            let Ok(server_name) = rustls::pki_types::ServerName::try_from(host.clone()) else {
+                return RelayerResult::new("4.0.0", format!("Error relaying to ingress: invalid TLS host {host:?}"));
+            };
+            let Ok(conn) = rustls::ClientConnection::new(config, server_name) else {
+                return RelayerResult::new("4.0.0", "Error relaying to ingress: TLS initialization failed");
+            };
+            exchange(&mut rustls::StreamOwned::new(conn, stream), &req)
         } else {
-            match send_plain(stream, &req, self.read_timeout).await {
-                Ok(b) => b,
-                Err(res) => return res,
-            }
+            exchange(&mut stream, &req)
         };
 
-        let Some(code) = parse_http_status(&response_bytes) else {
-            return RelayerResult::new("4.0.0", "Error relaying to ingress: invalid HTTP response");
+        let bytes = match response {
+            Ok(b) => b,
+            Err(e) => return io_err(e),
         };
+        let line_end = bytes.windows(2).position(|w| w == b"\r\n").unwrap_or(bytes.len());
+        let code = std::str::from_utf8(&bytes[..line_end]).ok().and_then(|l| l.split_whitespace().nth(1)).and_then(|s| s.parse::<u16>().ok());
         match code {
-            200..=299 => RelayerResult::new("2.0.0", "Successfully relayed message to ingress"),
-            401 => RelayerResult::new("4.7.0", "Invalid credentials for ingress"),
-            other => RelayerResult::new("4.0.0", format!("HTTP {other}")),
+            Some(200..=299) => RelayerResult::new("2.0.0", "Successfully relayed message to ingress"),
+            Some(401) => RelayerResult::new("4.7.0", "Invalid credentials for ingress"),
+            Some(other) => RelayerResult::new("4.0.0", format!("HTTP {other}")),
+            None => RelayerResult::new("4.0.0", "Error relaying to ingress: invalid HTTP response"),
         }
     }
 }
 
-async fn send_plain(mut stream: TcpStream, req: &[u8], read_timeout: Duration) -> std::result::Result<Vec<u8>, RelayerResult> {
-    if let Err(e) = stream.write_all(req).await {
-        return Err(RelayerResult::new("4.4.2", format!("Network error relaying to ingress: {e}")));
-    }
+fn exchange(stream: &mut (impl Read + Write), req: &[u8]) -> io::Result<Vec<u8>> {
+    stream.write_all(req)?;
     let mut buf = Vec::new();
-    match tokio::time::timeout(read_timeout, stream.read_to_end(&mut buf)).await {
-        Ok(Ok(_)) => Ok(buf),
-        Ok(Err(e)) => Err(RelayerResult::new("4.4.2", format!("Network error relaying to ingress: {e}"))),
-        Err(_) => Err(RelayerResult::new("4.4.2", "Timed out relaying to ingress")),
-    }
+    stream.read_to_end(&mut buf)?;
+    Ok(buf)
 }
 
-async fn send_https(stream: TcpStream, host: &str, req: &[u8], open_timeout: Duration, read_timeout: Duration) -> std::result::Result<Vec<u8>, RelayerResult> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
-    let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
-        .map_err(|e| RelayerResult::new("4.0.0", format!("Error relaying to ingress: invalid TLS host {host:?}: {e}")))?;
-
-    let mut tls = match tokio::time::timeout(open_timeout, connector.connect(server_name, stream)).await {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => return Err(RelayerResult::new("4.4.2", format!("Network error relaying to ingress: {e}"))),
-        Err(_) => return Err(RelayerResult::new("4.4.2", "Timed out relaying to ingress")),
-    };
-    if let Err(e) = tls.write_all(req).await {
-        return Err(RelayerResult::new("4.4.2", format!("Network error relaying to ingress: {e}")));
-    }
-    let mut buf = Vec::new();
-    match tokio::time::timeout(read_timeout, tls.read_to_end(&mut buf)).await {
-        Ok(Ok(_)) => Ok(buf),
-        Ok(Err(e)) => Err(RelayerResult::new("4.4.2", format!("Network error relaying to ingress: {e}"))),
-        Err(_) => Err(RelayerResult::new("4.4.2", "Timed out relaying to ingress")),
-    }
-}
-
-struct ParsedUrl {
-    https: bool,
-    host: String,
-    port: u16,
-    path_and_query: String,
-}
-
-fn parse_url(url: &str) -> std::result::Result<ParsedUrl, String> {
-    let (https, rest) = if let Some(r) = url.strip_prefix("https://") {
-        (true, r)
-    } else if let Some(r) = url.strip_prefix("http://") {
-        (false, r)
+fn io_err(e: io::Error) -> RelayerResult {
+    if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) {
+        RelayerResult::new("4.4.2", "Timed out relaying to ingress")
     } else {
-        return Err(format!("unsupported URL scheme in {url:?}"));
-    };
-    let (authority, path_and_query) = match rest.find('/') {
-        Some(i) => (&rest[..i], rest[i..].to_string()),
-        None => (rest, "/".to_string()),
-    };
+        RelayerResult::new("4.4.2", format!("Network error relaying to ingress: {e}"))
+    }
+}
+
+fn parse_url(url: &str) -> std::result::Result<(bool, String, u16, String), String> {
+    let (https, rest) = url
+        .strip_prefix("https://")
+        .map(|r| (true, r))
+        .or_else(|| url.strip_prefix("http://").map(|r| (false, r)))
+        .ok_or_else(|| format!("unsupported URL scheme in {url:?}"))?;
+    let (authority, path_and_query) = rest.find('/').map_or((rest, "/".to_string()), |i| (&rest[..i], rest[i..].to_string()));
     if authority.is_empty() {
         return Err(format!("missing host in {url:?}"));
     }
     let default_port = if https { 443 } else { 80 };
-    let (host, port) = if let Some(bracket_end) = authority.rfind(']') {
-        let host = authority[..=bracket_end].trim_matches(['[', ']']).to_string();
-        let port =
-            authority[bracket_end + 1..].strip_prefix(':').map_or(Ok(default_port), |p| p.parse::<u16>().map_err(|_| format!("invalid port in {url:?}")))?;
-        (host, port)
+    let (host, port) = if let Some(end) = authority.rfind(']') {
+        let port = authority[end + 1..].strip_prefix(':').map_or(Ok(default_port), |p| p.parse().map_err(|_| format!("invalid port in {url:?}")))?;
+        (authority[..=end].trim_matches(['[', ']']).to_string(), port)
     } else if let Some((h, p)) = authority.rsplit_once(':') {
-        let port = p.parse::<u16>().map_err(|_| format!("invalid port in {url:?}"))?;
-        (h.to_string(), port)
+        (h.to_string(), p.parse().map_err(|_| format!("invalid port in {url:?}"))?)
     } else {
         (authority.to_string(), default_port)
     };
-    Ok(ParsedUrl { https, host, port, path_and_query })
-}
-
-fn parse_http_status(bytes: &[u8]) -> Option<u16> {
-    let first_line_end = bytes.windows(2).position(|w| w == b"\r\n").unwrap_or(bytes.len());
-    let line = std::str::from_utf8(&bytes[..first_line_end]).ok()?;
-    let mut parts = line.split_whitespace();
-    let _version = parts.next()?;
-    parts.next()?.parse().ok()
+    Ok((https, host, port, path_and_query))
 }
 
 /// Runs `action_mailbox:ingress:exim|postfix|qmail` matching `actionmailbox/lib/tasks/ingress.rake`.
@@ -235,44 +190,37 @@ fn parse_http_status(bytes: &[u8]) -> Option<u16> {
 pub fn run_ingress_command(subcommand: &str, url: Option<&str>, password: Option<&str>, source: &[u8]) -> (String, i32) {
     let url = url.map(str::trim).filter(|s| !s.is_empty());
     let password = password.map(str::trim).filter(|s| !s.is_empty());
-
+    let Some((url, password)) = url.zip(password) else {
+        return match subcommand {
+            "action_mailbox:ingress:exim" => ("URL and INGRESS_PASSWORD are required".into(), 64),
+            "action_mailbox:ingress:postfix" => ("4.3.5 URL and INGRESS_PASSWORD are required".into(), 1),
+            "action_mailbox:ingress:qmail" => ("URL and INGRESS_PASSWORD are required".into(), 111),
+            other => (format!("Unknown Action Mailbox ingress task {other:?}"), 1),
+        };
+    };
+    let result = Relayer::new(url, password).relay(source);
     match subcommand {
-        "action_mailbox:ingress:exim" => {
-            let (Some(url), Some(password)) = (url, password) else {
-                return ("URL and INGRESS_PASSWORD are required".into(), 64); // EX_USAGE
-            };
-            let result = Relayer::new(url, password).relay(source);
-            let code = if result.is_success() {
+        "action_mailbox:ingress:exim" => (
+            result.message.clone(),
+            if result.is_success() {
                 0
             } else if result.is_transient_failure() {
-                75 // EX_TEMPFAIL
+                75
             } else {
-                69 // EX_UNAVAILABLE
-            };
-            (result.message, code)
-        }
-        "action_mailbox:ingress:postfix" => {
-            let (Some(url), Some(password)) = (url, password) else {
-                return ("4.3.5 URL and INGRESS_PASSWORD are required".into(), 1);
-            };
-            let result = Relayer::new(url, password).relay(source);
-            let code = i32::from(!result.is_success());
-            (format!("{} {}", result.status_code, result.message), code)
-        }
-        "action_mailbox:ingress:qmail" => {
-            let (Some(url), Some(password)) = (url, password) else {
-                return ("URL and INGRESS_PASSWORD are required".into(), 111);
-            };
-            let result = Relayer::new(url, password).relay(source);
-            let code = if result.is_success() {
+                69
+            },
+        ),
+        "action_mailbox:ingress:postfix" => (format!("{} {}", result.status_code, result.message), i32::from(!result.is_success())),
+        "action_mailbox:ingress:qmail" => (
+            result.message.clone(),
+            if result.is_success() {
                 0
             } else if result.is_transient_failure() {
                 111
             } else {
                 100
-            };
-            (result.message, code)
-        }
+            },
+        ),
         other => (format!("Unknown Action Mailbox ingress task {other:?}"), 1),
     }
 }

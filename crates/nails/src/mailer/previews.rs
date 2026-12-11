@@ -10,7 +10,7 @@ use regex::Regex;
 use crate::controller::Response;
 use crate::error::{Error, Result};
 use crate::mailer::base::MessageDelivery;
-use crate::mailer::delivery::show_previews;
+use crate::mailer::delivery;
 use crate::mailer::message::Message;
 use crate::params::Params;
 use crate::view::h;
@@ -117,8 +117,8 @@ impl MailerPreviews {
         self.0.push((
             name.to_string(),
             Arc::new(move |params| {
-                let mut delivery = f(params)?;
-                delivery.message()?.cloned().ok_or_else(|| Error::Other("Mailer preview produced no message".into()))
+                let delivery = f(params)?;
+                delivery.message()?.ok_or_else(|| Error::Other("Mailer preview produced no message".into()))
             }),
         ));
     }
@@ -155,8 +155,8 @@ pub fn preview_with_params(name: &str, params: &Params) -> Result<Message> {
     Ok(msg)
 }
 
-fn page(status: u16, title: &str, body: String) -> Response {
-    let style = "body{font-family:system-ui,sans-serif;margin:0;color:#261b23}header{background:#c52f24;color:#fff;padding:1rem 2rem}h1{margin:0;font-size:1.4rem}main{padding:1rem 2rem}table{border-collapse:collapse;width:100%}td,th{padding:.4rem .6rem;border-bottom:1px solid #eee;text-align:left}a{color:#c52f24}iframe{width:100%;height:60vh;border:1px solid #ddd}pre{background:#f6f6f6;padding:1rem;white-space:pre-wrap}dl{display:grid;grid-template-columns:max-content 1fr;gap:.2rem 1rem}dt{font-weight:600}";
+pub(crate) fn dev_page(status: u16, title: &str, body: String) -> Response {
+    let style = "body{font-family:system-ui,sans-serif;margin:0;color:#261b23}header{background:#c52f24;color:#fff;padding:1rem 2rem}h1{margin:0;font-size:1.4rem}main{padding:1rem 2rem}table{border-collapse:collapse;width:100%;margin-top:1rem}td,th{padding:.4rem .6rem;border-bottom:1px solid #eee;text-align:left}a{color:#c52f24}iframe{width:100%;height:60vh;border:1px solid #ddd}pre{background:#f6f6f6;padding:1rem;white-space:pre-wrap}dl{display:grid;grid-template-columns:max-content 1fr;gap:.2rem 1rem}dt{font-weight:600}label{font-weight:600;display:block;margin-top:.6rem}input[type=text],textarea{width:min(40rem,100%);padding:.4rem;font-family:inherit}button,input[type=submit]{margin-top:.8rem;padding:.4rem .9rem;cursor:pointer}ul.actions{display:flex;gap:.5rem;list-style:none;padding:0}";
     Response::html(
         status,
         format!(
@@ -164,6 +164,10 @@ fn page(status: u16, title: &str, body: String) -> Response {
             h(title)
         ),
     )
+}
+
+fn page(status: u16, title: &str, body: String) -> Response {
+    dev_page(status, title, body)
 }
 
 /// Headers, attachments and both parts (with inline images already transformed by
@@ -216,7 +220,7 @@ fn show(back: &str, download_prefix: Option<&str>, m: &Message) -> String {
 /// - `/<prefix>/mailers/<mailer>/<action>`: renders one preview (`?part=text/html|text/plain`)
 /// - `/<prefix>/mailers/download/<mailer>/<action>`: downloads raw `.eml` (or `?filename=...` attachment)
 pub(crate) fn previews_page(path: &str, params: &Params) -> Option<Response> {
-    if !show_previews() {
+    if !delivery::config().resolved_show_previews() {
         return None;
     }
     let (prefix, rest) = if let Some(r) = path.strip_prefix("/nails/mailers") {

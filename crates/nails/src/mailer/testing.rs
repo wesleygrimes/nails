@@ -163,6 +163,6 @@ pub fn assert_no_part_last(content_type: &str) {
 /// `ActionMailer::TestCase#read_fixture(action)`: reads `test/fixtures/<mailer_name>/<action>`.
 pub fn read_fixture<M: Mailer>(action: &str) -> crate::Result<String> {
     let root = crate::app::current().map_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")), |a| a.root.clone());
-    let path = root.join("test/fixtures").join(M::mailer_name()).join(action);
+    let path = root.join("test/fixtures").join(M::mailer_path()).join(action);
     Ok(std::fs::read_to_string(path)?)
 }
