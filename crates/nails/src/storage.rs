@@ -40,10 +40,6 @@ pub enum StorageError {
     InvalidSignature(String),
     /// `ActiveStorage::Preview::UnprocessedError`
     Unprocessed(String),
-    /// `ActiveStorage::Transformers::ImageProcessingTransformer::UnsupportedImageProcessingMethod`
-    UnsupportedImageProcessingMethod(String),
-    /// `ActiveStorage::Transformers::ImageProcessingTransformer::UnsupportedImageProcessingArgument`
-    UnsupportedImageProcessingArgument(String),
     /// Invalid or missing storage configuration (`config/storage.yml`).
     Configuration(String),
 }
@@ -52,12 +48,7 @@ impl StorageError {
     pub fn status(&self) -> u16 {
         match self {
             StorageError::FileNotFound(_) | StorageError::InvalidKey(_) | StorageError::InvalidSignature(_) => 404,
-            StorageError::Integrity(_)
-            | StorageError::Invariable(_)
-            | StorageError::Unpreviewable(_)
-            | StorageError::Unrepresentable(_)
-            | StorageError::UnsupportedImageProcessingMethod(_)
-            | StorageError::UnsupportedImageProcessingArgument(_) => 422,
+            StorageError::Integrity(_) | StorageError::Invariable(_) | StorageError::Unpreviewable(_) | StorageError::Unrepresentable(_) => 422,
             StorageError::Error(_) | StorageError::Preview(_) | StorageError::Unprocessed(_) | StorageError::Configuration(_) => 500,
         }
     }
@@ -74,10 +65,6 @@ impl StorageError {
             StorageError::InvalidKey(_) => "ActiveStorage::InvalidKeyError",
             StorageError::InvalidSignature(_) => "ActiveSupport::MessageVerifier::InvalidSignature",
             StorageError::Unprocessed(_) => "ActiveStorage::Preview::UnprocessedError",
-            StorageError::UnsupportedImageProcessingMethod(_) => "ActiveStorage::Transformers::ImageProcessingTransformer::UnsupportedImageProcessingMethod",
-            StorageError::UnsupportedImageProcessingArgument(_) => {
-                "ActiveStorage::Transformers::ImageProcessingTransformer::UnsupportedImageProcessingArgument"
-            }
         }
     }
 }
@@ -95,8 +82,6 @@ impl fmt::Display for StorageError {
             | StorageError::InvalidKey(m)
             | StorageError::InvalidSignature(m)
             | StorageError::Unprocessed(m)
-            | StorageError::UnsupportedImageProcessingMethod(m)
-            | StorageError::UnsupportedImageProcessingArgument(m)
             | StorageError::Configuration(m) => f.write_str(m),
         }
     }

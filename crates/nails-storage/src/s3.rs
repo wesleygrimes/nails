@@ -14,10 +14,10 @@ use serde_json::Value as Json;
 use sha2::{Digest, Sha256};
 use url::Url;
 
-use super::http_client;
-use super::{DirectUploadOptions, Service, ServiceMetadata, UploadOptions, UrlOptions, content_disposition_with};
-use crate::checksum::{self, DEFAULT_CHUNK_SIZE, DigestType};
-use crate::log;
+use crate::http as http_client;
+use crate::media::{self as checksum, DEFAULT_CHUNK_SIZE, DigestType};
+use crate::service::{DirectUploadOptions, Service, ServiceMetadata, UploadOptions, UrlOptions, content_disposition_with};
+use crate::verifier as log;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -522,15 +522,7 @@ impl Service for S3Service {
     }
 
     fn compute_checksum(&self, bytes: &[u8]) -> String {
-        checksum::format_s3_checksum(bytes, self.cfg.default_digest_type)
-    }
-
-    fn compute_file_checksum(&self, path: &std::path::Path) -> Result<String> {
-        let digest = checksum::compute_file(path, self.cfg.default_digest_type)?;
-        match self.cfg.default_digest_type {
-            DigestType::Md5 => Ok(digest),
-            DigestType::Sha256 => Ok(format!("sha256:{digest}")),
-        }
+        checksum::compute_checksum(bytes, self.cfg.default_digest_type)
     }
 }
 

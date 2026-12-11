@@ -139,7 +139,7 @@ fn direct_upload_filters_protected_metadata_and_compose_merges_blobs() {
     meta.insert("custom".into(), serde_json::json!({ "author": "alice" }));
 
     let blob = Blob::create_before_direct_upload(
-        DirectUploadBlobOptions::new("notes.txt", 5, nails_storage::checksum::md5_base64(b"hello")).content_type("text/plain").metadata(meta),
+        DirectUploadBlobOptions::new("notes.txt", 5, nails_storage::media::md5_base64(b"hello")).content_type("text/plain").metadata(meta),
     )
     .unwrap();
     assert!(!blob.is_identified(), "protected metadata keys must be stripped");

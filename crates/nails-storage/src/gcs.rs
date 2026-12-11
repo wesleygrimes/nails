@@ -16,10 +16,10 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
-use super::http_client;
-use super::{DirectUploadOptions, Service, ServiceMetadata, UploadOptions, UrlOptions, content_disposition_with};
-use crate::checksum::DEFAULT_CHUNK_SIZE;
-use crate::log;
+use crate::http as http_client;
+use crate::media::DEFAULT_CHUNK_SIZE;
+use crate::service::{DirectUploadOptions, Service, ServiceMetadata, UploadOptions, UrlOptions, content_disposition_with};
+use crate::verifier as log;
 
 const GCS_SCOPE: &str = "https://www.googleapis.com/auth/devstorage.full_control";
 const DEFAULT_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";

@@ -1,5 +1,4 @@
 use std::io::Cursor;
-use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use nails::Application;
@@ -7,11 +6,9 @@ use nails::migration::Migration;
 use nails::prelude::*;
 use nails::storage::StorageError;
 use nails::testing::{perform_enqueued_jobs, setup};
-use nails_storage::analyzer::{Analyzer, ImageAnalyzer};
 use nails_storage::prelude::*;
-use nails_storage::previewer::Previewer;
-use nails_storage::transformers::ImageMagickTransformer;
-use nails_storage::{AttachableInput, BlobVariant, CreateBlobOptions, ProcessMode, StorageConfig, Transformations, VariantProcessor, VariantRecord, configure};
+use nails_storage::processing::{Analyzer, ImageAnalyzer, Previewer};
+use nails_storage::{AttachableInput, CreateBlobOptions, ProcessMode, StorageConfig, Transformations, VariantProcessor, VariantRecord, configure};
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -152,7 +149,6 @@ fn pure_rust_image_transformer_variants_tracked_and_untracked() {
 
     // resize_to_limit preserves aspect ratio (200x100 -> 100x50)
     let v1 = blob.variant(Transformations::new().resize_to_limit(100, 100)).unwrap().processed().unwrap();
-    assert!(matches!(v1, BlobVariant::Tracked(_)));
     let v1_bytes = v1.download().unwrap();
     let img1 = image::load_from_memory(&v1_bytes).unwrap();
     assert_eq!((img1.width(), img1.height()), (100, 50));
@@ -180,14 +176,6 @@ fn pure_rust_image_transformer_variants_tracked_and_untracked() {
     let v5 = blob.variant(Transformations::new().crop(10, 10, 40, 30)).unwrap().processed().unwrap();
     let img5 = image::load_from_memory(&v5.download().unwrap()).unwrap();
     assert_eq!((img5.width(), img5.height()), (40, 30));
-
-    // Untracked variant mode (`track_variants = false`)
-    configure(|c| c.track_variants = false);
-    let untracked = blob.variant(Transformations::new().resize_to_limit(40, 40)).unwrap().processed().unwrap();
-    assert!(matches!(untracked, BlobVariant::Untracked(_)));
-    let img_u = image::load_from_memory(&untracked.download().unwrap()).unwrap();
-    assert_eq!((img_u.width(), img_u.height()), (40, 20));
-    configure(|c| c.track_variants = true);
 
     // NullTransformer (`variant_processor = Disabled`) passes original bytes through
     configure(|c| c.variant_processor = VariantProcessor::Disabled);
@@ -260,10 +248,4 @@ fn preview_pipeline_handles_unprocessed_error_and_transforms_preview_image() {
     let bytes = processed.download().unwrap();
     let img = image::load_from_memory(&bytes).unwrap();
     assert_eq!((img.width(), img.height()), (20, 10));
-
-    // Also verify ImageMagickTransformer rejects unsafe methods cleanly
-    let bad = ImageMagickTransformer::new(Transformations::new().with("system", serde_json::json!("rm -rf /")))
-        .build_args(Path::new("a.png"), Path::new("b.png"))
-        .unwrap_err();
-    assert!(matches!(bad, Error::Storage(StorageError::UnsupportedImageProcessingMethod(_))));
 }

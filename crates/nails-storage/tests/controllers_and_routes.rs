@@ -213,7 +213,7 @@ fn representations_redirect_and_proxy_controllers_transform_on_demand() {
 fn direct_upload_end_to_end_and_integrity_checks() {
     let mut t = IntegrationTest::new(application);
     let body = b"direct upload payload!".to_vec();
-    let checksum = nails_storage::checksum::md5_base64(&body);
+    let checksum = nails_storage::media::md5_base64(&body);
 
     // 1. POST /rails/active_storage/direct_uploads
     t.post_json(

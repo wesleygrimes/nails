@@ -5,7 +5,7 @@ use std::time::Duration;
 use nails::Application;
 use nails::Disposition;
 use nails::testing::{perform_enqueued_jobs, setup};
-use nails_storage::checksum::{DigestType, md5_base64};
+use nails_storage::media::{DigestType, md5_base64};
 use nails_storage::{DirectUploadOptions, Filename, Service, StorageConfig, UploadOptions, UrlOptions, fetch_service};
 
 fn mirror_dirs() -> &'static tempfile::TempDir {

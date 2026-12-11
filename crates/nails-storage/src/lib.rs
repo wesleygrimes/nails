@@ -1,42 +1,39 @@
-//! Active Storage for [Nails](https://github.com/wesleygrimes/nails):
-//! model attachments (`#[has_one_attached]` and `#[has_many_attached]`),
-//! `Disk`, `Mirror`, `S3`, and `GCS` services, pure-Rust `image` / `ImageMagick`
-//! / libvips variants, analyzers, previewers, direct uploads, and streaming
-//! controllers.
+//! Active Storage for Nails: model attachments (`#[has_one_attached]` / `#[has_many_attached]`),
+//! `Disk`, `Mirror`, `S3`, and `GCS` services, pure-Rust `image` variants and analysis,
+//! pluggable `Previewer` / `Analyzer` / `Transformer` traits, streaming/redirect controllers,
+//! direct uploads, and background jobs.
 //!
 //! Install in `src/lib.rs`:
 //! ```ignore
-//! Application::new("blog")
+//! nails::Application::new("blog")
 //!     .storage(nails_storage::install)
-//!     .routes(routes::draw)
-//!     .migrations(migrations::all())
 //! ```
 
 extern crate self as nails_storage;
 
-pub mod analyzer;
 pub mod attached;
-pub mod checksum;
+pub mod attachment;
+pub mod blob;
 pub mod config;
 pub mod controllers;
-pub mod current;
-pub mod filename;
-pub mod fixture_set;
+pub mod disk;
+#[cfg(feature = "gcs")]
+pub mod gcs;
+#[cfg(any(feature = "s3", feature = "gcs"))]
+pub mod http;
 pub mod jobs;
-pub mod js;
-pub mod log;
-pub mod mime;
-pub mod models;
-pub mod previewer;
+pub mod media;
+pub mod mirror;
+pub mod processing;
 pub mod routes;
+#[cfg(feature = "s3")]
+pub mod s3;
 pub mod schema;
 pub mod service;
-pub mod streaming;
-pub mod transformers;
+pub mod variant;
 pub mod verifier;
 
 use std::any::Any;
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
@@ -48,43 +45,42 @@ use nails::routing::Routes;
 use nails::storage::backend::StorageBackend;
 use nails::storage::{Storage, StorageRouteMode};
 
-pub use analyzer::{Analyzer, AudioAnalyzer, ImageAnalyzer, ImageMagickAnalyzer, NullAnalyzer, VideoAnalyzer, VipsAnalyzer};
 pub use attached::{
     Attachable, AttachableInput, AttachedMany, AttachedManyRef, AttachedOne, AttachedOneRef, AttachmentChange, AttachmentChanges, AttachmentDependent,
-    AttachmentMacro, AttachmentReflection, HasAttachments, WithAttachedMany, WithAttachedOne, lookup_reflection, register_model_reflections,
-    register_named_variant,
+    AttachmentMacro, AttachmentReflection, HasAttachments, PreloadedAttachment, WithAttachedMany, WithAttachedOne, lookup_reflection,
+    register_model_reflections, register_named_variant,
 };
-pub use checksum::DigestType;
+pub use attachment::{Attachment, VariantRecord};
+pub use blob::{Blob, CreateBlobOptions, DirectUploadBlobOptions, FixtureSet};
 pub use config::{AnalyzeMode, RouteResolution, ServiceEntry, StorageConfig, StorageQueues, VariantProcessor, config, configure, set_config};
-pub use current::{Current, UrlOptions as CurrentUrlOptions};
-pub use filename::Filename;
-pub use fixture_set::FixtureSet;
-pub use jobs::{AnalyzeJob, CreateVariantsJob, MirrorJob, PreviewImageJob, PurgeJob, SyncMetadataJob, TransformJob};
-pub use models::{
-    Attachment, Blob, BlobVariant, CreateBlobOptions, DirectUploadBlobOptions, NamedVariant, Preview, ProcessMode, Representation, Transformations, Variant,
-    VariantRecord, VariantWithRecord, Variation, VariationInput,
+pub use controllers::{
+    BlobsProxyController, BlobsRedirectController, DirectUploadsController, DiskController, RepresentationsProxyController, RepresentationsRedirectController,
 };
-pub use previewer::{MuPdfPreviewer, PopplerPdfPreviewer, Previewer, VideoPreviewer};
+pub use disk::DiskService;
+#[cfg(feature = "gcs")]
+pub use gcs::{GcsConfig, GcsService};
+pub use jobs::{AnalyzeJob, CreateVariantsJob, MirrorJob, PurgeJob, SyncMetadataJob, TransformJob};
+pub use media::{DigestType, Filename};
+pub use mirror::MirrorService;
+pub use processing::{Analyzer, ImageAnalyzer, ImageTransformer, NullAnalyzer, NullTransformer, Previewer, Transformer, TransformerFactory};
 pub use routes::{
     RouteUrlOptions, rails_blob_path, rails_blob_url, rails_direct_uploads_path, rails_preview_path, rails_representation_path, rails_representation_url,
     rails_storage_proxy_path, rails_storage_proxy_url, rails_storage_redirect_path, rails_storage_redirect_url, rails_variant_path, rails_variant_proxy_path,
     rails_variant_redirect_path,
 };
-pub use service::{
-    DirectUploadOptions, DiskService, MirrorService, OpenOptions, Service, ServiceConfigurator, ServiceMetadata, ServiceRegistry, UploadOptions, UrlOptions,
-    default_service, fetch_service, install_registry, registry, set_default_service,
-};
-#[cfg(feature = "gcs")]
-pub use service::{GcsConfig, GcsService};
 #[cfg(feature = "s3")]
-pub use service::{S3Config, S3Service};
-pub use transformers::{ImageMagickTransformer, ImageTransformer, NullTransformer, Transformer, TransformerFactory, VipsTransformer};
-pub use verifier::{MessageVerifier, set_verifier, verifier};
+pub use s3::{S3Config, S3Service};
+pub use service::{
+    DirectUploadOptions, OpenOptions, Service, ServiceConfigurator, ServiceMetadata, ServiceRegistry, UploadOptions, UrlOptions, default_service,
+    fetch_service, install_registry, registry, set_default_service,
+};
+pub use variant::{NamedVariant, Preview, ProcessMode, Representation, Transformations, Variant, Variation, VariationInput};
+pub use verifier::{MessageVerifier, UrlHostOptions, current_base_url, current_url_options, set_current_url_options, set_verifier, verifier, with_url_options};
 
 /// Common imports for models and controllers (`use nails_storage::prelude::*;`).
 pub mod prelude {
     pub use crate::{
-        AnalyzeMode, Attachable, AttachableInput, AttachedMany, AttachedManyRef, AttachedOne, AttachedOneRef, Attachment, Blob, BlobVariant, CreateBlobOptions,
+        AnalyzeMode, Attachable, AttachableInput, AttachedMany, AttachedManyRef, AttachedOne, AttachedOneRef, Attachment, Blob, CreateBlobOptions,
         DirectUploadBlobOptions, Filename, FixtureSet, NamedVariant, Preview, ProcessMode, Representation, RouteUrlOptions, Service, StorageConfig,
         Transformations, Variant, VariantProcessor, VariantRecord, Variation, VariationInput, rails_blob_path, rails_blob_url, rails_representation_path,
         rails_representation_url, rails_storage_proxy_path, rails_storage_proxy_url, rails_storage_redirect_path, rails_storage_redirect_url,
@@ -92,10 +88,7 @@ pub mod prelude {
     };
 }
 
-/// Installs [`ActiveStorageBackend`] with default [`StorageConfig`] onto `storage`.
-///
-/// At boot, loads `config/storage/{env}.yml` or `config/storage.yml` when present;
-/// otherwise configures a local `DiskService` under `storage/` (or `tmp/storage` in test).
+/// Installs [`ActiveStorageBackend`] with default [`StorageConfig`].
 pub fn install(storage: &mut Storage) {
     storage.backend(Arc::new(ActiveStorageBackend::new(StorageConfig::default())));
 }
@@ -107,7 +100,7 @@ pub fn install_with(storage: &mut Storage, configure_fn: impl FnOnce(&mut Storag
     storage.backend(Arc::new(ActiveStorageBackend::new(cfg)));
 }
 
-/// [`StorageBackend`] wiring `config/storage.yml`, Active Storage tables,
+/// [`StorageBackend`] connecting `config/storage.yml`, Active Storage tables,
 /// routes, background jobs, view helpers, and CLI commands into [`nails::Application`].
 pub struct ActiveStorageBackend {
     base_config: StorageConfig,
@@ -133,9 +126,9 @@ impl StorageBackend for ActiveStorageBackend {
             }
         }
         if cfg.service_configurations.is_empty() {
-            let default_dir = if for_test { root.join("tmp/storage") } else { root.join("storage") };
+            let dir = if for_test { root.join("tmp/storage") } else { root.join("storage") };
             let name = if for_test { "test" } else { "local" };
-            cfg = cfg.add_disk_service(name, default_dir, false);
+            cfg = cfg.add_disk_service(name, dir, false);
         }
         let chosen = std::env::var("NAILS_STORAGE_SERVICE").ok().filter(|s| !s.is_empty()).or_else(|| cfg.service.clone()).or_else(|| {
             if for_test && cfg.service_configurations.contains_key("test") {
@@ -170,7 +163,7 @@ impl StorageBackend for ActiveStorageBackend {
     }
 
     fn draw_routes(&self, routes: &mut Routes) {
-        routes::draw(routes);
+        routes::draw_routes(routes);
     }
 
     fn run_command(&self, command: &str, _args: &[String], root: &Path, _env: &str) -> Option<Result<()>> {
@@ -182,16 +175,20 @@ impl StorageBackend for ActiveStorageBackend {
     }
 
     fn on_request_start(&self, request: &Request) {
-        Current::set_url_options(Some(CurrentUrlOptions::from_request(request)));
+        set_current_url_options(Some(UrlHostOptions {
+            protocol: request.protocol().to_string(),
+            host: request.host().unwrap_or("localhost").to_string(),
+            port: request.port(),
+        }));
     }
 
     fn on_request_end(&self) {
-        Current::reset();
+        set_current_url_options(None);
     }
 
     fn direct_uploads_path(&self) -> Option<String> {
         let cfg = config();
-        (cfg.draw_routes && cfg.draw_direct_upload_route).then(routes::rails_direct_uploads_path)
+        (cfg.draw_routes && cfg.draw_direct_upload_route).then(rails_direct_uploads_path)
     }
 
     fn multiple_file_field_include_hidden(&self) -> bool {
@@ -219,7 +216,6 @@ fn run_status() -> Result<()> {
     println!("  service:           {}", cfg.service.as_deref().unwrap_or("(none)"));
     println!("  services:          {}", registry().names().join(", "));
     println!("  variant_processor: {:?}", cfg.variant_processor);
-    println!("  track_variants:    {}", cfg.track_variants);
     println!("  blobs:             {blobs} ({unattached} unattached)");
     println!("  attachments:       {attachments}");
     println!("  variant_records:   {variants}");
@@ -229,15 +225,13 @@ fn run_status() -> Result<()> {
 fn run_install_migration(root: &Path) -> Result<()> {
     let migrate_dir = root.join("db/migrate");
     std::fs::create_dir_all(&migrate_dir)?;
-    let existing = std::fs::read_dir(&migrate_dir)?.flatten().any(|e| e.file_name().to_string_lossy().contains("create_active_storage_tables"));
-    if existing {
+    if std::fs::read_dir(&migrate_dir)?.flatten().any(|e| e.file_name().to_string_lossy().contains("create_active_storage_tables")) {
         println!("Active Storage migration already exists in db/migrate/");
         return Ok(());
     }
     let version = nails::now().strftime("%Y%m%d%H%M%S").to_string();
     let stem = format!("m{version}_create_active_storage_tables");
-    let file_path = migrate_dir.join(format!("{stem}.rs"));
-    std::fs::write(&file_path, schema::INSTALL_MIGRATION_SOURCE)?;
+    std::fs::write(migrate_dir.join(format!("{stem}.rs")), schema::INSTALL_MIGRATION_SOURCE)?;
     println!("      create  db/migrate/{stem}.rs");
 
     let mod_path = migrate_dir.join("mod.rs");
@@ -256,15 +250,5 @@ fn run_install_migration(root: &Path) -> Result<()> {
         std::fs::write(&mod_path, contents)?;
         println!("      update  db/migrate/mod.rs");
     }
-
-    let storage_yml = root.join("config/storage.yml");
-    if !storage_yml.exists() {
-        if let Some(parent) = storage_yml.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&storage_yml, "test:\n  service: Disk\n  root: tmp/storage\n\nlocal:\n  service: Disk\n  root: storage\n")?;
-        println!("      create  config/storage.yml");
-    }
-    let _ = BTreeMap::<String, String>::new();
     Ok(())
 }

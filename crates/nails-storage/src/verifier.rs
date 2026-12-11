@@ -1,9 +1,9 @@
-//! `ActiveStorage.verifier` (`ActiveSupport::MessageVerifier` compatible):
-//! HMAC-SHA256 signed URL-safe Base64 messages with purpose binding and
-//! optional expiration (`expires_in` / `expires_at`).
+//! Signed message verification (`ActiveStorage.verifier`), thread-local request
+//! URL options (`ActiveStorage::Current`), and instrumentation logging.
 
+use std::cell::RefCell;
 use std::sync::RwLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -28,130 +28,200 @@ struct Envelope<T> {
     pur: Option<String>,
 }
 
-/// Signed message verifier mirroring `ActiveSupport::MessageVerifier`.
+/// HMAC-SHA256 signed message verifier matching `ActiveSupport::MessageVerifier`.
 #[derive(Clone, Debug)]
 pub struct MessageVerifier {
-    secret: [u8; 32],
+    secret: Vec<u8>,
 }
 
 impl MessageVerifier {
-    pub fn new(secret: [u8; 32]) -> Self {
-        Self { secret }
+    pub fn new(secret: impl Into<Vec<u8>>) -> Self {
+        Self { secret: secret.into() }
     }
 
-    /// Generates a signed token for `data` with optional `purpose`, `expires_in`,
-    /// or `expires_at`.
+    pub fn from_secret_key_base(secret_key_base: &[u8]) -> Self {
+        let mut mac = HmacSha256::new_from_slice(secret_key_base).expect("HMAC key");
+        mac.update(VERIFIER_SALT.as_bytes());
+        Self::new(mac.finalize().into_bytes().to_vec())
+    }
+
     pub fn generate<T: Serialize>(&self, data: &T, purpose: Option<&str>, expires_in: Option<Duration>, expires_at: Option<DateTime>) -> Result<String> {
-        let exp = match (expires_at, expires_in) {
-            (Some(at), _) => Some(to_unix_secs(at)),
-            (None, Some(dur)) => Some(now_unix_secs().saturating_add(i64::try_from(dur.as_secs()).unwrap_or(i64::MAX))),
-            (None, None) => None,
+        let exp = if let Some(at) = expires_at {
+            Some(jiff::tz::Offset::UTC.to_timestamp(at).map_err(|e| Error::Storage(StorageError::Error(e.to_string())))?.as_second())
+        } else if let Some(dur) = expires_in {
+            let now = jiff::tz::Offset::UTC.to_timestamp(nails::now()).map_err(|e| Error::Storage(StorageError::Error(e.to_string())))?.as_second();
+            Some(now.saturating_add(i64::try_from(dur.as_secs()).unwrap_or(i64::MAX)))
+        } else {
+            None
         };
-        let envelope = Envelope { data, exp, pur: purpose.map(str::to_string) };
-        let json = serde_json::to_vec(&envelope).map_err(|e| Error::Storage(StorageError::Error(format!("serializing signed message: {e}"))))?;
+        let env = Envelope { data, exp, pur: purpose.map(str::to_string) };
+        let json = serde_json::to_vec(&env).map_err(|e| Error::Storage(StorageError::Error(format!("serializing signed message: {e}"))))?;
         let encoded = URL_SAFE_NO_PAD.encode(json);
         let sig = self.sign(&encoded);
         Ok(format!("{encoded}--{sig}"))
     }
 
-    /// Verifies `message` and deserializes its payload, returning `None` when
-    /// tampered, expired, or bound to a different purpose.
     pub fn verified<T: DeserializeOwned>(&self, message: &str, purpose: Option<&str>) -> Option<T> {
-        self.verify(message, purpose).ok()
+        let (encoded, sig) = message.split_once("--")?;
+        if encoded.is_empty() || sig.is_empty() {
+            return None;
+        }
+        let sig_bytes = hex::decode(sig).ok()?;
+        let mut mac = HmacSha256::new_from_slice(&self.secret).expect("HMAC key");
+        mac.update(encoded.as_bytes());
+        mac.verify_slice(&sig_bytes).ok()?;
+
+        let raw = URL_SAFE_NO_PAD.decode(encoded).ok()?;
+        let env: Envelope<T> = serde_json::from_slice(&raw).ok()?;
+        if env.pur.as_deref() != purpose {
+            return None;
+        }
+        if let Some(exp) = env.exp {
+            let now = jiff::tz::Offset::UTC.to_timestamp(nails::now()).ok()?.as_second();
+            if now > exp {
+                return None;
+            }
+        }
+        Some(env.data)
     }
 
-    /// Verifies `message` and deserializes its payload, returning
-    /// [`StorageError::InvalidSignature`] on failure.
     pub fn verify<T: DeserializeOwned>(&self, message: &str, purpose: Option<&str>) -> Result<T> {
-        let invalid = || Error::Storage(StorageError::InvalidSignature("ActiveSupport::MessageVerifier::InvalidSignature".into()));
-        let (encoded, sig) = message.split_once("--").ok_or_else(invalid)?;
-        if encoded.is_empty() || sig.is_empty() {
-            return Err(invalid());
-        }
-        let expected = self.sign(encoded);
-        if !constant_time_eq(sig.as_bytes(), expected.as_bytes()) {
-            return Err(invalid());
-        }
-        let raw = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| invalid())?;
-        let envelope: Envelope<T> = serde_json::from_slice(&raw).map_err(|_| invalid())?;
-        if envelope.pur.as_deref() != purpose {
-            return Err(invalid());
-        }
-        if let Some(exp) = envelope.exp
-            && now_unix_secs() >= exp
-        {
-            return Err(invalid());
-        }
-        Ok(envelope.data)
+        self.verified(message, purpose).ok_or_else(|| Error::Storage(StorageError::InvalidSignature("Invalid or expired Active Storage signature".into())))
     }
 
     fn sign(&self, payload: &str) -> String {
-        let mut mac = HmacSha256::new_from_slice(&self.secret).expect("HMAC accepts any key size");
+        let mut mac = HmacSha256::new_from_slice(&self.secret).expect("HMAC key");
         mac.update(payload.as_bytes());
         hex::encode(mac.finalize().into_bytes())
     }
 }
 
-static CUSTOM_VERIFIER: RwLock<Option<MessageVerifier>> = RwLock::new(None);
-static FALLBACK_KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+static VERIFIER: RwLock<Option<MessageVerifier>> = RwLock::new(None);
 
-/// Sets a custom global verifier (e.g., in standalone tests without a booted app).
-pub fn set_verifier(verifier: Option<MessageVerifier>) {
-    *CUSTOM_VERIFIER.write().unwrap_or_else(std::sync::PoisonError::into_inner) = verifier;
+pub fn set_verifier(v: MessageVerifier) {
+    *VERIFIER.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(v);
 }
 
-/// Returns the active [`MessageVerifier`] (`ActiveStorage.verifier`), derived
-/// from `Rails.application.secret_key_base` when booted.
 pub fn verifier() -> MessageVerifier {
-    if let Some(v) = CUSTOM_VERIFIER.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
+    if let Some(v) = VERIFIER.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
         return v;
     }
+    let derived = nails::app::current()
+        .map_or_else(|| MessageVerifier::new(b"nails-active-storage-default-key".to_vec()), |app| MessageVerifier::new(app.derive_key(VERIFIER_SALT)));
+    set_verifier(derived.clone());
+    derived
+}
+
+// -- Current request URL options (`ActiveStorage::Current`) ----------------
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UrlHostOptions {
+    pub protocol: String,
+    pub host: String,
+    pub port: Option<u16>,
+}
+
+impl UrlHostOptions {
+    pub fn base_url(&self) -> String {
+        let proto = if self.protocol.is_empty() { "http" } else { &self.protocol };
+        let host = if self.host.is_empty() { "localhost" } else { &self.host };
+        match (proto, self.port) {
+            ("http", Some(80)) | ("https", Some(443)) | (_, None) => format!("{proto}://{host}"),
+            (_, Some(p)) => format!("{proto}://{host}:{p}"),
+        }
+    }
+}
+
+thread_local! {
+    static CURRENT_URL_OPTIONS: RefCell<Option<UrlHostOptions>> = const { RefCell::new(None) };
+}
+
+pub fn set_current_url_options(opts: Option<UrlHostOptions>) {
+    CURRENT_URL_OPTIONS.with(|cell| *cell.borrow_mut() = opts);
+}
+
+pub fn current_url_options() -> Option<UrlHostOptions> {
+    CURRENT_URL_OPTIONS.with(|cell| cell.borrow().clone())
+}
+
+pub fn current_base_url() -> String {
+    if let Some(opts) = current_url_options() {
+        return opts.base_url();
+    }
     if let Some(app) = nails::app::current() {
-        return MessageVerifier::new(app.derive_key(VERIFIER_SALT));
+        return format!("{}://{}", app.default_protocol, app.default_host);
     }
-    let key = *FALLBACK_KEY.get_or_init(|| {
-        let mut k = [0u8; 32];
-        rand::fill(&mut k);
-        k
-    });
-    MessageVerifier::new(key)
+    "http://localhost:3000".into()
 }
 
-fn now_unix_secs() -> i64 {
-    to_unix_secs(nails::now())
+pub fn with_url_options<T>(opts: UrlHostOptions, f: impl FnOnce() -> T) -> T {
+    struct Guard(Option<UrlHostOptions>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            set_current_url_options(self.0.take());
+        }
+    }
+    let _guard = Guard(current_url_options());
+    set_current_url_options(Some(opts));
+    f()
 }
 
-fn to_unix_secs(dt: DateTime) -> i64 {
-    jiff::tz::Offset::UTC.to_timestamp(dt).expect("UTC datetime").as_second()
+// -- Instrumentation logging -----------------------------------------------
+
+pub(crate) fn instrument<T>(service_type: &str, message: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let start = Instant::now();
+    let res = f();
+    let ms = start.elapsed().as_secs_f64() * 1000.0;
+    nails::log(format!("  {service_type} Storage ({ms:.1}ms) {message}"));
+    res
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+pub(crate) fn instrument_upload<T>(svc: &str, key: &str, checksum: Option<&str>, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let suffix = checksum.map_or(String::new(), |c| format!(" (checksum: {c})"));
+    instrument(svc, &format!("Uploaded file to key: {key}{suffix}"), f)
+}
+
+pub(crate) fn instrument_download<T>(svc: &str, key: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    instrument(svc, &format!("Downloaded file from key: {key}"), f)
+}
+
+pub(crate) fn instrument_delete<T>(svc: &str, key: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    instrument(svc, &format!("Deleted file from key: {key}"), f)
+}
+
+pub(crate) fn instrument_delete_prefixed<T>(svc: &str, prefix: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    instrument(svc, &format!("Deleted files by key prefix: {prefix}"), f)
+}
+
+pub(crate) fn instrument_exist<T>(svc: &str, key: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    instrument(svc, &format!("Checked if file exists at key: {key}"), f)
+}
+
+pub(crate) fn instrument_url<T>(svc: &str, key: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    instrument(svc, &format!("Generated URL for file at key: {key}"), f)
+}
+
+pub(crate) fn instrument_mirror<T>(svc: &str, key: &str, checksum: Option<&str>, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let suffix = checksum.map_or(String::new(), |c| format!(" (checksum: {c})"));
+    instrument(svc, &format!("Mirrored file at key: {key}{suffix}"), f)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // Rails: ActiveStorage.verifier (ActiveSupport::MessageVerifier with purpose and expiry)
+    // Rails: ActiveSupport::MessageVerifier#generate and #verified
     // https://api.rubyonrails.org/v8.1.0/classes/ActiveSupport/MessageVerifier.html
     #[test]
     fn generates_verifies_and_rejects_tampered_wrong_purpose_and_expired_messages() {
-        let v = MessageVerifier::new([42u8; 32]);
-        let token = v.generate(&123_i64, Some("blob_id"), Some(Duration::from_secs(60)), None).unwrap();
-        assert_eq!(v.verify::<i64>(&token, Some("blob_id")).unwrap(), 123);
-        assert!(v.verified::<i64>(&token, Some("variation")).is_none());
-        assert!(v.verified::<i64>(&format!("{token}x"), Some("blob_id")).is_none());
-        assert!(v.verified::<i64>("garbage", Some("blob_id")).is_none());
+        let v = MessageVerifier::new(b"secret-test-key-32-bytes-long!!!");
+        let tok = v.generate(&42_i64, Some("blob_id"), Some(Duration::from_mins(5)), None).unwrap();
+        assert_eq!(v.verified::<i64>(&tok, Some("blob_id")), Some(42));
+        assert_eq!(v.verified::<i64>(&tok, Some("other")), None);
+        assert_eq!(v.verified::<i64>(&format!("{tok}x"), Some("blob_id")), None);
 
-        let expired = v.generate(&123_i64, Some("blob_id"), Some(Duration::from_secs(0)), None).unwrap();
-        assert!(matches!(v.verify::<i64>(&expired, Some("blob_id")), Err(Error::Storage(StorageError::InvalidSignature(_)))));
+        let past = nails::now() - jiff::SignedDuration::from_secs(10);
+        let expired = v.generate(&42_i64, Some("blob_id"), None, Some(past)).unwrap();
+        assert!(v.verified::<i64>(&expired, Some("blob_id")).is_none());
     }
 }

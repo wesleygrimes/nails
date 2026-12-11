@@ -10,10 +10,10 @@ use std::sync::Arc;
 use nails::Job;
 use nails::error::Result;
 
-use super::{DirectUploadOptions, OpenOptions, Service, ServiceMetadata, UploadOptions, UrlOptions};
+use crate::blob::Blob;
 use crate::jobs::MirrorJob;
-use crate::log;
-use crate::models::blob::Blob;
+use crate::service::{DirectUploadOptions, OpenOptions, Service, ServiceMetadata, UploadOptions, UrlOptions};
+use crate::verifier as log;
 
 /// `ActiveStorage::Service::MirrorService`
 pub struct MirrorService {

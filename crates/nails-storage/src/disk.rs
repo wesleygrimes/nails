@@ -12,11 +12,9 @@ use nails::error::{Error, Result};
 use nails::storage::StorageError;
 use serde::{Deserialize, Serialize};
 
-use super::{DirectUploadOptions, Service, ServiceMetadata, UploadOptions, UrlOptions, content_disposition_with};
-use crate::checksum::DEFAULT_CHUNK_SIZE;
-use crate::current::Current;
-use crate::log;
-use crate::verifier::verifier;
+use crate::media::DEFAULT_CHUNK_SIZE;
+use crate::service::{DirectUploadOptions, Service, ServiceMetadata, UploadOptions, UrlOptions, content_disposition_with};
+use crate::verifier::{self as log, current_url_options, verifier};
 
 /// Signed payload embedded in `/rails/active_storage/disk/:encoded_key/*filename`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -89,7 +87,7 @@ impl DiskService {
 
     fn ensure_integrity_of(&self, key: &str, expected: &str) -> Result<()> {
         let path = self.path_for_key(key)?;
-        let actual = self.compute_file_checksum(&path)?;
+        let actual = self.compute_checksum(&fs::read(&path)?);
         if actual == expected {
             return Ok(());
         }
@@ -102,7 +100,7 @@ impl DiskService {
         let payload =
             DiskKeyPayload { key: key.to_string(), disposition: content_disposition, content_type: opts.content_type.clone(), service_name: self.name.clone() };
         let encoded_key = verifier().generate(&payload, Some("blob_key"), expires_in, None)?;
-        let url_opts = Current::url_options().ok_or_else(|| {
+        let url_opts = current_url_options().ok_or_else(|| {
             Error::Storage(StorageError::Configuration(format!(
                 "Cannot generate URL for {} using Disk service, please set ActiveStorage::Current.url_options.",
                 opts.filename
@@ -281,7 +279,7 @@ impl Service for DiskService {
                 service_name: self.name.clone(),
             };
             let token = verifier().generate(&payload, Some("blob_token"), Some(opts.expires_in), None)?;
-            let url_opts = Current::url_options().ok_or_else(|| {
+            let url_opts = current_url_options().ok_or_else(|| {
                 Error::Storage(StorageError::Configuration(
                     "Cannot generate direct upload URL using Disk service, please set ActiveStorage::Current.url_options.".into(),
                 ))
@@ -337,7 +335,7 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::checksum::md5_base64;
+    use crate::media::md5_base64;
 
     // Rails: ActiveStorage::Service::DiskService#path_for traversal protection
     // https://api.rubyonrails.org/v8.1.0/classes/ActiveStorage/Service/DiskService.html
