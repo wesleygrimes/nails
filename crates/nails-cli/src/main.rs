@@ -20,7 +20,7 @@ const USAGE: &str = "Usage:
 Inside an application:
   nails generate GENERATOR [args] (g)        scaffold, model, controller, migration,
                                              job NAME [--queue QUEUE], channel NAME [action ...],
-                                             mailer
+                                             mailer, mailbox NAME, action_mailbox:install
   nails server [-p PORT] [-b IP]   (s)       Start the server (rebuilds on change in development;
                                              --no-reload to skip)
   nails console                    (c)       Evaluate Rust expressions against the app
@@ -42,6 +42,8 @@ Inside an application:
   nails cache:clear                          Clear the cache store (all namespaces, except namespaced Redis)
   nails active_storage:install               Generate Active Storage tables migration
   nails storage:status                       Show Active Storage service and table counts
+  nails action_mailbox:ingress:exim|postfix|qmail
+                                             Relay inbound RFC 822 mail from stdin to Relay ingress
   nails test                                 Run the test suite (except system tests)
   nails test:system                          Run the system tests in test/system (headless Chrome)
   nails version (-v)                         Show the Nails version";
@@ -92,7 +94,8 @@ fn main() {
             || c.starts_with("cable:")
             || c.starts_with("cache:")
             || c.starts_with("active_storage:")
-            || c.starts_with("storage:") =>
+            || c.starts_with("storage:")
+            || c.starts_with("action_mailbox:") =>
         {
             app_root().map(|root| cargo(&root, &["run", "--quiet", "--"], &args))
         }

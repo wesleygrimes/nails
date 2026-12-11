@@ -21,6 +21,7 @@ pub mod credentials;
 pub mod db;
 pub mod error;
 pub mod jobs;
+pub mod mailbox;
 pub mod mailer;
 pub mod migration;
 pub mod params;
@@ -47,7 +48,14 @@ pub use controller::{CacheControl, CacheVisibility, Controller, Ctx, Disposition
 pub use credentials::credentials;
 pub use error::{Error, Result};
 pub use jobs::{Backoff, ConcurrencyLimit, EnqueueCtx, EnqueuedJob, Job, JobCtx, JobError, Jobs, OnConflict, OnError, RecordRef, RetryPolicy};
-pub use mailer::{Mail, MailerPreviews};
+pub use mailbox::{
+    ActionMailbox, All as AllInbound, InboundEmail, InboundEmailStatus, IncinerationJob, Ingress, Mailbox, MailboxCtx, MailboxError, MailboxNext,
+    RawEmailStore, Relayer, RelayerResult, RouteMatcher, Router as MailboxRouter, RoutingJob,
+};
+pub use mailer::{
+    DeliveryMethod, DeliveryOptions, InboundMailBuilder, Mail, MailAddress, MailError, MailInterceptor, MailObserver, Mailer, MailerConfig, MailerCtx,
+    MailerDefaults, MailerDeliveryJob, MailerPreviews, MessageDelivery, ParsedMail, PreviewInterceptor, email_address_with_name,
+};
 pub use migration::Migration;
 pub use minijinja::context;
 #[doc(hidden)]
@@ -123,12 +131,14 @@ pub mod health {
 /// Everything a controller, model, or channel file needs: `use nails::prelude::*;`
 pub mod prelude {
     pub use crate::{
-        ActionData, Association, Backoff, Broadcastable, Cable, CableError, Cache, CacheControl, CacheError, CacheKey, CacheOptions, CacheVisibility,
-        Callbacks, Channel, ChannelCtx, CollectionCacheKey, CommandNext, Comparison, ConcurrencyLimit, Connection, ConnectionCtx, Controller, Ctx, Date,
-        DateTime, Decimal, Disposition, EnqueueCtx, EnqueuedJob, Error, Errors, FileStore, GeneratesTokenFor, HasCurrent, Job, JobCtx, JobError, Json, Loaded,
-        Mail, MemoryStore, Model, NullStore, Numericality, OnConflict, OnError, OptionalRecord, Params, PeriodicTimer, RecordRef, Relation, Response, Result,
-        RetryPolicy, Routes, Storage, StorageError, Store, StoreOptions, ToParam, TurboBroadcast, TurboStreams, UploadedFile, Validations, WriteOptions,
-        context, dom_id, dom_id_with, json, transaction,
+        ActionData, ActionMailbox, Association, Backoff, Broadcastable, Cable, CableError, Cache, CacheControl, CacheError, CacheKey, CacheOptions,
+        CacheVisibility, Callbacks, Channel, ChannelCtx, CollectionCacheKey, CommandNext, Comparison, ConcurrencyLimit, Connection, ConnectionCtx, Controller,
+        Ctx, Date, DateTime, Decimal, DeliveryOptions, Disposition, EnqueueCtx, EnqueuedJob, Error, Errors, FileStore, GeneratesTokenFor, HasCurrent,
+        InboundEmail, InboundEmailStatus, InboundMailBuilder, Ingress, Job, JobCtx, JobError, Json, Loaded, Mail, MailAddress, MailError, Mailbox, MailboxCtx,
+        MailboxError, MailboxNext, Mailer, MailerConfig, MailerCtx, MailerDefaults, MemoryStore, MessageDelivery, Model, NullStore, Numericality, OnConflict,
+        OnError, OptionalRecord, Params, ParsedMail, PeriodicTimer, RecordRef, Relation, Response, Result, RetryPolicy, RouteMatcher, Routes, Storage,
+        StorageError, Store, StoreOptions, ToParam, TurboBroadcast, TurboStreams, UploadedFile, Validations, WriteOptions, context, dom_id, dom_id_with,
+        email_address_with_name, json, transaction,
     };
 }
 

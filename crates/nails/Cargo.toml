@@ -44,27 +44,29 @@ rand = "0.10"
 regex = "1"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 rust_decimal = "1.43.0"
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 scraper = "0.29.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 serde_yaml = "0.9"
+sha1 = "0.11"
 sha2 = "0.11"
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "fs", "sync", "time"] }
 tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["aws-lc-rs"], optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
 tokio-tungstenite = { version = "0.30.0", optional = true }
 tower = { version = "0.5.3", default-features = false, features = ["util"] }
 tower-http = { version = "0.7.1", default-features = false, features = ["fs"] }
 uuid = { version = "1", features = ["v4"] }
-webpki-roots = { version = "1", optional = true }
+webpki-roots = "1"
 
 [features]
 # `SystemTest`: browser tests through headless Chrome. Apps turn it on in
 # their [dev-dependencies] so production builds leave it out.
 system-tests = ["dep:tokio-tungstenite"]
 # The PostgreSQL adapter (`adapter: postgresql` in config/database.yml).
-postgres = ["dep:postgres", "dep:bytes", "dep:rustls", "dep:tokio-postgres-rustls", "dep:webpki-roots", "rust_decimal/db-postgres"]
+postgres = ["dep:postgres", "dep:bytes", "dep:tokio-postgres-rustls", "rust_decimal/db-postgres"]
 
 [dev-dependencies]
 tokio-tungstenite = "0.30.0"

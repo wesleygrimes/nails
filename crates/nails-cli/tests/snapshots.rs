@@ -399,3 +399,13 @@ fs.unlinkSync(tmpFile);
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn snapshot_generate_action_mailbox_install() {
+    insta::assert_snapshot!(diff_generator(&[], &["action_mailbox:install"]));
+}
+
+#[test]
+fn snapshot_generate_mailbox() {
+    insta::assert_snapshot!(diff_generator(&[], &["mailbox", "Support"]));
+}

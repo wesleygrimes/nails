@@ -670,6 +670,10 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
         Ok(Value::from(""))
     });
 
+    env.add_function("block_format", |text: String| -> String { crate::mailer::block_format(&text) });
+    env.add_function("format_paragraph", |text: String, len: Option<usize>, indent: Option<usize>| -> String {
+        crate::mailer::format_paragraph(&text, len.unwrap_or(72), indent.unwrap_or(2))
+    });
     env
 }
 
@@ -1160,8 +1164,9 @@ pub(crate) fn render_page(ctx: &mut Ctx, template: &str, locals: Value) -> Resul
 }
 
 /// Renders `app/views/{template}.{format}.jinja` for a mailer, inside
-/// `layouts/mailer.{format}.jinja` when present. None if the template is missing.
-pub(crate) fn render_mail(template: &str, format: &str, locals: &Value) -> Result<Option<String>> {
+/// `layouts/{layout}.{format}.jinja` when `layout` is `Some` and the file exists.
+/// Returns `None` if the template is missing.
+pub(crate) fn render_mail_with_layout(template: &str, format: &str, layout: Option<&str>, locals: &Value) -> Result<Option<String>> {
     let app = crate::app::current().ok_or_else(|| crate::Error::Other("Mailers need a booted Nails application".into()))?.clone();
     let name = format!("{template}.{format}.jinja");
     if !app.root.join("app/views").join(&name).exists() {
@@ -1173,13 +1178,14 @@ pub(crate) fn render_mail(template: &str, format: &str, locals: &Value) -> Resul
     vars.insert(VIEW_REQUEST.into(), ViewRequest::value(host, String::new()));
     insert_locals(&mut vars, locals);
     let body = env.get_template(&name)?.render(&vars)?;
-    let layout = format!("layouts/mailer.{format}.jinja");
-    if app.root.join("app/views").join(&layout).exists() {
-        vars.insert("yield".into(), if format == "html" { safe(body) } else { Value::from(body) });
-        Ok(Some(env.get_template(&layout)?.render(&vars)?))
-    } else {
-        Ok(Some(body))
+    if let Some(layout_name) = layout {
+        let layout_file = format!("layouts/{layout_name}.{format}.jinja");
+        if app.root.join("app/views").join(&layout_file).exists() {
+            vars.insert("yield".into(), if format == "html" { safe(body) } else { Value::from(body) });
+            return Ok(Some(env.get_template(&layout_file)?.render(&vars)?));
+        }
     }
+    Ok(Some(body))
 }
 
 /// Renders a `MiniJinja` HTML partial without layout (for Turbo Stream broadcasts

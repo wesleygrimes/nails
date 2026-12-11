@@ -270,6 +270,17 @@ fn postgres() {
     assert_eq!(nails::rate_limit::hit("sessions#create:1.2.3.4", minute).unwrap(), 1);
     assert_eq!(nails::rate_limit::hit("sessions#create:1.2.3.4", minute).unwrap(), 2);
 
+    // Action Mailbox table (bytea raw_email, uniqueness index dedup, status transitions, destroy).
+    let raw = b"From: pg@example.com\r\nTo: support@example.com\r\nMessage-ID: <pg-1@example.com>\r\nSubject: PG\r\n\r\nHello PG";
+    let mut email =
+        nails::mailbox::InboundEmail::create_and_extract_message_id_with_status(raw, nails::mailbox::InboundEmailStatus::Processing).unwrap().unwrap();
+    assert!(nails::mailbox::InboundEmail::create_and_extract_message_id_with_status(raw, nails::mailbox::InboundEmailStatus::Processing).unwrap().is_none());
+    assert_eq!(nails::mailbox::InboundEmail::find(email.id).unwrap().source().unwrap(), raw);
+    email.delivered_bang().unwrap();
+    assert!(nails::mailbox::InboundEmail::find(email.id).unwrap().is_delivered());
+    email.destroy().unwrap();
+    assert!(nails::mailbox::InboundEmail::find(email.id).is_err());
+
     // Rollback and the schema dump.
     migration::rollback(&migrations(), 1).unwrap();
     assert!(!with_connection(|c| c.table_exists("taggings")).unwrap());

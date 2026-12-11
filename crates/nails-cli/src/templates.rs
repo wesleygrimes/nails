@@ -326,6 +326,43 @@ pub fn register(p: &mut MailerPreviews) {
 
     pub const MAILER_LAYOUT_TEXT: &str = "{{ yield }}\n";
 
+    pub const MAILBOXES_MOD: &str = r##"use nails::ActionMailbox;
+
+pub mod application_mailbox;
+
+pub fn register(m: &mut ActionMailbox) {
+    application_mailbox::configure(m);
+}
+"##;
+
+    pub const APPLICATION_MAILBOX: &str = r##"#[allow(unused_imports)]
+use nails::prelude::*;
+
+#[allow(unused_imports)]
+use super::*;
+
+#[allow(unused_variables)]
+pub fn configure(m: &mut ActionMailbox) {
+    // Configure the ingress used to receive inbound emails in production:
+    // m.ingress(Ingress::Relay);
+    //
+    // Route incoming emails to mailboxes:
+    // m.routing_regex::<SupportMailbox>(r"(?i)^support@");
+}
+"##;
+
+    pub const TEST_MAILBOXES_MOD: &str = "// Mailbox tests are added here by `nails generate mailbox`.\n";
+
+    pub const CREATE_ACTION_MAILBOX_TABLES: &str = r##"    m.create_table("action_mailbox_inbound_emails", |t| {
+        t.integer("status").default("0").not_null();
+        t.string("message_id").not_null();
+        t.string("message_checksum").not_null();
+        t.binary("raw_email");
+        t.timestamps();
+        t.index(&["message_id", "message_checksum"], true);
+    });
+"##;
+
     pub const CONTROLLERS_MOD: &str = "// Controllers are added here by `nails generate`.\n";
 
     pub const MODELS_MOD: &str = "// Models are added here by `nails generate`.\n";
@@ -1302,6 +1339,35 @@ pub struct __PLURAL_CLASS__Controller;
 
 impl __PLURAL_CLASS__Controller {
 __ACTIONS__}
+"##;
+
+    pub const MAILBOX: &str = r##"use nails::prelude::*;
+
+#[derive(Default)]
+pub struct __CLASS__Mailbox;
+
+impl Mailbox for __CLASS__Mailbox {
+    fn process(&mut self, _ctx: &mut MailboxCtx<'_>) -> Result<()> {
+        Ok(())
+    }
+}
+"##;
+
+    pub const MAILBOX_TEST: &str = r##"use crate::test_helper::*;
+
+#[test]
+fn receive_mail() {
+    let _db = setup();
+    let email = MailboxTest::<__CLASS__Mailbox>::process_mail(
+        InboundMailBuilder::new()
+            .to("\"someone\" <someone@example.com>")
+            .from("\"else\" <else@example.com>")
+            .subject("Hello world!")
+            .body("Hello?"),
+    )
+    .unwrap();
+    assert!(email.is_delivered());
+}
 "##;
 }
 

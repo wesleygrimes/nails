@@ -37,6 +37,7 @@ fn sample_message(subject: &str) -> Message {
         text: Some("hi".into()),
         date: String::new(),
         attachments: vec![],
+        ..Default::default()
     }
 }
 
