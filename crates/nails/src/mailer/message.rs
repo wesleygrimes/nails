@@ -317,10 +317,16 @@ mod base64_bytes {
 }
 
 impl Attachment {
-    pub fn new(filename: impl Into<String>, body: impl Into<Vec<u8>>, inline: bool) -> Self {
+    pub fn new(filename: impl Into<String>, body: impl Into<Vec<u8>>) -> Self {
         let filename = filename.into();
         let content_type = mime_guess::from_path(&filename).first_or_octet_stream().to_string();
-        Self { filename, content_type, body: body.into(), inline, content_id: None }
+        Self { filename, content_type, body: body.into(), inline: false, content_id: None }
+    }
+
+    pub fn inline(filename: impl Into<String>, body: impl Into<Vec<u8>>) -> Self {
+        let mut att = Self::new(filename, body);
+        att.inline = true;
+        att
     }
 
     pub fn with_content_type(mut self, content_type: impl Into<String>) -> Self {
@@ -343,13 +349,25 @@ impl Attachment {
     }
 
     fn part(&self) -> SinglePart {
-        let ct = ContentType::parse(&self.content_type).unwrap_or_else(|_| ContentType::parse("application/octet-stream").expect("valid mime"));
+        let ct = ContentType::parse(&self.content_type).or_else(|_| ContentType::parse("application/octet-stream")).unwrap_or(ContentType::TEXT_PLAIN);
         let att = if self.inline {
             lettre::message::Attachment::new_inline_with_name(self.cid().to_string(), self.filename.clone())
         } else {
             lettre::message::Attachment::new(self.filename.clone())
         };
         att.body(self.body.clone(), ct)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RenderOptions {
+    pub perform_deliveries: bool,
+    pub raise_delivery_errors: bool,
+}
+
+impl Default for RenderOptions {
+    fn default() -> Self {
+        Self { perform_deliveries: true, raise_delivery_errors: true }
     }
 }
 
@@ -606,12 +624,12 @@ impl Mail {
     }
 
     pub fn attach(mut self, filename: &str, body: impl Into<Vec<u8>>) -> Self {
-        self.attachments.push(Attachment::new(filename, body, false));
+        self.attachments.push(Attachment::new(filename, body));
         self
     }
 
     pub fn attach_inline(mut self, filename: &str, body: impl Into<Vec<u8>>) -> Self {
-        self.attachments.push(Attachment::new(filename, body, true));
+        self.attachments.push(Attachment::inline(filename, body));
         self
     }
 
@@ -686,7 +704,7 @@ impl Mail {
     }
 
     /// Renders this mail into a [`Message`] using explicit defaults and delivery flags.
-    pub(crate) fn render_with(&self, defaults: &MailerDefaults, perform_deliveries: bool, raise_delivery_errors: bool) -> Result<Message> {
+    pub(crate) fn render_with(&self, defaults: &MailerDefaults, options: RenderOptions) -> Result<Message> {
         let mail = self.clone().apply_defaults(defaults);
         let layout_opt = match &mail.layout {
             LayoutChoice::Default => Some("mailer"),
@@ -773,7 +791,13 @@ impl Mail {
         }
 
         let host = crate::app::current().map_or_else(|| "localhost".into(), |a| a.default_host.clone());
-        let now = jiff::tz::Offset::UTC.to_timestamp(crate::now()).expect("UTC civil time");
+        let now =
+            jiff::tz::Offset::UTC.to_timestamp(crate::now()).map_err(|e| Error::Mailer(MailError::InvalidMessage(format!("invalid UTC timestamp: {e}"))))?;
+        let default_date = match mail.date {
+            Some(date) => date,
+            None => jiff::fmt::rfc2822::to_string(&now.to_zoned_datetime(jiff::tz::TimeZone::UTC))
+                .map_err(|e| Error::Mailer(MailError::InvalidMessage(format!("invalid RFC 2822 date: {e}"))))?,
+        };
         let mailer_label = mail.mailer_class.unwrap_or_else(|| {
             let (raw_mailer, raw_action) = raw_template.rsplit_once('/').unwrap_or(("", &raw_template));
             format!("{}#{raw_action}", cruet::to_pascal_case(raw_mailer))
@@ -803,7 +827,7 @@ impl Mail {
             subject: mail.subject.unwrap_or_else(|| crate::record::humanize(&action)),
             html,
             text,
-            date: mail.date.unwrap_or_else(|| jiff::fmt::rfc2822::to_string(&now.to_zoned_datetime(jiff::tz::TimeZone::UTC)).expect("RFC 2822 date")),
+            date: default_date,
             attachments: mail.attachments,
             headers,
             parts: custom_parts,
@@ -811,8 +835,8 @@ impl Mail {
             charset: mail.charset.unwrap_or_else(|| "UTF-8".into()),
             content_type: explicit_ct,
             parts_order: mail.parts_order.unwrap_or_else(default_parts_order),
-            perform_deliveries,
-            raise_delivery_errors,
+            perform_deliveries: options.perform_deliveries,
+            raise_delivery_errors: options.raise_delivery_errors,
             force_delivery: false,
             delivery_method: mail.delivery_method,
         })
@@ -839,7 +863,7 @@ fn default_true() -> bool {
     true
 }
 
-#[allow(clippy::trivially_copy_pass_by_ref)]
+#[expect(clippy::trivially_copy_pass_by_ref, reason = "serde skip_serializing_if passes field by reference")]
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -1068,10 +1092,16 @@ impl Message {
         b.multipart(container).map_err(|e| Error::Mailer(MailError::InvalidMessage(format!("could not build message: {e}"))))
     }
 
-    /// Serializes this message to RFC 5322 bytes (preserving `Bcc:` when `include_bcc` is true).
-    pub fn to_rfc822(&self, include_bcc: bool) -> Result<Vec<u8>> {
-        let mut raw = self.to_lettre()?.formatted();
-        if include_bcc && !self.bcc.is_empty() {
+    /// Serializes this message to RFC 5322 bytes (omitting `Bcc:` headers).
+    pub fn to_rfc822(&self) -> Result<Vec<u8>> {
+        Ok(self.to_lettre()?.formatted())
+    }
+
+    /// Serializes this message to RFC 5322 bytes while preserving `Bcc:` headers
+    /// (used by the Action Mailbox Conductor and test helpers).
+    pub fn to_rfc822_with_bcc(&self) -> Result<Vec<u8>> {
+        let mut raw = self.to_rfc822()?;
+        if !self.bcc.is_empty() {
             let mut prefixed = format!("Bcc: {}\r\n", self.bcc.join(", ")).into_bytes();
             prefixed.extend_from_slice(&raw);
             raw = prefixed;
@@ -1130,11 +1160,11 @@ mod tests {
             .subject("Greetings")
             .header("X-Custom", "42")
             .header("In-Reply-To", "<prev@example.com>")
-            .render_with(&MailerDefaults::default(), true, true)
+            .render_with(&MailerDefaults::default(), RenderOptions::default())
             .unwrap();
         assert_eq!(msg.text.as_deref(), Some("Plain hello"));
         assert_eq!(msg.header("x-custom"), Some("42"));
-        let eml = String::from_utf8(msg.to_rfc822(false).unwrap()).unwrap();
+        let eml = String::from_utf8(msg.to_rfc822().unwrap()).unwrap();
         assert!(eml.contains("X-Custom: 42"), "{eml}");
         assert!(eml.contains("In-Reply-To: <prev@example.com>"), "{eml}");
 
@@ -1143,9 +1173,9 @@ mod tests {
             .format(|f| {
                 f.html_body("<h1>Hi</h1>").text_body("Hi").custom("text/calendar", "BEGIN:VCALENDAR\r\nEND:VCALENDAR");
             })
-            .render_with(&MailerDefaults::default(), true, true)
+            .render_with(&MailerDefaults::default(), RenderOptions::default())
             .unwrap();
-        let eml = String::from_utf8(multi.to_rfc822(false).unwrap()).unwrap();
+        let eml = String::from_utf8(multi.to_rfc822().unwrap()).unwrap();
         assert!(eml.contains("text/plain") && eml.contains("text/html") && eml.contains("text/calendar"), "{eml}");
         assert!(eml.find("text/plain").unwrap() < eml.find("text/html").unwrap(), "{eml}");
     }

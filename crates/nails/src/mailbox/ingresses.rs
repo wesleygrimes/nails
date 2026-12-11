@@ -4,6 +4,7 @@
 //! Requests bypass CSRF protection and require the matching [`Ingress`] to be configured.
 
 use std::collections::BTreeMap;
+use std::str::FromStr;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -88,6 +89,14 @@ impl Ingress {
             "mandrill" => Some(Self::Mandrill),
             _ => None,
         }
+    }
+}
+
+impl FromStr for Ingress {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::parse(s).ok_or_else(|| Error::Mailbox(MailboxError::Other(format!("unknown Action Mailbox ingress {s:?}"))))
     }
 }
 

@@ -69,6 +69,7 @@ impl BounceMessage for MessageDelivery {
 }
 
 /// Processing context passed to [`Mailbox`] callbacks and [`Mailbox::process`].
+#[derive(Debug)]
 pub struct MailboxCtx<'a> {
     inbound_email: &'a mut InboundEmail,
     mail: ParsedMail,
@@ -142,6 +143,12 @@ type MailboxNextFn<'a, M> = Box<dyn FnOnce(&mut M, &mut MailboxCtx<'_>) -> Resul
 
 /// Continuation passed to [`Mailbox::around_processing`].
 pub struct MailboxNext<'a, M>(MailboxNextFn<'a, M>);
+
+impl<M> fmt::Debug for MailboxNext<'_, M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MailboxNext").finish_non_exhaustive()
+    }
+}
 
 impl<M> MailboxNext<'_, M> {
     pub fn call(self, mailbox: &mut M, ctx: &mut MailboxCtx<'_>) -> Result<()> {

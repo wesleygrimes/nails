@@ -26,7 +26,8 @@ pub fn capture_emails(block: impl FnOnce()) -> Vec<Message> {
     all.into_iter().skip(before_count).collect()
 }
 
-/// `ActionMailer::TestHelper#assert_emails(number) { ... }` (delivers enqueued emails in block like Rails).
+/// `ActionMailer::TestHelper#assert_emails(number) { ... }`: asserts that
+/// running `block` delivers exactly `n` emails immediately (`deliver_now` / `deliver_enqueued_emails`).
 #[track_caller]
 pub fn assert_emails<T>(n: i64, block: impl FnOnce() -> T) -> T {
     let before_count = deliveries().len() as i64;

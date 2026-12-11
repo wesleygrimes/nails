@@ -1,5 +1,6 @@
 //! `ActionMailbox::TestHelper` and `ActionMailbox::TestCase`.
 
+use std::fmt;
 use std::marker::PhantomData;
 use std::path::PathBuf;
 
@@ -71,6 +72,12 @@ pub fn receive_inbound_email_from_mail(builder: InboundMailBuilder) -> Result<In
 /// Unit test harness for a specific [`Mailbox`] (`ActionMailbox::TestCase`),
 /// bypassing global router lookup to test one mailbox in isolation.
 pub struct MailboxTest<M: Mailbox>(PhantomData<M>);
+
+impl<M: Mailbox> fmt::Debug for MailboxTest<M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("MailboxTest").field(&M::class_name()).finish()
+    }
+}
 
 impl<M: Mailbox> MailboxTest<M> {
     /// Creates an [`InboundEmail`] from raw RFC 822 source and processes it with `M::receive`.

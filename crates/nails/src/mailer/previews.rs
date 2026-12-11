@@ -1,6 +1,7 @@
 //! `ActionMailer::Preview`, `InlinePreviewInterceptor`, `/rails/mailers` &
 //! `/nails/mailers`, and the development inbox at `/nails/mails`.
 
+use std::fmt;
 use std::sync::{Arc, OnceLock, RwLock};
 
 use base64::Engine;
@@ -23,6 +24,7 @@ pub trait PreviewInterceptor: Send + Sync {
 
 /// `ActionMailer::InlinePreviewInterceptor`: converts `<img src="cid:...">` references
 /// in the HTML part into inline `data:<mime>;base64,...` URLs for browser previews.
+#[derive(Clone, Copy, Debug, Default)]
 pub struct InlinePreviewInterceptor;
 
 impl InlinePreviewInterceptor {
@@ -64,6 +66,12 @@ type PreviewFn = Arc<dyn Fn(&Params) -> Result<Message> + Send + Sync>;
 /// `p.add("user_mailer/welcome", || Ok(UserMailer::welcome(&User::first()?.unwrap())))`.
 #[derive(Clone, Default)]
 pub struct MailerPreviews(Vec<(String, PreviewFn)>);
+
+impl fmt::Debug for MailerPreviews {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MailerPreviews").field("names", &self.names()).finish()
+    }
+}
 
 impl MailerPreviews {
     /// Registers a zero-argument preview returning a [`crate::Mail`].
@@ -195,7 +203,7 @@ pub(crate) fn previews_page(path: &str, params: &Params, interceptors: &[Arc<dyn
                             .header("content-disposition", &format!("attachment; filename=\"{}\"", att.filename.replace('"', ""))),
                     );
                 }
-                match m.to_rfc822(false) {
+                match m.to_rfc822() {
                     Ok(eml) => {
                         let slug = dl_name.replace('/', "_");
                         Response::new(200, "message/rfc822", eml).header("content-disposition", &format!("attachment; filename=\"{slug}.eml\""))
@@ -274,7 +282,7 @@ pub(crate) fn inbox(root: &std::path::Path, path: &str) -> Option<Response> {
         };
         return Some(page(200, "Mail inbox", body));
     }
-    if id.contains('/') || id.contains("..") {
+    if id.contains(['/', '\\']) || id.contains("..") {
         return None;
     }
     let m = read(&dir.join(format!("{id}.json")))?;
@@ -292,7 +300,7 @@ mod tests {
     fn inline_preview_interceptor_replaces_single_and_double_quoted_cid() {
         let mut msg = Message {
             html: Some(r#"<img src="cid:logo.png"><img SRC='cid:badge.png'><img src="cid:missing.png">"#.into()),
-            attachments: vec![Attachment::new("logo.png", b"PNG1".to_vec(), true), Attachment::new("badge.png", b"PNG2".to_vec(), true)],
+            attachments: vec![Attachment::inline("logo.png", b"PNG1".to_vec()), Attachment::inline("badge.png", b"PNG2".to_vec())],
             ..Default::default()
         };
         InlinePreviewInterceptor::transform(&mut msg);

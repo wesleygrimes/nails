@@ -1749,6 +1749,9 @@ fn expand_mailer(attr: TokenStream, item_impl: syn::ItemImpl) -> syn::Result<pro
     if let Some((trait_path, _)) = &item_impl.trait_ {
         return Err(syn::Error::new_spanned(trait_path, "#[nails::mailer] must be applied to an inherent `impl MyMailer { ... }` block, not a trait impl"));
     }
+    if !item_impl.generics.params.is_empty() {
+        return Err(syn::Error::new_spanned(&item_impl.generics, "#[nails::mailer] does not support generic mailer impl blocks"));
+    }
 
     let self_ty = item_impl.self_ty.clone();
     let self_ident = last_type_ident(&self_ty).ok_or_else(|| syn::Error::new_spanned(&self_ty, "#[nails::mailer] requires a named mailer struct"))?;
@@ -1805,13 +1808,19 @@ fn expand_mailer(attr: TokenStream, item_impl: syn::ItemImpl) -> syn::Result<pro
                 if !matches!(recv.kind, syn::ReceiverKind::Reference(..)) {
                     return Err(syn::Error::new_spanned(recv, "#[nails::mailer] action methods must take `&mut self` or `&self`"));
                 }
+                if let Some(asyncness) = &method.sig.asyncness {
+                    return Err(syn::Error::new_spanned(asyncness, "#[nails::mailer] action methods must be synchronous (remove `async`)"));
+                }
+                if !method.sig.generics.params.is_empty() {
+                    return Err(syn::Error::new_spanned(&method.sig.generics, "#[nails::mailer] action methods cannot declare generic parameters"));
+                }
 
                 let action_ident = method.sig.ident.clone();
                 let internal_ident = format_ident!("__nails_action_{action_ident}");
                 let user_params = &typed_args[..typed_args.len() - 1];
 
                 let mut wrapper_params: Vec<proc_macro2::TokenStream> = Vec::with_capacity(user_params.len());
-                let mut serialize_exprs: Vec<proc_macro2::TokenStream> = Vec::with_capacity(user_params.len());
+                let mut serialize_stmts: Vec<proc_macro2::TokenStream> = Vec::with_capacity(user_params.len());
                 let mut deserialize_stmts: Vec<proc_macro2::TokenStream> = Vec::with_capacity(user_params.len());
                 let mut call_args: Vec<Ident> = Vec::with_capacity(user_params.len());
 
@@ -1819,19 +1828,32 @@ fn expand_mailer(attr: TokenStream, item_impl: syn::ItemImpl) -> syn::Result<pro
                     let param_ident = format_ident!("__arg_{idx}");
                     let param_ty = &param.ty;
                     wrapper_params.push(quote! { #param_ident: #param_ty });
-                    serialize_exprs.push(quote! {
-                        ::nails::__private::serde_json::to_value(&#param_ident)
-                            .expect("mailer action argument must serialize to JSON")
+                    serialize_stmts.push(quote! {
+                        __args.push(::nails::__private::serde_json::to_value(&#param_ident).map_err(|e| {
+                            ::std::format!("failed to serialize argument {} for {}#{}: {e}", #idx, <#self_ty as ::nails::Mailer>::class_name(), #fn_name)
+                        })?);
                     });
                     deserialize_stmts.push(quote! {
                         let #param_ident: #param_ty = ::nails::__private::serde_json::from_value(
                             args.get(#idx).cloned().unwrap_or(::nails::__private::serde_json::Value::Null)
                         ).map_err(|e| ::nails::Error::Mailer(::nails::MailError::InvalidMessage(
-                            format!("invalid argument {} for {}#{}: {e}", #idx, <Self as ::nails::Mailer>::class_name(), #fn_name)
+                            ::std::format!("invalid argument {} for {}#{}: {e}", #idx, <Self as ::nails::Mailer>::class_name(), #fn_name)
                         )))?;
                     });
                     call_args.push(param_ident);
                 }
+
+                let serialize_args_expr = if serialize_stmts.is_empty() {
+                    quote! { ::std::result::Result::Ok(::std::vec::Vec::new()) }
+                } else {
+                    quote! {
+                        (|| -> ::std::result::Result<::std::vec::Vec<::nails::Json>, ::std::string::String> {
+                            let mut __args = ::std::vec::Vec::new();
+                            #(#serialize_stmts)*
+                            ::std::result::Result::Ok(__args)
+                        })()
+                    }
+                };
 
                 let doc_attrs: Vec<syn::Attribute> = method.attrs.iter().filter(|a| a.path().is_ident("doc")).cloned().collect();
                 static_action_fns.push(quote! {
@@ -1839,7 +1861,7 @@ fn expand_mailer(attr: TokenStream, item_impl: syn::ItemImpl) -> syn::Result<pro
                     #(#doc_attrs)*
                     #[allow(dead_code)]
                     pub fn #action_ident(#(#wrapper_params),*) -> ::nails::MessageDelivery {
-                        <Self as ::nails::Mailer>::action(#fn_name, vec![#(#serialize_exprs),*])
+                        ::nails::MessageDelivery::try_new::<Self>(#fn_name, ::std::option::Option::None, #serialize_args_expr)
                     }
                 });
                 with_action_fns.push(quote! {
@@ -1847,8 +1869,11 @@ fn expand_mailer(attr: TokenStream, item_impl: syn::ItemImpl) -> syn::Result<pro
                     #(#doc_attrs)*
                     #[allow(dead_code)]
                     pub fn #action_ident(&self, #(#wrapper_params),*) -> ::nails::MessageDelivery {
-                        <#self_ty as ::nails::Mailer>::with(self.params.clone())
-                            .action(#fn_name, vec![#(#serialize_exprs),*])
+                        ::nails::MessageDelivery::try_new::<#self_ty>(
+                            #fn_name,
+                            ::std::option::Option::Some(self.params.clone()),
+                            #serialize_args_expr,
+                        )
                     }
                 });
                 dispatch_arms.push(quote! {
@@ -1899,7 +1924,7 @@ fn expand_mailer(attr: TokenStream, item_impl: syn::ItemImpl) -> syn::Result<pro
                 match action {
                     #(#dispatch_arms)*
                     other => ::std::result::Result::Err(::nails::Error::Mailer(::nails::MailError::UnknownMailer(
-                        format!("unknown action {other:?} on {}", <Self as ::nails::Mailer>::class_name())
+                        ::std::format!("unknown action {other:?} on {}", <Self as ::nails::Mailer>::class_name())
                     ))),
                 }
             }
@@ -1919,7 +1944,11 @@ fn expand_mailer(attr: TokenStream, item_impl: syn::ItemImpl) -> syn::Result<pro
             impl #with_struct_ident {
                 #(#with_action_fns)*
 
-                pub fn action(&self, action: impl Into<String>, args: ::std::vec::Vec<::nails::Json>) -> ::nails::MessageDelivery {
+                pub fn action(
+                    &self,
+                    action: impl ::std::convert::Into<::std::string::String>,
+                    args: ::std::vec::Vec<::nails::Json>,
+                ) -> ::nails::MessageDelivery {
                     <#self_ty as ::nails::Mailer>::with(self.params.clone()).action(action, args)
                 }
             }

@@ -22,6 +22,7 @@ mod previews;
 mod rfc5322;
 pub mod testing;
 
+use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
@@ -55,6 +56,16 @@ pub struct MailerConfig {
     delivery: delivery::DeliveryConfig,
     preview_interceptors: Vec<Arc<dyn PreviewInterceptor>>,
     mailers: Vec<fn()>,
+}
+
+impl fmt::Debug for MailerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MailerConfig")
+            .field("delivery", &self.delivery)
+            .field("preview_interceptors", &self.preview_interceptors.iter().map(|i| i.name()).collect::<Vec<_>>())
+            .field("registered_mailers_count", &self.mailers.len())
+            .finish()
+    }
 }
 
 impl Default for MailerConfig {
@@ -205,15 +216,17 @@ pub fn config() -> MailerConfig {
     CONFIG.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone().unwrap_or_default()
 }
 
-/// Mutates the active [`MailerConfig`] atomically.
+/// Mutates the active [`MailerConfig`].
 pub fn configure(f: impl FnOnce(&mut MailerConfig)) {
-    let mut guard = CONFIG.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let cfg = guard.get_or_insert_with(MailerConfig::default);
-    f(cfg);
-    for reg in cfg.mailers.drain(..) {
+    let mut cfg = config();
+    f(&mut cfg);
+    let mailers = std::mem::take(&mut cfg.mailers);
+    let delivery = cfg.delivery.clone();
+    *CONFIG.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cfg);
+    for reg in mailers {
         reg();
     }
-    delivery::install_delivery_config(cfg.delivery.clone());
+    delivery::install_delivery_config(delivery);
 }
 
 /// Resets all Action Mailer configuration (delivery settings and preview interceptors) to defaults.

@@ -2,6 +2,8 @@
 //! address formatting (`ActionMailer::Base#email_address_with_name`).
 
 use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::str::FromStr;
 
 use mail_parser::{Address, ContentType, HeaderForm, HeaderName, MessageParser, MessagePart, MimeHeaders, PartType};
 
@@ -51,6 +53,22 @@ impl fmt::Display for MailAddress {
 impl PartialEq for MailAddress {
     fn eq(&self, other: &Self) -> bool {
         self.address.eq_ignore_ascii_case(&other.address)
+    }
+}
+
+impl Hash for MailAddress {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        for byte in self.address.bytes() {
+            byte.to_ascii_lowercase().hash(state);
+        }
+    }
+}
+
+impl FromStr for MailAddress {
+    type Err = crate::Error;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        Self::parse(s).ok_or_else(|| crate::Error::Mailer(crate::mailer::message::MailError::InvalidMessage(format!("invalid email address {s:?}"))))
     }
 }
 

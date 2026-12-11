@@ -1,5 +1,6 @@
 //! `ActionMailbox::Router` and `ActionMailbox::Router::Route`.
 
+use std::fmt;
 use std::sync::Arc;
 
 use regex::Regex;
@@ -71,6 +72,12 @@ pub struct Route {
     receiver: ReceiveFn,
 }
 
+impl fmt::Debug for Route {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Route").field("mailbox_name", &self.mailbox_name).finish_non_exhaustive()
+    }
+}
+
 impl Route {
     pub fn new<M: Mailbox>(matcher: impl IntoRouteMatcher) -> Self {
         Self { matcher: matcher.into_match_fn(), mailbox_name: M::class_name(), receiver: Arc::new(|email| receive::<M>(email)) }
@@ -91,7 +98,7 @@ impl Route {
 
 /// `ActionMailbox::Router`: holds ordered routes and dispatches inbound emails
 /// to the first matching [`Mailbox`].
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Router {
     routes: Vec<Route>,
 }
@@ -106,6 +113,14 @@ impl Router {
         self
     }
 
+    /// Registers a regex route, returning an error if `pattern` is not a valid regex.
+    pub fn try_routing_regex<M: Mailbox>(&mut self, pattern: &str) -> Result<&mut Self> {
+        let re = Regex::new(pattern).map_err(|e| Error::Mailbox(MailboxError::RoutingError(format!("invalid mailbox route regex {pattern:?}: {e}"))))?;
+        Ok(self.routing::<M>(re))
+    }
+
+    /// Registers a boot-time regex route. Panics if `pattern` is not a valid regex;
+    /// use [`Self::try_routing_regex`] for dynamic patterns.
     pub fn routing_regex<M: Mailbox>(&mut self, pattern: &str) -> &mut Self {
         let re = Regex::new(pattern).unwrap_or_else(|e| panic!("invalid mailbox route regex {pattern:?}: {e}"));
         self.routing::<M>(re)

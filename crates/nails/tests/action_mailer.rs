@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nails::mailer::{
-    DeliveryMethod, DeliveryOptions, FileSettings, Mail, MailError, MailInterceptor, MailObserver, MailerConfig, MailerCtx, MailerDefaults, MailerDeliveryJob,
-    MailerPreviews, Message, PreviewInterceptor, configure, deliver_all_later, preview_with_params,
+    DeliveryMethod, DeliveryOptions, FileSettings, Mail, MailError, MailInterceptor, MailObserver, MailerConfig, MailerCtx, MailerDefaults, MailerPreviews,
+    Message, PreviewInterceptor, SmtpSettings, configure, deliver_all_later, preview_with_params,
 };
 use nails::prelude::*;
 use nails::testing::{
@@ -471,6 +471,37 @@ fn test_previews_and_downloads_and_helpers() {
         c.unregister_preview_interceptor("tag_preview").reset_preview_interceptors().clear_show_previews();
     });
 
-    // Verify MailerDeliveryJob wire name
-    assert_eq!(MailerDeliveryJob::name(), "MailerDeliveryJob");
+    // `#[nails::mailer(name = "...")]` + fallible argument serialization (no panic).
+    #[derive(Default)]
+    struct AlertsMailer;
+
+    struct UnserializableArg;
+    impl serde::Serialize for UnserializableArg {
+        fn serialize<S: serde::Serializer>(&self, _serializer: S) -> std::result::Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("cannot serialize arg"))
+        }
+    }
+    impl<'de> serde::Deserialize<'de> for UnserializableArg {
+        fn deserialize<D: serde::Deserializer<'de>>(_deserializer: D) -> std::result::Result<Self, D::Error> {
+            Ok(Self)
+        }
+    }
+
+    #[nails::mailer(name = "Custom::AlertsMailer")]
+    impl AlertsMailer {
+        pub fn alert(&mut self, _arg: UnserializableArg, ctx: &mut MailerCtx) -> Mail {
+            ctx.mail().body("alert").to("ops@example.com")
+        }
+    }
+
+    let delivery = AlertsMailer::alert(UnserializableArg);
+    assert_eq!(delivery.mailer_class(), "Custom::AlertsMailer");
+    assert!(matches!(delivery.message(), Err(Error::Mailer(MailError::InvalidMessage(_)))));
+    assert!(matches!(delivery.deliver_later(), Err(Error::Mailer(MailError::InvalidMessage(_)))));
+
+    // SmtpSettings redacts password in Debug output.
+    let smtp = SmtpSettings { password: Some("top-secret-smtp".into()), ..SmtpSettings::default() };
+    let dbg = format!("{smtp:?}");
+    assert!(!dbg.contains("top-secret-smtp"), "{dbg}");
+    assert!(dbg.contains("[REDACTED]"), "{dbg}");
 }

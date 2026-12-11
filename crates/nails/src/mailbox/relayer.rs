@@ -1,5 +1,6 @@
 //! `ActionMailbox::Relayer` and Exim / Postfix / Qmail CLI ingress tasks.
 
+use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
@@ -39,13 +40,25 @@ impl RelayerResult {
 
 /// `ActionMailbox::Relayer`: POSTs raw `message/rfc822` email source over HTTP/HTTPS
 /// to the Relay ingress using HTTP Basic authentication.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Relayer {
     pub url: String,
     pub username: String,
     pub password: String,
     pub open_timeout: Duration,
     pub read_timeout: Duration,
+}
+
+impl fmt::Debug for Relayer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Relayer")
+            .field("url", &self.url)
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field("open_timeout", &self.open_timeout)
+            .field("read_timeout", &self.read_timeout)
+            .finish()
+    }
 }
 
 impl Relayer {
@@ -164,6 +177,9 @@ fn io_err(e: io::Error) -> RelayerResult {
 }
 
 fn parse_url(url: &str) -> std::result::Result<(bool, String, u16, String), String> {
+    if url.contains(['\r', '\n']) {
+        return Err(format!("invalid newline in URL {url:?}"));
+    }
     let (https, rest) = url
         .strip_prefix("https://")
         .map(|r| (true, r))
@@ -174,9 +190,18 @@ fn parse_url(url: &str) -> std::result::Result<(bool, String, u16, String), Stri
         return Err(format!("missing host in {url:?}"));
     }
     let default_port = if https { 443 } else { 80 };
-    let (host, port) = if let Some(end) = authority.rfind(']') {
-        let port = authority[end + 1..].strip_prefix(':').map_or(Ok(default_port), |p| p.parse().map_err(|_| format!("invalid port in {url:?}")))?;
-        (authority[..=end].trim_matches(['[', ']']).to_string(), port)
+    let (host, port) = if let Some(rest_v6) = authority.strip_prefix('[') {
+        let Some((addr, suffix)) = rest_v6.split_once(']') else {
+            return Err(format!("unclosed IPv6 literal in {url:?}"));
+        };
+        let port = if suffix.is_empty() {
+            default_port
+        } else if let Some(p) = suffix.strip_prefix(':') {
+            p.parse().map_err(|_| format!("invalid port in {url:?}"))?
+        } else {
+            return Err(format!("invalid IPv6 host suffix in {url:?}"));
+        };
+        (addr.to_string(), port)
     } else if let Some((h, p)) = authority.rsplit_once(':') {
         (h.to_string(), p.parse().map_err(|_| format!("invalid port in {url:?}"))?)
     } else {
@@ -247,5 +272,18 @@ mod tests {
         assert_eq!(run_ingress_command("action_mailbox:ingress:exim", None, None, b""), ("URL and INGRESS_PASSWORD are required".into(), 64));
         assert_eq!(run_ingress_command("action_mailbox:ingress:postfix", None, None, b""), ("4.3.5 URL and INGRESS_PASSWORD are required".into(), 1));
         assert_eq!(run_ingress_command("action_mailbox:ingress:qmail", None, None, b""), ("URL and INGRESS_PASSWORD are required".into(), 111));
+    }
+
+    #[test]
+    fn relayer_redacts_password_in_debug_and_validates_urls() {
+        let relayer = Relayer::new("https://example.com/relay", "super-secret-pw");
+        let debug = format!("{relayer:?}");
+        assert!(!debug.contains("super-secret-pw"), "{debug}");
+        assert!(debug.contains("[REDACTED]"), "{debug}");
+
+        assert_eq!(parse_url("http://[::1]:3000/relay").unwrap(), (false, "::1".into(), 3000, "/relay".into()));
+        assert_eq!(parse_url("https://[::1]/relay").unwrap(), (true, "::1".into(), 443, "/relay".into()));
+        assert!(parse_url("http://[::1]junk/relay").is_err());
+        assert!(parse_url("http://example.com/relay\r\nX-Injected: 1").is_err());
     }
 }

@@ -2,6 +2,7 @@
 //! [`MailDeliveryJob`] (`test`, `file`, `smtp`, `sendmail`, and custom [`DeliveryMethod`]).
 
 use std::collections::HashMap;
+use std::fmt;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -14,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::jobs::{EnqueuedJob, Job};
-use crate::mailer::message::{DeliveryOptions, Mail, MailError, MailerDefaults, Message};
+use crate::mailer::message::{DeliveryOptions, Mail, MailError, MailerDefaults, Message, RenderOptions};
 
 /// Pluggable mail delivery backend (`ActionMailer::Base.add_delivery_method`).
 pub trait DeliveryMethod: Send + Sync {
@@ -41,7 +42,7 @@ pub enum SmtpAuthentication {
 }
 
 /// `config.action_mailer.smtp_settings`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SmtpSettings {
     pub address: String,
     pub port: u16,
@@ -53,6 +54,23 @@ pub struct SmtpSettings {
     pub tls: bool,
     pub open_timeout_secs: Option<u64>,
     pub read_timeout_secs: Option<u64>,
+}
+
+impl fmt::Debug for SmtpSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SmtpSettings")
+            .field("address", &self.address)
+            .field("port", &self.port)
+            .field("domain", &self.domain)
+            .field("user_name", &self.user_name)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("authentication", &self.authentication)
+            .field("enable_starttls_auto", &self.enable_starttls_auto)
+            .field("tls", &self.tls)
+            .field("open_timeout_secs", &self.open_timeout_secs)
+            .field("read_timeout_secs", &self.read_timeout_secs)
+            .finish()
+    }
 }
 
 impl Default for SmtpSettings {
@@ -126,6 +144,30 @@ impl Default for DeliveryConfig {
     }
 }
 
+impl fmt::Debug for DeliveryConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeliveryConfig")
+            .field("delivery_method", &self.delivery_method)
+            .field("perform_deliveries", &self.perform_deliveries)
+            .field("raise_delivery_errors", &self.raise_delivery_errors)
+            .field("show_previews", &self.show_previews)
+            .field("default_options", &self.default_options)
+            .field("smtp_settings", &self.smtp_settings)
+            .field("file_settings", &self.file_settings)
+            .field("sendmail_settings", &self.sendmail_settings)
+            .field("custom_methods", &self.custom_methods.keys().collect::<Vec<_>>())
+            .field("interceptors", &self.interceptors.iter().map(|i| i.name()).collect::<Vec<_>>())
+            .field("observers", &self.observers.iter().map(|o| o.name()).collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeliveryMode {
+    Standard,
+    Force,
+}
+
 impl DeliveryConfig {
     pub fn resolved_delivery_method(&self) -> String {
         if let Some(m) = &self.delivery_method {
@@ -177,22 +219,22 @@ impl Mail {
     /// Renders the HTML, text, and custom parts into a [`Message`] using active global defaults.
     pub fn render(&self) -> Result<Message> {
         let cfg = delivery_config();
-        self.render_with(&cfg.default_options, cfg.perform_deliveries, cfg.raise_delivery_errors)
+        self.render_with(&cfg.default_options, RenderOptions { perform_deliveries: cfg.perform_deliveries, raise_delivery_errors: cfg.raise_delivery_errors })
     }
 
     pub fn deliver_now(self) -> Result<Message> {
-        self.deliver_now_inner(false)
+        self.deliver_now_inner(DeliveryMode::Standard)
     }
 
     pub fn deliver_now_bang(self) -> Result<Message> {
-        self.deliver_now_inner(true)
+        self.deliver_now_inner(DeliveryMode::Force)
     }
 
-    fn deliver_now_inner(self, force: bool) -> Result<Message> {
+    fn deliver_now_inner(self, mode: DeliveryMode) -> Result<Message> {
         let started = Instant::now();
         let mut message = self.render()?;
         crate::log(format!("{}: processed outbound mail in {:.1}ms", message.mailer, started.elapsed().as_secs_f64() * 1000.0));
-        deliver_message(&mut message, force)?;
+        deliver_message(&mut message, mode)?;
         Ok(message)
     }
 
@@ -217,11 +259,11 @@ impl Mail {
 
 impl Message {
     pub fn deliver(&self) -> Result<()> {
-        deliver_message(&mut self.clone(), false)
+        deliver_message(&mut self.clone(), DeliveryMode::Standard)
     }
 
     pub fn deliver_bang(&self) -> Result<()> {
-        deliver_message(&mut self.clone(), true)
+        deliver_message(&mut self.clone(), DeliveryMode::Force)
     }
 }
 
@@ -233,14 +275,15 @@ pub struct MailDeliveryJob {
 
 impl Job for MailDeliveryJob {
     fn perform(&mut self, _ctx: &mut crate::jobs::JobCtx) -> Result<()> {
-        let force = self.message.force_delivery;
-        deliver_message(&mut self.message, force)
+        let mode = if self.message.force_delivery { DeliveryMode::Force } else { DeliveryMode::Standard };
+        deliver_message(&mut self.message, mode)
     }
 }
 
 /// Full Rails delivery pipeline: interceptors -> `perform_deliveries` -> transport ->
 /// `raise_delivery_errors` -> observers.
-pub(crate) fn deliver_message(message: &mut Message, force: bool) -> Result<()> {
+pub(crate) fn deliver_message(message: &mut Message, mode: DeliveryMode) -> Result<()> {
+    let force = matches!(mode, DeliveryMode::Force);
     let cfg = delivery_config();
 
     for interceptor in &cfg.interceptors {
@@ -315,7 +358,7 @@ fn deliver_via_file(cfg: &DeliveryConfig, message: &Message) -> Result<()> {
     let bytes = if ext.eq_ignore_ascii_case(".json") {
         serde_json::to_vec_pretty(message).map_err(|e| Error::Other(format!("failed to serialize mail: {e}")))?
     } else {
-        message.to_rfc822(false)?
+        message.to_rfc822()?
     };
     std::fs::write(&path, bytes)?;
     Ok(())
@@ -323,7 +366,7 @@ fn deliver_via_file(cfg: &DeliveryConfig, message: &Message) -> Result<()> {
 
 fn deliver_via_sendmail(cfg: &DeliveryConfig, message: &Message) -> Result<()> {
     let settings = &cfg.sendmail_settings;
-    let rfc822 = message.to_rfc822(false)?;
+    let rfc822 = message.to_rfc822()?;
     let mut cmd = Command::new(&settings.location);
     cmd.args(&settings.arguments);
     let envelope_from = message.envelope_from();

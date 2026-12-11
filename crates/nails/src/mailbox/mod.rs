@@ -11,6 +11,7 @@ mod relayer;
 mod router;
 pub mod testing;
 
+use std::fmt;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -57,6 +58,22 @@ pub struct MailboxConfig {
     pub mandrill_api_key: Option<String>,
 }
 
+impl fmt::Debug for MailboxConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MailboxConfig")
+            .field("ingress", &self.ingress)
+            .field("incinerate", &self.incinerate)
+            .field("incinerate_after", &self.incinerate_after)
+            .field("queues", &self.queues)
+            .field("storage_service", &self.storage_service)
+            .field("has_custom_store", &self.custom_store.is_some())
+            .field("ingress_password", &self.ingress_password.as_ref().map(|_| "[REDACTED]"))
+            .field("mailgun_signing_key", &self.mailgun_signing_key.as_ref().map(|_| "[REDACTED]"))
+            .field("mandrill_api_key", &self.mandrill_api_key.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
 impl Default for MailboxConfig {
     fn default() -> Self {
         Self {
@@ -87,12 +104,15 @@ pub fn config() -> MailboxConfig {
     STATE.read().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().map_or_else(MailboxConfig::default, |s| s.config.clone())
 }
 
-/// Mutates the active Action Mailbox configuration and routes atomically.
+/// Mutates the active Action Mailbox configuration and routes.
 pub fn configure(f: impl FnOnce(&mut ActionMailbox)) {
+    let mut builder = {
+        let guard = STATE.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref().map_or_else(ActionMailbox::default, |s| ActionMailbox { config: s.config.clone(), router: s.router.clone() })
+    };
+    f(&mut builder);
     let mut guard = STATE.write().unwrap_or_else(std::sync::PoisonError::into_inner);
     let state = guard.get_or_insert_with(MailboxState::default);
-    let mut builder = ActionMailbox { config: state.config.clone(), router: state.router.clone() };
-    f(&mut builder);
     state.config = builder.config;
     state.router = builder.router;
 }
@@ -118,7 +138,7 @@ pub fn mailbox_for(inbound_email: &InboundEmail) -> Result<Option<&'static str>>
 }
 
 /// Configuration and routing builder passed to `Application::mailbox(|m| ...)` and [`configure`].
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct ActionMailbox {
     config: MailboxConfig,
     router: Router,
@@ -199,6 +219,11 @@ impl ActionMailbox {
         self
     }
 
+    pub fn try_routing_regex<M: Mailbox>(&mut self, pattern: &str) -> Result<&mut Self> {
+        self.router.try_routing_regex::<M>(pattern)?;
+        Ok(self)
+    }
+
     pub fn routing_regex<M: Mailbox>(&mut self, pattern: &str) -> &mut Self {
         self.router.routing_regex::<M>(pattern);
         self
@@ -219,8 +244,12 @@ impl ActionMailbox {
         self
     }
 
-    pub(crate) fn install(self, enabled: bool) {
-        *STATE.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(MailboxState { config: self.config, router: self.router, enabled });
+    pub(crate) fn install(self) {
+        *STATE.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(MailboxState { config: self.config, router: self.router, enabled: true });
+    }
+
+    pub(crate) fn install_disabled(self) {
+        *STATE.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(MailboxState { config: self.config, router: self.router, enabled: false });
     }
 }
 

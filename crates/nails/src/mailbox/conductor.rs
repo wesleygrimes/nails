@@ -4,10 +4,10 @@
 //! Returns `403 Forbidden` outside the development environment, matching `Rails::Conductor::BaseController`.
 
 use crate::controller::{Request, Response};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::mailbox::inbound_email::InboundEmail;
 use crate::mailbox::ingresses::parse_multipart_form;
-use crate::mailer::{Attachment, Message};
+use crate::mailer::{Attachment, MailError, Message};
 use crate::params::Params;
 use crate::view::{dev_page, h};
 
@@ -97,12 +97,12 @@ impl InboundMailBuilder {
     }
 
     pub fn attach(mut self, filename: impl Into<String>, body: impl Into<Vec<u8>>) -> Self {
-        self.msg.attachments.push(Attachment::new(filename, body, false));
+        self.msg.attachments.push(Attachment::new(filename, body));
         self
     }
 
     pub fn attach_inline(mut self, filename: impl Into<String>, body: impl Into<Vec<u8>>) -> Self {
-        self.msg.attachments.push(Attachment::new(filename, body, true));
+        self.msg.attachments.push(Attachment::inline(filename, body));
         self
     }
 
@@ -113,14 +113,16 @@ impl InboundMailBuilder {
 
     /// Renders this builder to raw RFC 5322 bytes with `Bcc` preserved in headers.
     pub fn to_rfc822(&self) -> Result<Vec<u8>> {
-        let now = jiff::tz::Offset::UTC.to_timestamp(crate::now()).expect("UTC civil time");
+        let now =
+            jiff::tz::Offset::UTC.to_timestamp(crate::now()).map_err(|e| Error::Mailer(MailError::InvalidMessage(format!("invalid UTC timestamp: {e}"))))?;
         let mut msg = self.msg.clone();
         msg.id = crate::mailer::message_id(now.as_microsecond(), "example.com");
-        msg.date = jiff::fmt::rfc2822::to_string(&now.to_zoned_datetime(jiff::tz::TimeZone::UTC)).expect("RFC 2822 date");
+        msg.date = jiff::fmt::rfc2822::to_string(&now.to_zoned_datetime(jiff::tz::TimeZone::UTC))
+            .map_err(|e| Error::Mailer(MailError::InvalidMessage(format!("invalid RFC 2822 date: {e}"))))?;
         if msg.text.is_none() && msg.html.is_none() {
             msg.text = Some(String::new());
         }
-        msg.to_rfc822(true)
+        msg.to_rfc822_with_bcc()
     }
 }
 
@@ -148,7 +150,7 @@ pub(crate) fn handle_conductor(env: &str, request: &Request, params: &Params, bo
         ("GET", "/inbound_emails/sources/new") => Ok(new_source_form(prefix)),
         ("POST", "/inbound_emails/sources") => create_source(prefix, params),
         ("GET", rest) if rest.starts_with("/inbound_emails/") => {
-            let id_str = &rest["/inbound_emails/".len()..];
+            let id_str = rest.strip_prefix("/inbound_emails/")?;
             if id_str.contains('/') {
                 return None;
             }
@@ -233,7 +235,7 @@ fn create(prefix: &str, request: &Request, params: &Params, body: &[u8]) -> Resu
         for field in parse_multipart_form(ct, body) {
             if let Some(filename) = field.filename {
                 if !filename.is_empty() && !field.body.is_empty() {
-                    let mut att = Attachment::new(filename, field.body, false);
+                    let mut att = Attachment::new(filename, field.body);
                     if let Some(fct) = field.content_type {
                         att = att.with_content_type(fct);
                     }

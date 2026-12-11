@@ -60,6 +60,11 @@ impl Mailbox for SupportMailbox {
         } else if ctx.mail().subject() == Some("BOUNCE_NOW") {
             let reply = Mail::inline_body("Immediate bounce").to("sender@example.com").subject("Immediate bounce");
             ctx.bounce_now_with(reply)?;
+        } else if ctx.mail().subject() == Some("DOUBLE_BOUNCE") {
+            ctx.bounced_bang()?;
+            let reply = Mail::inline_body("Second bounce").to("sender@example.com").subject("Second bounce");
+            let err = ctx.bounce_with(reply).unwrap_err();
+            record(format!("double_bounce_err:{err}"));
         }
         Ok(())
     }
@@ -295,6 +300,23 @@ fn test_mailbox_callbacks_bounces_and_rescue() {
     let err = failing.route().unwrap_err();
     assert!(matches!(err, Error::RecordNotFound(_)));
     assert!(failing.is_failed());
+
+    // 6. Calling bounce_with after already finished returns Err and enqueues no second email.
+    take_events();
+    let email =
+        assert_enqueued_emails(0, || receive_inbound_email_from_mail(InboundMailBuilder::new().to("support@example.com").subject("DOUBLE_BOUNCE")).unwrap());
+    assert!(email.is_bounced());
+    assert!(take_events().iter().any(|e| e.starts_with("double_bounce_err:")));
+
+    // 7. try_routing_regex rejects invalid patterns without panicking, and MailboxConfig redacts secrets in Debug.
+    let mut bad_router = nails::mailbox::Router::new();
+    assert!(bad_router.try_routing_regex::<SupportMailbox>("[unclosed").is_err());
+    nails::mailbox::configure(|m| {
+        m.ingress_password("pw-secret").mailgun_signing_key("mg-secret").mandrill_api_key("md-secret");
+    });
+    let cfg_dbg = format!("{:?}", nails::mailbox::config());
+    assert!(!cfg_dbg.contains("pw-secret") && !cfg_dbg.contains("mg-secret") && !cfg_dbg.contains("md-secret"), "{cfg_dbg}");
+    assert!(cfg_dbg.contains("[REDACTED]"), "{cfg_dbg}");
 }
 
 // Rails: ActionMailbox::InboundEmail::Incineratable & IncinerationJob
@@ -345,6 +367,18 @@ fn test_incineration_lifecycle() {
     travel(Duration::from_hours(31 * 24), || {
         // Must not panic or propagate RecordNotFound.
         let _ = perform_enqueued_jobs_with(JobFilter::new().only::<IncinerationJob>());
+    });
+
+    // Concurrent reroute moving status back to Pending prevents a stale Incineration handle from deleting the row.
+    travel_to(base, || {
+        let mut stale = create_inbound_email_from_mail(InboundMailBuilder::new().to("a@example.com").subject("rerouted")).unwrap();
+        stale.delivered_bang().unwrap();
+        let mut concurrent = InboundEmail::find(stale.id).unwrap();
+        concurrent.pending_bang().unwrap();
+        travel(Duration::from_hours(31 * 24), || {
+            assert!(!stale.incinerate().unwrap());
+        });
+        assert_eq!(InboundEmail::find(stale.id).unwrap().status, InboundEmailStatus::Pending);
     });
 
     // Disabling incineration prevents scheduling IncinerationJob.
@@ -638,13 +672,9 @@ fn test_all_five_ingresses() {
 fn test_conductor_dev_and_non_dev() {
     let mut t = IntegrationTest::new(application);
 
-    // Outside development (test env) -> 403 Forbidden.
+    // Outside development (test env) -> 403 Forbidden on both /rails/ and /nails/ prefixes.
     t.get("/rails/conductor/action_mailbox/inbound_emails");
     t.assert_response(403);
-
-    // Exercise Conductor directly in development mode via nails::mailbox::conductor::handle_conductor-equivalent
-    // using a development Request through AppState is internal; verify via a development IntegrationTest-like dispatch
-    // by testing the public routes & checking 403 on both /rails/ and /nails/ prefixes.
     t.get("/nails/conductor/action_mailbox/inbound_emails");
     t.assert_response(403);
 }

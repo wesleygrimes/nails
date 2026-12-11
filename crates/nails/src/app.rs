@@ -295,13 +295,12 @@ impl Application {
         crate::mailer::install_previews(previews);
 
         let mut mailbox = crate::mailbox::ActionMailbox::default();
-        let mailbox_enabled = if let Some(configure) = self.mailbox {
+        if let Some(configure) = self.mailbox {
             configure(&mut mailbox);
-            true
+            mailbox.install();
         } else {
-            false
-        };
-        mailbox.install(mailbox_enabled);
+            mailbox.install_disabled();
+        }
     }
 
     /// Boots the app for the test suite: an in-memory database per thread
@@ -447,7 +446,19 @@ impl Application {
             let url = env_or_arg(&args, "URL");
             let password = env_or_arg(&args, "INGRESS_PASSWORD");
             let mut source = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut source);
+            if let Err(err) = std::io::Read::read_to_end(&mut std::io::stdin(), &mut source) {
+                let code = match command {
+                    "action_mailbox:ingress:exim" => 75,
+                    "action_mailbox:ingress:qmail" => 111,
+                    _ => 1,
+                };
+                if command == "action_mailbox:ingress:postfix" {
+                    print!("4.0.0 Error reading inbound email from stdin: {err}");
+                } else {
+                    print!("Error reading inbound email from stdin: {err}");
+                }
+                std::process::exit(code);
+            }
             let (msg, code) = crate::mailbox::run_ingress_command(command, url.as_deref(), password.as_deref(), &source);
             print!("{msg}");
             std::process::exit(code);

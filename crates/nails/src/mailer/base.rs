@@ -3,6 +3,7 @@
 //! [`MailerDeliveryJob`], and `deliver_all_later`.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -10,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::jobs::{EnqueuedJob, Job, JobCtx};
-use crate::mailer::delivery::{self, deliver_message};
+use crate::mailer::delivery::{self, DeliveryMode, deliver_message};
 use crate::mailer::message::{Attachment, DeliveryOptions, Mail, MailError, MailerDefaults, Message};
 
 /// Exact Rails error message when `deliver_later` is called after `MessageDelivery#message`.
@@ -85,12 +86,12 @@ impl MailerCtx {
 
     /// `attachments[filename] = body` (errors if called after `ctx.mail()`, matching `LateAttachmentsProxy`).
     pub fn attach(&mut self, filename: impl Into<String>, body: impl Into<Vec<u8>>) -> Result<&Attachment> {
-        self.push_attachment(Attachment::new(filename, body, false))
+        self.push_attachment(Attachment::new(filename, body))
     }
 
     /// `attachments.inline[filename] = body` (returns the attachment so templates can use `att.url()`).
     pub fn attach_inline(&mut self, filename: impl Into<String>, body: impl Into<Vec<u8>>) -> Result<&Attachment> {
-        self.push_attachment(Attachment::new(filename, body, true))
+        self.push_attachment(Attachment::inline(filename, body))
     }
 
     pub fn attach_with(&mut self, attachment: Attachment) -> Result<&Attachment> {
@@ -104,7 +105,7 @@ impl MailerCtx {
             )));
         }
         self.attachments.push(attachment);
-        Ok(self.attachments.last().expect("just pushed"))
+        self.attachments.last().ok_or_else(|| Error::Other("unreachable: empty attachments after push".into()))
     }
 
     /// Halts the current callback chain (`throw :abort`).
@@ -137,6 +138,12 @@ type MailerDeliverNextFn<'a, M> = Box<dyn FnOnce(&mut M, &mut MailerCtx, &mut Me
 /// Continuation passed to [`Mailer::around_action`].
 pub struct MailerActionNext<'a, M>(MailerActionNextFn<'a, M>);
 
+impl<M> fmt::Debug for MailerActionNext<'_, M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MailerActionNext").finish_non_exhaustive()
+    }
+}
+
 impl<M> MailerActionNext<'_, M> {
     pub fn call(self, mailer: &mut M, ctx: &mut MailerCtx) -> Result<Option<Mail>> {
         (self.0)(mailer, ctx)
@@ -145,6 +152,12 @@ impl<M> MailerActionNext<'_, M> {
 
 /// Continuation passed to [`Mailer::around_deliver`].
 pub struct MailerDeliverNext<'a, M>(MailerDeliverNextFn<'a, M>);
+
+impl<M> fmt::Debug for MailerDeliverNext<'_, M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MailerDeliverNext").finish_non_exhaustive()
+    }
+}
 
 impl<M> MailerDeliverNext<'_, M> {
     pub fn call(self, mailer: &mut M, ctx: &mut MailerCtx, message: &mut Message) -> Result<()> {
@@ -238,7 +251,7 @@ impl<M: Mailer> ParameterizedMailer<M> {
 
 trait ErasedMailerRunner: Send + Sync {
     fn process(&self, action: &str, params: Option<&serde_json::Value>, args: &[serde_json::Value]) -> Result<Option<Message>>;
-    fn deliver(&self, action: &str, params: Option<&serde_json::Value>, message: &mut Message, force: bool) -> Result<()>;
+    fn deliver(&self, action: &str, params: Option<&serde_json::Value>, message: &mut Message, mode: DeliveryMode) -> Result<()>;
     fn default_queue(&self) -> &'static str;
 }
 
@@ -296,7 +309,7 @@ impl<M: Mailer> ErasedMailerRunner for TypedMailerRunner<M> {
         }
     }
 
-    fn deliver(&self, action: &str, params: Option<&serde_json::Value>, message: &mut Message, force: bool) -> Result<()> {
+    fn deliver(&self, action: &str, params: Option<&serde_json::Value>, message: &mut Message, mode: DeliveryMode) -> Result<()> {
         let mut mailer = M::default();
         let mut ctx = MailerCtx::new(M::mailer_path(), action, params.cloned());
         let next = MailerDeliverNext(Box::new(move |m: &mut M, c: &mut MailerCtx, msg: &mut Message| {
@@ -304,7 +317,7 @@ impl<M: Mailer> ErasedMailerRunner for TypedMailerRunner<M> {
             if c.is_halted() {
                 return Ok(());
             }
-            deliver_message(msg, force)?;
+            deliver_message(msg, mode)?;
             if !c.is_halted() {
                 m.after_deliver(c, msg)?;
             }
@@ -334,13 +347,30 @@ pub struct MessageDelivery {
     mailer_class: String,
     action: String,
     params: Option<serde_json::Value>,
-    args: Vec<serde_json::Value>,
+    args: std::result::Result<Vec<serde_json::Value>, String>,
     runner: Arc<dyn ErasedMailerRunner>,
     processed: Arc<Mutex<ProcessedMessage>>,
 }
 
+impl fmt::Debug for MessageDelivery {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MessageDelivery")
+            .field("mailer_class", &self.mailer_class)
+            .field("action", &self.action)
+            .field("params", &self.params)
+            .field("args", &self.args)
+            .field("processed", &self.is_processed())
+            .finish_non_exhaustive()
+    }
+}
+
 impl MessageDelivery {
     pub(crate) fn new<M: Mailer>(action: impl Into<String>, params: Option<serde_json::Value>, args: Vec<serde_json::Value>) -> Self {
+        Self::try_new::<M>(action, params, Ok(args))
+    }
+
+    #[doc(hidden)]
+    pub fn try_new<M: Mailer>(action: impl Into<String>, params: Option<serde_json::Value>, args: std::result::Result<Vec<serde_json::Value>, String>) -> Self {
         register_mailer::<M>();
         Self {
             mailer_class: M::class_name().to_string(),
@@ -364,30 +394,41 @@ impl MessageDelivery {
         matches!(*self.processed.lock().unwrap_or_else(std::sync::PoisonError::into_inner), ProcessedMessage::Done(_))
     }
 
+    fn validated_args(&self) -> Result<&[serde_json::Value]> {
+        self.args.as_deref().map_err(|err| Error::Mailer(MailError::InvalidMessage(err.clone())))
+    }
+
     /// Processes the mailer action once and returns the rendered [`Message`] (or `None` if halted).
     pub fn message(&self) -> Result<Option<Message>> {
+        {
+            let slot = self.processed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let ProcessedMessage::Done(existing) = &*slot {
+                return Ok(existing.as_deref().cloned());
+            }
+        }
+        let args = self.validated_args()?;
+        let msg = self.runner.process(&self.action, self.params.as_ref(), args)?;
         let mut slot = self.processed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let ProcessedMessage::Done(existing) = &*slot {
             return Ok(existing.as_deref().cloned());
         }
-        let msg = self.runner.process(&self.action, self.params.as_ref(), &self.args)?;
         *slot = ProcessedMessage::Done(msg.clone().map(Box::new));
         Ok(msg)
     }
 
     pub fn deliver_now(&self) -> Result<Option<Message>> {
-        self.deliver_now_inner(false)
+        self.deliver_now_inner(DeliveryMode::Standard)
     }
 
     pub fn deliver_now_bang(&self) -> Result<Option<Message>> {
-        self.deliver_now_inner(true)
+        self.deliver_now_inner(DeliveryMode::Force)
     }
 
-    fn deliver_now_inner(&self, force: bool) -> Result<Option<Message>> {
+    fn deliver_now_inner(&self, mode: DeliveryMode) -> Result<Option<Message>> {
         let Some(mut msg) = self.message()? else {
             return Ok(None);
         };
-        self.runner.deliver(&self.action, self.params.as_ref(), &mut msg, force)?;
+        self.runner.deliver(&self.action, self.params.as_ref(), &mut msg, mode)?;
         Ok(Some(msg))
     }
 
@@ -411,6 +452,7 @@ impl MessageDelivery {
         if self.is_processed() {
             return Err(Error::Mailer(MailError::AlreadyProcessed(ALREADY_PROCESSED_MESSAGE.into())));
         }
+        let args = self.validated_args()?.to_vec();
         let mut opts = options.clone();
         if opts.queue.is_none() {
             let q = self.runner.default_queue();
@@ -423,7 +465,7 @@ impl MessageDelivery {
             action: self.action.clone(),
             delivery_method: delivery_method.to_string(),
             params: self.params.clone(),
-            args: self.args.clone(),
+            args,
         }))
     }
 
@@ -474,7 +516,8 @@ impl Job for MailerDeliveryJob {
         let Some(mut message) = runner.process(&self.action, self.params.as_ref(), &self.args)? else {
             return Ok(());
         };
-        runner.deliver(&self.action, self.params.as_ref(), &mut message, self.delivery_method == "deliver_now!")
+        let mode = if self.delivery_method == "deliver_now!" { DeliveryMode::Force } else { DeliveryMode::Standard };
+        runner.deliver(&self.action, self.params.as_ref(), &mut message, mode)
     }
 }
 

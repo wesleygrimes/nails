@@ -72,6 +72,7 @@ pub trait RawEmailStore: Send + Sync {
 }
 
 /// Default raw email store: stores bytes directly in `action_mailbox_inbound_emails.raw_email`.
+#[derive(Clone, Copy, Debug, Default)]
 pub struct DatabaseRawEmailStore;
 
 impl RawEmailStore for DatabaseRawEmailStore {
@@ -395,6 +396,7 @@ impl InboundEmail {
 }
 
 /// `ActionMailbox::InboundEmail::Incineratable::Incineration`.
+#[derive(Debug)]
 pub struct Incineration<'a> {
     inbound_email: &'a InboundEmail,
 }
@@ -422,7 +424,10 @@ impl<'a> Incineration<'a> {
 
     fn is_due(&self) -> bool {
         let after = config().incinerate_after;
-        let cutoff = crate::now() - SignedDuration::try_from(after).unwrap_or_default();
+        let Ok(delta) = SignedDuration::try_from(after) else {
+            return false;
+        };
+        let cutoff = crate::now() - delta;
         let end_of_day = cutoff.date().at(23, 59, 59, 999_999_000);
         self.inbound_email.updated_at < end_of_day
     }
