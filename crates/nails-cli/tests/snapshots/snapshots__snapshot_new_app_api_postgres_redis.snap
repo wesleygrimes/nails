@@ -1,0 +1,86 @@
+---
+source: crates/nails-cli/tests/snapshots.rs
+expression: out
+---
+=== removed ===
+app/views/layouts/application.html.jinja
+public/assets/application.css
+public/assets/application.js
+public/assets/channels/consumer.js
+public/assets/channels/index.js
+
+=== Cargo.toml ===
+[package]
+name = "blog"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+nails = { package = "nails-framework", path = "/workspace/crates/nails", features = ["postgres"] }
+nails-cable = { package = "nails-framework-cable", path = "/workspace/crates/nails-cable", features = ["postgres", "redis"] }
+nails-cache = { package = "nails-framework-cache", path = "/workspace/crates/nails-cache", features = ["postgres"] }
+nails-queue = { package = "nails-framework-queue", path = "/workspace/crates/nails-queue" }
+serde = { version = "1", features = ["derive"] }
+
+# `nails test` runs the suite in test/, like Rails' test directory.
+[[test]]
+name = "test"
+path = "test/main.rs"
+
+# Keeps this app out of any enclosing Cargo workspace.
+[workspace]
+
+=== config/cable.yml ===
+development:
+  adapter: async
+
+test:
+  adapter: test
+
+production:
+  adapter: redis
+  # Reads REDIS_URL from the environment when `url:` is omitted (defaults to redis://127.0.0.1:6379/0).
+  channel_prefix: blog_production
+
+=== config/database.yml ===
+# PostgreSQL. Create the databases with `nails db:create`.
+#
+# Add username, password and port here if your server needs them. In
+# production, set DATABASE_URL (postgres://user:pass@host/db); it overrides
+# this file.
+default: &default
+  adapter: postgresql
+  host: localhost
+
+development:
+  <<: *default
+  database: blog_development
+
+# Dropped and recreated by `nails test`; its name must contain "test".
+test:
+  <<: *default
+  database: blog_test
+
+=== src/lib.rs ===
+// This is config/application.rb: the app's code, compiled as a library so the
+// binary and the test suite share it.
+
+#[path = "../app/mod.rs"]
+pub mod app;
+#[path = "../config/routes.rs"]
+pub mod routes;
+#[path = "../db/migrate/mod.rs"]
+pub mod migrate;
+#[path = "../db/seeds.rs"]
+pub mod seeds;
+
+pub fn application() -> nails::Application {
+    nails::Application::new("blog")
+        .routes(routes::draw)
+        .jobs(app::jobs::register)
+        .cable(app::channels::register)
+        .cache(nails_cache::install)
+        .migrations(migrate::all())
+        .seeds(seeds::run)
+        .api_only()
+}

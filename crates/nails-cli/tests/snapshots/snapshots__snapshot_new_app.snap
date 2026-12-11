@@ -1,0 +1,474 @@
+---
+source: crates/nails-cli/tests/snapshots.rs
+expression: render_files(&collect_files(&app))
+---
+=== .gitignore ===
+/target
+/config/master.key
+/config/credentials/*.key
+/log/*
+!/log/.keep
+/tmp/*
+!/tmp/.keep
+/storage/*
+!/storage/.keep
+
+=== Cargo.toml ===
+[package]
+name = "blog"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+nails = { package = "nails-framework", path = "/workspace/crates/nails" }
+nails-cable = { package = "nails-framework-cable", path = "/workspace/crates/nails-cable" }
+nails-cache = { package = "nails-framework-cache", path = "/workspace/crates/nails-cache" }
+nails-queue = { package = "nails-framework-queue", path = "/workspace/crates/nails-queue" }
+serde = { version = "1", features = ["derive"] }
+
+# `nails test` runs the suite in test/, like Rails' test directory.
+[[test]]
+name = "test"
+path = "test/main.rs"
+
+# Keeps this app out of any enclosing Cargo workspace.
+[workspace]
+
+=== README.md ===
+# Blog
+
+A [Nails](https://github.com/) <VERSION> application.
+
+    nails db:create      # create the database (config/database.yml)
+    nails db:migrate     # run migrations
+    nails db:prepare     # both of the above
+    nails server         # http://localhost:3000
+    nails routes         # list routes
+    nails test           # cargo test
+
+=== app/channels/mod.rs ===
+// Action Cable connection and channels. Channels are added here by
+// `nails generate channel`.
+use nails::prelude::*;
+
+#[derive(Default)]
+pub struct ApplicationConnection;
+
+impl Connection for ApplicationConnection {
+    fn connect(&mut self, _ctx: &mut ConnectionCtx) -> Result<()> {
+        Ok(())
+    }
+}
+
+pub fn register(c: &mut Cable) {
+    nails_cable::install(c);
+    c.connection::<ApplicationConnection>();
+}
+
+=== app/controllers/mod.rs ===
+// Controllers are added here by `nails generate`.
+
+=== app/jobs/mod.rs ===
+// Jobs are added here by `nails generate job`. Workers only run jobs
+// registered below.
+use nails::Jobs;
+
+pub fn register(j: &mut Jobs) {
+    nails_queue::install(j);
+}
+
+=== app/mailers/mod.rs ===
+// Mailers are added here by `nails generate mailer`.
+
+=== app/mod.rs ===
+pub mod channels;
+pub mod controllers;
+pub mod jobs;
+pub mod mailers;
+pub mod models;
+
+=== app/models/mod.rs ===
+// Models are added here by `nails generate`.
+
+=== app/views/layouts/application.html.jinja ===
+<!DOCTYPE html>
+<html>
+  <head>
+    <title>{{ content_for("title") or "Blog" }}</title>
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="application-name" content="Blog">
+    <meta name="mobile-web-app-capable" content="yes">
+    {{ csrf_meta_tags() }}
+    {{ action_cable_meta_tag() }}
+    {{ content_for("head") or "" }}
+
+    <link rel="stylesheet" href="/assets/application.css" data-turbo-track="reload">
+    <script type="importmap" data-turbo-track="reload">
+      {
+        "imports": {
+          "@hotwired/turbo": "https://cdn.jsdelivr.net/npm/@hotwired/turbo@8.0.12/+esm",
+          "@rails/actioncable": "https://cdn.jsdelivr.net/npm/@rails/actioncable@8.0.100/+esm"
+        }
+      }
+    </script>
+    <script type="module" src="/assets/application.js"></script>
+  </head>
+
+  <body>
+    {{ yield }}
+  </body>
+</html>
+
+=== app/views/layouts/mailer.html.jinja ===
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+    <style>
+      /* Email styles need to be inline */
+    </style>
+  </head>
+
+  <body>
+    {{ yield }}
+  </body>
+</html>
+
+=== app/views/layouts/mailer.text.jinja ===
+{{ yield }}
+
+=== config/cable.yml ===
+development:
+  adapter: async
+
+test:
+  adapter: test
+
+production:
+  adapter: solid_cable
+  polling_interval: 0.1.seconds
+  message_retention: 1.day
+  writer_batch_size: 4
+  writer_batch_delay: 0.001.seconds
+  # Other production adapters (enable matching Cargo features on `nails-cable`):
+  #   adapter: postgresql   # requires `features = ["postgres"]` (8 KB NOTIFY limit)
+  #   adapter: redis        # requires `features = ["redis"]` (reads REDIS_URL when `url:` is omitted)
+
+=== config/cache.yml ===
+default: &default
+  store_options:
+    # Cap age of oldest cache entry to fulfill retention policies
+    # max_age: 60.days
+    max_size: 256.megabytes
+
+development:
+  adapter: memory_store
+  # Toggle development caching on/off with `nails dev:cache` (creates tmp/caching-dev.txt).
+  dev_cache: true
+
+test:
+  adapter: null_store
+
+production:
+  <<: *default
+  adapter: solid_cache
+  store_options:
+    max_size: 256.megabytes
+    namespace: blog_production
+  # Other production adapters:
+  #   adapter: redis      # requires `features = ["redis"]` on `nails-cache` (reads REDIS_URL)
+  #   adapter: memcache   # reads MEMCACHE_SERVERS or `servers:`
+
+=== config/credentials.yml.enc ===
+<ENCRYPTED_CREDENTIALS>
+
+=== config/database.yml ===
+# SQLite. The database files live in storage/.
+#
+# DATABASE_URL overrides this file, e.g. postgres://user:pass@host/db or
+# sqlite3:storage/other.sqlite3.
+default: &default
+  adapter: sqlite3
+
+development:
+  <<: *default
+  database: storage/development.sqlite3
+
+test:
+  <<: *default
+  database: storage/test.sqlite3
+
+production:
+  <<: *default
+  database: storage/production.sqlite3
+
+=== config/master.key ===
+<MASTER_KEY>
+
+=== config/routes.rs ===
+use nails::Routes;
+#[allow(unused_imports)]
+use crate::app::controllers::*;
+
+pub fn draw(r: &mut Routes) {
+    // Define your application routes per the DSL in the Nails routing docs.
+
+    // Reveal health status on /up that returns 200 if the app boots with no
+    // exceptions, otherwise 500. Can be used by load balancers and uptime
+    // monitors to verify that the app is live.
+    r.get("/up", nails::health::show).as_("nails_health_check");
+
+    // Defines the root path route ("/")
+    // r.root(PostsController::index);
+}
+
+=== db/migrate/mod.rs ===
+// This file is regenerated by `nails generate`. It lists every migration in
+// db/migrate in version order.
+use nails::Migration;
+
+pub fn all() -> Vec<Migration> {
+    vec![]
+}
+
+=== db/seeds.rs ===
+// This file should ensure the existence of records required to run the
+// application in every environment (production, development, test). The code
+// here should be idempotent so that it can be executed at any point in every
+// environment. The data can then be loaded with `nails db:seed` (or created
+// alongside the database with `nails db:prepare`).
+//
+// Example:
+//
+//     for name in ["Action", "Comedy", "Drama", "Horror"] {
+//         if MovieGenre::find_by("name", name)?.is_none() {
+//             MovieGenre::create(&nails::Params::from_pairs(&[("name", name)]))?;
+//         }
+//     }
+
+pub fn run() -> nails::Result<()> {
+    Ok(())
+}
+
+=== log/.keep ===
+
+=== public/400.html ===
+<!doctype html>
+<html lang="en">
+  <head>
+    <title>Blog (400)</title>
+    <meta charset="utf-8">
+    <meta name="viewport" content="initial-scale=1, width=device-width">
+    <meta name="robots" content="noindex, nofollow">
+    <style>
+      body { font-family: system-ui, sans-serif; display: grid; place-items: center; min-height: 100vh; margin: 0; color: #261b23; }
+      main { max-width: 32rem; padding: 2rem; }
+      h1 { font-size: 4rem; margin: 0; color: #c52f24; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>400</h1>
+      <p><strong>The server cannot process the request due to a client error.</strong></p>
+    </main>
+  </body>
+</html>
+
+=== public/404.html ===
+<!doctype html>
+<html lang="en">
+  <head>
+    <title>Blog (404)</title>
+    <meta charset="utf-8">
+    <meta name="viewport" content="initial-scale=1, width=device-width">
+    <meta name="robots" content="noindex, nofollow">
+    <style>
+      body { font-family: system-ui, sans-serif; display: grid; place-items: center; min-height: 100vh; margin: 0; color: #261b23; }
+      main { max-width: 32rem; padding: 2rem; }
+      h1 { font-size: 4rem; margin: 0; color: #c52f24; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>404</h1>
+      <p><strong>The page you were looking for doesn't exist.</strong></p>
+    </main>
+  </body>
+</html>
+
+=== public/422.html ===
+<!doctype html>
+<html lang="en">
+  <head>
+    <title>Blog (422)</title>
+    <meta charset="utf-8">
+    <meta name="viewport" content="initial-scale=1, width=device-width">
+    <meta name="robots" content="noindex, nofollow">
+    <style>
+      body { font-family: system-ui, sans-serif; display: grid; place-items: center; min-height: 100vh; margin: 0; color: #261b23; }
+      main { max-width: 32rem; padding: 2rem; }
+      h1 { font-size: 4rem; margin: 0; color: #c52f24; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>422</h1>
+      <p><strong>The change you wanted was rejected.</strong></p>
+    </main>
+  </body>
+</html>
+
+=== public/500.html ===
+<!doctype html>
+<html lang="en">
+  <head>
+    <title>Blog (500)</title>
+    <meta charset="utf-8">
+    <meta name="viewport" content="initial-scale=1, width=device-width">
+    <meta name="robots" content="noindex, nofollow">
+    <style>
+      body { font-family: system-ui, sans-serif; display: grid; place-items: center; min-height: 100vh; margin: 0; color: #261b23; }
+      main { max-width: 32rem; padding: 2rem; }
+      h1 { font-size: 4rem; margin: 0; color: #c52f24; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>500</h1>
+      <p><strong>We're sorry, but something went wrong.</strong></p>
+    </main>
+  </body>
+</html>
+
+=== public/assets/application.css ===
+/*
+ * This is a manifest file that'll be served at /assets/application.css.
+ * Nails serves everything in public/ as-is, like Propshaft does in Rails 8.
+ */
+
+=== public/assets/application.js ===
+// Configure your import map in app/views/layouts/application.html.jinja
+import "@hotwired/turbo"
+import "./channels/index.js"
+
+=== public/assets/channels/consumer.js ===
+// Shared WebSocket consumer and `<turbo-cable-stream-source>` custom element.
+import { createConsumer } from "@rails/actioncable"
+import * as Turbo from "@hotwired/turbo"
+
+const consumer = createConsumer()
+
+if (!customElements.get("turbo-cable-stream-source")) {
+  class TurboCableStreamSource extends HTMLElement {
+    connectedCallback() {
+      Turbo.connectStreamSource(this)
+      const channel = this.getAttribute("channel") || "Turbo::StreamsChannel"
+      const signed = this.getAttribute("signed-stream-name")
+      if (!signed) return
+      this.subscription = consumer.subscriptions.create(
+        { channel, signed_stream_name: signed },
+        {
+          connected: () => this.setAttribute("connected", ""),
+          disconnected: () => this.removeAttribute("connected"),
+          received: (data) => this.dispatchEvent(new MessageEvent("message", { data })),
+        }
+      )
+    }
+
+    disconnectedCallback() {
+      Turbo.disconnectStreamSource(this)
+      if (this.subscription) {
+        this.subscription.unsubscribe()
+        this.subscription = null
+      }
+    }
+  }
+  customElements.define("turbo-cable-stream-source", TurboCableStreamSource)
+}
+
+export default consumer
+
+=== public/assets/channels/index.js ===
+// Nails Action Cable client channels (imported by public/assets/application.js).
+import "./consumer.js"
+
+=== public/robots.txt ===
+# See https://www.robotstxt.org/robotstxt.html for documentation on how to use the robots.txt file
+
+=== src/lib.rs ===
+// This is config/application.rb: the app's code, compiled as a library so the
+// binary and the test suite share it.
+
+#[path = "../app/mod.rs"]
+pub mod app;
+#[path = "../config/routes.rs"]
+pub mod routes;
+#[path = "../db/migrate/mod.rs"]
+pub mod migrate;
+#[path = "../db/seeds.rs"]
+pub mod seeds;
+
+pub fn application() -> nails::Application {
+    nails::Application::new("blog")
+        .routes(routes::draw)
+        .jobs(app::jobs::register)
+        .cable(app::channels::register)
+        .cache(nails_cache::install)
+        .migrations(migrate::all())
+        .seeds(seeds::run)
+}
+
+=== src/main.rs ===
+// This is `bin/rails`: `nails server`, `nails db:migrate` etc. run this binary.
+
+fn main() {
+    blog::application().run();
+}
+
+=== storage/.keep ===
+
+=== test/channels/mod.rs ===
+// Channel tests are added here by `nails generate channel`.
+
+=== test/controllers/mod.rs ===
+// Controller tests are added here by `nails generate`.
+
+=== test/fixtures/.keep ===
+
+=== test/jobs/mod.rs ===
+// Job tests are added here by `nails generate job`.
+
+=== test/main.rs ===
+// The test suite, run with `nails test`. Every file under test/ is a module.
+mod channels;
+mod controllers;
+mod jobs;
+mod models;
+mod test_helper;
+
+=== test/models/mod.rs ===
+// Model tests are added here by `nails generate`.
+
+=== test/test_helper.rs ===
+// Shared setup for every test, like test/test_helper.rb.
+#![allow(dead_code, unused_imports)]
+
+pub use blog::app::channels::*;
+pub use blog::app::jobs::*;
+pub use blog::app::models::*;
+pub use nails::prelude::*;
+pub use nails::testing::*;
+
+/// An integration session (`ActionDispatch::IntegrationTest`). Its database
+/// changes roll back when it drops.
+pub fn app() -> IntegrationTest {
+    IntegrationTest::new(blog::application)
+}
+
+/// For model tests (`ActiveSupport::TestCase`): `let _db = setup();`
+pub fn setup() -> TestTransaction {
+    nails::testing::setup(blog::application)
+}
+
+=== tmp/.keep ===

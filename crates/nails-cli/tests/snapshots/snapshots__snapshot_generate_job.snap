@@ -1,0 +1,57 @@
+---
+source: crates/nails-cli/tests/snapshots.rs
+expression: "diff_generator(&[], &[\"job\", \"ProcessPost\", \"--queue\", \"mailers\"])"
+---
+=== app/jobs/mod.rs ===
+// Jobs are added here by `nails generate job`. Workers only run jobs
+// registered below.
+use nails::Jobs;
+
+pub fn register(j: &mut Jobs) {
+    j.register::<ProcessPostJob>();
+    nails_queue::install(j);
+}
+pub mod process_post_job;
+pub use process_post_job::ProcessPostJob;
+
+=== app/jobs/process_post_job.rs ===
+use nails::prelude::*;
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize)]
+pub struct ProcessPostJob {
+    // The job's arguments, stored as JSON: `pub post: RecordRef<Post>,`
+}
+
+impl Job for ProcessPostJob {
+    // queue_as :mailers
+    fn queue(&self) -> &str {
+        "mailers"
+    }
+
+    fn perform(&mut self, _ctx: &mut JobCtx) -> Result<()> {
+        // Do something later
+        Ok(())
+    }
+
+    // fn on_error(&self, _ctx: &JobCtx, err: &Error) -> OnError {
+    //     match err {
+    //         Error::RecordNotFound(_) => OnError::Discard,
+    //         _ => OnError::retry_polynomial(5),
+    //     }
+    // }
+}
+
+=== test/jobs/mod.rs ===
+// Job tests are added here by `nails generate job`.
+mod process_post_job_test;
+
+=== test/jobs/process_post_job_test.rs ===
+use crate::test_helper::*;
+
+#[test]
+fn enqueues_and_performs() {
+    let _db = setup();
+    assert_enqueued_jobs(1, || ProcessPostJob {}.perform_later().unwrap());
+    assert_eq!(perform_enqueued_jobs(), 1);
+}

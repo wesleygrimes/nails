@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use chrono::TimeDelta;
+use jiff::SignedDuration;
 
 use crate::schema::{WHERE_OPEN, ensure_table};
 use nails::DateTime;
@@ -57,8 +57,8 @@ pub(crate) enum SlotResolution {
     Discard,
 }
 
-fn duration_delta(duration: Duration) -> TimeDelta {
-    TimeDelta::from_std(duration).unwrap_or_else(|_| TimeDelta::from_std(DEFAULT_CONCURRENCY_DURATION).expect("default concurrency duration"))
+fn duration_delta(duration: Duration) -> SignedDuration {
+    SignedDuration::try_from(duration).unwrap_or_else(|_| SignedDuration::try_from(DEFAULT_CONCURRENCY_DURATION).expect("default concurrency duration"))
 }
 
 /// Attempts to acquire a concurrency slot or decide `Blocked`/`Discard` inside the

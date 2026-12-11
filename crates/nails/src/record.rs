@@ -288,7 +288,7 @@ fn hash_bind_value(hasher: &mut sha2::Sha256, v: &Value) {
         Value::Blob(b) => write_bytes(hasher, 5, b),
         Value::Bool(b) => hasher.update([6, u8::from(*b)]),
         Value::DateTime(t) => write_bytes(hasher, 7, crate::db::format_datetime(t).as_bytes()),
-        Value::Date(d) => write_bytes(hasher, 8, d.format("%F").to_string().as_bytes()),
+        Value::Date(d) => write_bytes(hasher, 8, d.to_string().as_bytes()),
     }
 }
 
@@ -303,7 +303,7 @@ fn show_value(v: &Value) -> String {
         Value::Blob(b) => format!("<{} bytes of binary data>", b.len()),
         Value::Bool(b) => b.to_string(),
         Value::DateTime(t) => format!("{:?}", crate::db::format_datetime(t)),
-        Value::Date(d) => format!("{:?}", d.format("%F").to_string()),
+        Value::Date(d) => format!("{:?}", d.to_string()),
     }
 }
 
@@ -406,7 +406,7 @@ pub fn model_cache_version_from<M: Model>(record: &M, updated_at: &Value) -> Opt
         return None;
     }
     match updated_at {
-        Value::DateTime(dt) => Some(dt.format("%Y%m%d%H%M%S%6f").to_string()),
+        Value::DateTime(dt) => Some(dt.strftime("%Y%m%d%H%M%S%6f").to_string()),
         _ => None,
     }
 }
@@ -595,6 +595,9 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks +
     /// `Post.update_counters(id, comments_count: 1)`: adds to each counter
     /// in one UPDATE, skipping validations, callbacks and `updated_at`.
     fn update_counters(id: i64, counters: &[(&str, i64)]) -> Result<usize> {
+        if counters.is_empty() {
+            return Ok(0);
+        }
         let mut sets = vec![];
         let mut binds = vec![];
         for (column, by) in counters {
@@ -1155,15 +1158,25 @@ impl<M: Model> Relation<M> {
     }
 
     pub fn where_eq(mut self, column: &str, value: impl ToValue) -> Self {
-        self.wheres.push(format!("{}.{} = ?", quote_ident(M::TABLE), quote_ident(column)));
-        self.binds.push((column.to_string(), value.to_value()));
+        match value.to_value() {
+            Value::Null => self.wheres.push(format!("{}.{} IS NULL", quote_ident(M::TABLE), quote_ident(column))),
+            val => {
+                self.wheres.push(format!("{}.{} = ?", quote_ident(M::TABLE), quote_ident(column)));
+                self.binds.push((column.to_string(), val));
+            }
+        }
         self
     }
 
     /// `Post.where.not(title: "Hello")`
     pub fn where_not(mut self, column: &str, value: impl ToValue) -> Self {
-        self.wheres.push(format!("NOT ({}.{} = ?)", quote_ident(M::TABLE), quote_ident(column)));
-        self.binds.push((column.to_string(), value.to_value()));
+        match value.to_value() {
+            Value::Null => self.wheres.push(format!("{}.{} IS NOT NULL", quote_ident(M::TABLE), quote_ident(column))),
+            val => {
+                self.wheres.push(format!("NOT ({}.{} = ?)", quote_ident(M::TABLE), quote_ident(column)));
+                self.binds.push((column.to_string(), val));
+            }
+        }
         self
     }
 
@@ -1432,7 +1445,7 @@ impl<M: Model> Relation<M> {
         }
         let max_updated: Option<DateTime> = row.get_index(1)?;
         Ok(Some(match max_updated {
-            Some(dt) => format!("{count}-{}", dt.format("%Y%m%d%H%M%S%6f")),
+            Some(dt) => format!("{count}-{}", dt.strftime("%Y%m%d%H%M%S%6f")),
             None => count.to_string(),
         }))
     }
@@ -1562,6 +1575,9 @@ impl<M: Model> Relation<M> {
     /// validations, callbacks and `updated_at`. Returns the number of rows
     /// updated.
     pub fn update_all(self, updates: &[(&str, &dyn ToValue)]) -> Result<usize> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
         let mut sets = vec![];
         let mut binds = vec![];
         for (column, value) in updates {

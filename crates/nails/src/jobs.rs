@@ -21,7 +21,7 @@ use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::time::Duration;
 
-use chrono::TimeDelta;
+use jiff::SignedDuration;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -230,7 +230,7 @@ impl<J: Job> JobBuilder<J> {
     }
 
     pub fn wait(mut self, delay: Duration) -> Self {
-        let delta = TimeDelta::from_std(delay).unwrap_or_default();
+        let delta = SignedDuration::try_from(delay).unwrap_or_default();
         self.scheduled_at = Some(crate::now() + delta);
         self
     }

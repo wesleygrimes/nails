@@ -57,7 +57,7 @@ fn postgres_solid_cable_broadcast_poll_encrypt_and_trim() {
     assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), r#"{"hello":"postgres"}"#);
 
     // Insert an old row and test both `FOR UPDATE SKIP LOCKED` and `FOR UPDATE` trim paths.
-    let old_time = nails::now() - chrono::TimeDelta::hours(2);
+    let old_time = nails::now() - jiff::SignedDuration::from_hours(2);
     let hash = channel_hash_for("pg_old");
     for use_skip_locked in [true, false] {
         conn.execute(

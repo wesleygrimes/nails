@@ -140,7 +140,7 @@ fn postgres() {
     assert_eq!(columns, ["id", "title", "published", "rating", "price", "views", "publish_on", "created_at", "updated_at"]);
 
     // Types round-trip: bool, numeric, integer into int4, date, timestamps.
-    let day = Date::from_ymd_opt(2026, 12, 25).unwrap();
+    let day = Date::constant(2026, 12, 25);
     let mut post =
         Post::create(&params(&[("title", "Hello"), ("published", "1"), ("rating", "4.25"), ("price", "0.1"), ("views", "7"), ("publish_on", "2026-12-25")]))
             .unwrap();

@@ -159,19 +159,14 @@ fn run_shared_store_suite(store: &Store) {
     assert!(store.exist("post_1").unwrap());
 
     // Recyclable cache keys with #[nails::model]
-    let mut post = CachedPost {
-        id: 42,
-        title: "Hello".into(),
-        updated_at: chrono::NaiveDate::from_ymd_opt(2026, 12, 7).unwrap().and_hms_micro_opt(12, 0, 0, 123_456).unwrap(),
-        ..Default::default()
-    };
+    let mut post = CachedPost { id: 42, title: "Hello".into(), updated_at: jiff::civil::date(2026, 12, 7).at(12, 0, 0, 123_456_000), ..Default::default() };
     assert_eq!(post.cache_key(), "cached_posts/42");
     assert_eq!(post.cache_version().as_deref(), Some("20261207120000123456"));
     assert_eq!(post.cache_key_with_version(), "cached_posts/42-20261207120000123456");
 
     store.write(&post, &"rendered v1").unwrap();
     assert_eq!(store.read::<String>(&post).unwrap().as_deref(), Some("rendered v1"));
-    post.updated_at = chrono::NaiveDate::from_ymd_opt(2026, 12, 7).unwrap().and_hms_micro_opt(12, 5, 0, 0).unwrap();
+    post.updated_at = jiff::civil::date(2026, 12, 7).at(12, 5, 0, 0);
     assert_eq!(store.read::<String>(&post).unwrap(), None);
 }
 
@@ -317,7 +312,7 @@ fn compression_namespaces_and_option_validation() {
     assert_eq!(store.read::<String>("big").unwrap().as_deref(), Some(big.as_str()));
 
     // Negative expiration raises when raise_on_invalid_cache_expiration_time is true
-    let past = nails::now() - chrono::Duration::seconds(5);
+    let past = nails::now() - jiff::SignedDuration::from_secs(5);
     assert!(store.write_with("neg", &"v", &CacheOptions::new().expires_at(past)).is_err());
 
     // Namespace isolation & runtime set_namespace

@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use chrono::TimeDelta;
+use jiff::SignedDuration;
 use nails::DateTime;
 use nails::db::{Connection, ToValue};
 use nails::error::Result;
@@ -71,7 +71,7 @@ fn expiry_candidate_ids(conn: &Connection, count: usize, limits: ExpiryLimits, e
         rows.iter().map(|r| r.get_index::<i64>(0)).collect::<Result<Vec<_>>>()?
     } else {
         let max_age = limits.max_age.expect("checked above");
-        let delta = TimeDelta::from_std(max_age).unwrap_or_default();
+        let delta = SignedDuration::try_from(max_age).unwrap_or_default();
         let min_created_at: DateTime = nails::now() - delta;
 
         // Records ordered by `id` are in `created_at` order, avoiding a `created_at` index.

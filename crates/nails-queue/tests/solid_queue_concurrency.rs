@@ -204,7 +204,7 @@ fn semaphore_expiry_and_id_fencing_prevents_over_increment() {
             assert_eq!(sem_val_before, 0);
 
             // Simulate only j1 finishing by temporarily marking j2 scheduled in future.
-            let future = nails::now() + chrono::TimeDelta::seconds(300);
+            let future = nails::now() + jiff::SignedDuration::from_secs(300);
             with_connection(|c| c.execute("UPDATE nails_jobs SET scheduled_at = ? WHERE id = ?", &[future.to_value(), j2_id.to_value()])).unwrap();
             assert_eq!(work_off().unwrap(), 1);
             assert_eq!(take_events(), vec!["ran:j1"]);

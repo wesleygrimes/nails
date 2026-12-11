@@ -80,7 +80,7 @@ impl SolidCacheStore {
     /// Returns per-shard cache statistics (`SolidCache::Store#stats`).
     pub fn stats(&self) -> Result<SolidCacheStats> {
         let per_shard = self.connections.with_each(|_shard, conn| {
-            let oldest_age = entry::oldest_created_at(conn)?.map(|dt| (nails::now() - dt).to_std().unwrap_or(Duration::ZERO));
+            let oldest_age = entry::oldest_created_at(conn)?.map(|dt| Duration::try_from(nails::now().duration_since(dt)).unwrap_or(Duration::ZERO));
             Ok(ShardStats { max_age: self.config.max_age, oldest_age, max_entries: self.config.max_entries, entries: entry::id_range(conn)? })
         })?;
         Ok(SolidCacheStats { connections: self.connections.count(), connection_stats: per_shard.into_iter().collect() })

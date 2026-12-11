@@ -108,8 +108,8 @@ pub fn now_timestamp() -> f64 {
 }
 
 pub fn datetime_to_timestamp(dt: DateTime) -> f64 {
-    let utc = dt.and_utc();
-    utc.timestamp() as f64 + f64::from(utc.timestamp_subsec_nanos()) / 1_000_000_000.0
+    let ts = jiff::tz::Offset::UTC.to_timestamp(dt).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
+    ts.as_second() as f64 + f64::from(ts.subsec_nanosecond()) / 1_000_000_000.0
 }
 
 #[cfg(test)]

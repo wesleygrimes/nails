@@ -36,7 +36,24 @@ have less information about local variables.
 Open an issue first if you propose a new or changed public API, a change to
 the shape of a generated app (such as its file layout), or a deliberate
 departure from Rails behavior. A small bug fix that restores clearly expected
-behavior can go straight to a pull request with a regression test.
+behavior can go straight to a pull request with a regression test. For a
+step-by-step contributor guide, see
+[How to add a Rails feature](docs/adding-a-rails-feature.md).
+
+## Issues and labels
+
+Every issue template applies default labels (`bug`, `enhancement`, or
+`rails parity`). Maintainers triage issues using this label set:
+
+- **Kind:** `bug`, `enhancement`, `rails parity`, `documentation`, `tests`, `production`
+- **Area:** `area:nails`, `area:cli`, `area:macros`, `area:queue`, `area:cable`
+- **Entry points:** `good first issue` (self-contained, clear "Done when", no
+  cross-crate API design needed) and `help wanted`
+- **CI:** `ci-failure` (opened automatically when `main` breaks; takes priority
+  over new work)
+
+To pick up a `good first issue`, comment on the issue so two people don't work
+on it at once.
 
 ## Testing
 
@@ -63,11 +80,32 @@ show it.
   and associations against a live server. `mise test:postgres` runs it, and CI
   uses Postgres 16. See [Postgres](#postgres) for setup.
 - **Generated-app check** for generators, templates, or anything a new app
-  depends on. [script/e2e.sh](script/e2e.sh) runs `nails new`, runs the
-  generators, migrates, and runs the app's own tests. For example, its
-  `nails g scaffold Post` line fails if the scaffold template produces code
-  that doesn't compile or pass its tests. To cover a new generator, add a
-  line there. `mise e2e`, `mise e2e:api` and `mise e2e:postgres` run it.
+  depends on. [snapshots.rs](crates/nails-cli/tests/snapshots.rs) snapshots
+  `nails new` and every generator so template diffs show up in pull requests;
+  update them after an intentional change with
+  `INSTA_UPDATE=always mise test nails-framework-cli`. [script/e2e.sh](script/e2e.sh)
+  runs `nails new`, runs the generators, migrates, and runs the app's own tests.
+  For example, its `nails g scaffold Post` line fails if the scaffold template
+  produces code that doesn't compile or pass its tests. To cover a new
+  generator, add a line there. `mise e2e`, `mise e2e:api` and `mise e2e:postgres`
+  run it.
+
+### Rails parity test style
+
+When a test checks behavior matched to Rails 8.1, add a `// Rails:` comment
+right above `#[test]` naming the Rails class, method, or guide and linking its
+Rails 8.1 reference:
+
+```rust
+// Rails: ActionController::Parameters#require and #permit
+// https://api.rubyonrails.org/v8.1.0/classes/ActionController/Parameters.html
+#[test]
+fn require_and_permit() { ... }
+```
+
+Include a second line only if the test checks a specific edge case or deliberate
+Rust departure from [scope](docs/scope.md). See [params.rs](crates/nails/src/params.rs)
+and [secure_password.rs](crates/nails/tests/secure_password.rs) for examples.
 
 ## Before a pull request
 
@@ -78,8 +116,8 @@ SQLite app, `mise e2e:api` for an API-only app, or `mise e2e:postgres` for
 [Postgres](#postgres).
 
 If you add or update a dependency, run `mise deny`. It fails on security
-advisories, licenses outside the list in `deny.toml`, and a second version of
-a crate that is already in the tree.
+advisories and licenses outside the list in `deny.toml`, and warns on duplicate
+versions of a crate.
 
 The generated-app checks compile browser tests. To execute them, install
 Chrome or Chromium and run `cargo test --test system` from a scaffolded app.
@@ -131,6 +169,8 @@ Stop the disposable container afterward with `docker stop nails-dev-postgres`.
 
 ## Style
 
+- Follow the [Rust style and patterns guide](docs/rust-style.md) for error
+  types, builders, sync/async boundaries, macros, and trusted Rust references.
 - Run `mise format` to apply the formatting rules in `rustfmt.toml`.
 - Match Rails where you can, as [the scope doc](docs/scope.md) defines
   (`find_by`, `assert_redirected_to`, `db:migrate`), and add a row to the [Rails → Nails tables](docs/rails-to-nails.md) for
@@ -164,7 +204,8 @@ Rulesets on `main` enforce this:
 By contributing, you agree that your contributions are dual-licensed under
 the MIT and Apache 2.0 licenses, as described in the README.
 
-This project follows the [Code of Conduct](CODE_OF_CONDUCT.md).
+This project follows the [Code of Conduct](CODE_OF_CONDUCT.md). Maintainers
+cutting a release should follow [RELEASING.md](RELEASING.md).
 
 ## Contributor credit
 

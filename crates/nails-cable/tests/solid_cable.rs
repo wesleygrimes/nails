@@ -252,7 +252,7 @@ fn solid_cable_trimming_and_trim_job() {
     // Insert 5 old messages (2 hours ago) and 2 fresh messages.
     travel(Duration::from_secs(0), || {});
     let conn = nails::db::Connection::open(&db).unwrap();
-    let old_time = nails::now() - chrono::TimeDelta::hours(2);
+    let old_time = nails::now() - jiff::SignedDuration::from_hours(2);
     let hash = channel_hash_for("logs");
     for i in 0..5 {
         conn.execute(

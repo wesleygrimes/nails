@@ -180,7 +180,7 @@ pub(crate) fn handle_cable_request(
         request.path,
         if is_ws { " [WebSocket]" } else { "[non-WebSocket]" },
         request.remote_ip,
-        chrono::Local::now().format("%Y-%m-%d %H:%M:%S %z")
+        jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S %z")
     ));
 
     let Ok(ws) = ws else {
@@ -212,7 +212,12 @@ fn invalid_request_response(request: &Request) -> axum::response::Response {
         request.header("connection").unwrap_or(""),
         request.header("upgrade").unwrap_or(""),
     ));
-    crate::log(format!("Finished \"{}\"[non-WebSocket] for {} at {}", request.path, request.remote_ip, chrono::Local::now().format("%Y-%m-%d %H:%M:%S %z")));
+    crate::log(format!(
+        "Finished \"{}\"[non-WebSocket] for {} at {}",
+        request.path,
+        request.remote_ip,
+        jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S %z")
+    ));
     (StatusCode::NOT_FOUND, [(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")], "Page not found").into_response()
 }
 
@@ -524,7 +529,7 @@ impl ConnectionRuntime {
             "Finished \"{}\" [WebSocket] for {} at {}",
             self.ctx.request.path,
             self.ctx.request.remote_ip,
-            chrono::Local::now().format("%Y-%m-%d %H:%M:%S %z")
+            jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S %z")
         ));
 
         self.host.server.remove_connection(self.conn_id);
@@ -702,9 +707,9 @@ async fn run_websocket(app: Arc<AppState>, server: Arc<CableServer>, request: Re
 
     let mut params = Params::new();
     params.parse_urlencoded(request.query_string.as_bytes());
+    let cookies = Cookies::new(request.cookie_header().as_deref(), app.cookie_signing_key(), app.cookie_encryption_key());
     let session =
-        if app.api_only { Session::default() } else { Session::load(request.header("cookie"), &app.session_cookie_name(), &app.cookie_encryption_key()) };
-    let cookies = Cookies::new(request.header("cookie"), app.cookie_signing_key(), app.cookie_encryption_key());
+        if app.api_only { Session::default() } else { Session::load_from_cookies(&cookies, &app.session_cookie_name(), &app.cookie_encryption_key()) };
     let log_tags = server.resolve_log_tags(&request);
     let mut ctx = ConnectionCtx::new(request, params, cookies, session, protocol, log_tags);
 

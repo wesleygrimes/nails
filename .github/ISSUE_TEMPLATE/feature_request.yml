@@ -21,6 +21,12 @@ body:
     attributes:
       label: Rails reference
       description: Optional. Link to the Rails guide, API docs, or source for similar behavior.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Which crate this belongs in, if you know.
+      options: [nails, nails-cli, nails-macros, nails-queue, nails-cable, Not sure]
   - type: textarea
     id: shape
     attributes:

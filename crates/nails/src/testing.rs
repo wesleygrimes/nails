@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use chrono::TimeDelta;
+use jiff::SignedDuration;
 
 use crate::DateTime;
 use crate::db::{Connection, Value};
@@ -110,7 +110,7 @@ pub fn travel_to<T>(time: DateTime, block: impl FnOnce() -> T) -> T {
 
 /// `travel(1.day) { ... }`
 pub fn travel<T>(duration: Duration, block: impl FnOnce() -> T) -> T {
-    travel_to(crate::now() + TimeDelta::from_std(duration).expect("travel duration out of range"), block)
+    travel_to(crate::now() + SignedDuration::try_from(duration).expect("travel duration out of range"), block)
 }
 
 /// `freeze_time { ... }`
@@ -192,11 +192,11 @@ fn placeholder(expr: &str) -> std::result::Result<String, String> {
         [n, unit, direction @ ("ago" | "from_now")] => {
             let n: i64 = n.parse().map_err(|_| unknown())?;
             let delta = match unit.trim_end_matches('s') {
-                "second" => TimeDelta::seconds(n),
-                "minute" => TimeDelta::minutes(n),
-                "hour" => TimeDelta::hours(n),
-                "day" => TimeDelta::days(n),
-                "week" => TimeDelta::weeks(n),
+                "second" => SignedDuration::from_secs(n),
+                "minute" => SignedDuration::from_mins(n),
+                "hour" => SignedDuration::from_hours(n),
+                "day" => SignedDuration::from_hours(n.saturating_mul(24)),
+                "week" => SignedDuration::from_hours(n.saturating_mul(24 * 7)),
                 _ => return Err(unknown()),
             };
             if direction == "ago" { now - delta } else { now + delta }
@@ -720,9 +720,7 @@ impl IntegrationTest {
     }
 
     fn store_cookie(&mut self, set_cookie: &str) {
-        if let Some((name, value)) = set_cookie.split(';').next().and_then(|c| c.split_once('=')) {
-            self.cookies.insert(name.to_string(), value.to_string());
-        }
+        apply_set_cookie(&mut self.cookies, set_cookie);
     }
 
     fn cookie_jar(&self) -> crate::cookies::Cookies {
@@ -870,5 +868,30 @@ impl IntegrationTest {
         let body = self.body();
         let short: String = body.chars().take(600).collect();
         if short.len() < body.len() { format!("{short}...") } else { short }
+    }
+}
+
+fn apply_set_cookie(cookies: &mut BTreeMap<String, String>, set_cookie: &str) {
+    let mut parts = set_cookie.split(';');
+    if let Some((name, value)) = parts.next().and_then(|c| c.split_once('=')) {
+        if parts.any(|attr| attr.trim().eq_ignore_ascii_case("max-age=0")) {
+            cookies.remove(name);
+        } else {
+            cookies.insert(name.to_string(), value.to_string());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_cookie_removes_expired_cookie() {
+        let mut cookies = BTreeMap::new();
+        apply_set_cookie(&mut cookies, "session=abc; path=/; httponly");
+        assert_eq!(cookies.get("session").map(String::as_str), Some("abc"));
+        apply_set_cookie(&mut cookies, "session=; path=/; max-age=0; expires=Thu, 01 Jan 1970 00:00:00 GMT");
+        assert_eq!(cookies.get("session"), None);
     }
 }

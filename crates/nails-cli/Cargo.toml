@@ -13,13 +13,15 @@ keywords = ["rails", "generator", "scaffold", "cli", "nails"]
 categories = ["command-line-utilities", "web-programming"]
 
 [dependencies]
-chrono = "0.4.45"
 cruet = "1.0.0"
+jiff = "1"
 nails = { package = "nails-framework", version = "0.1.0", path = "../nails" }
 
 [dev-dependencies]
+insta = { version = "1.49.0", default-features = false }
 nails-cable = { package = "nails-framework-cable", version = "0.1.0", path = "../nails-cable", features = ["redis"] }
 nails-cache = { package = "nails-framework-cache", version = "0.1.0", path = "../nails-cache", features = ["redis"] }
+tempfile = "3.27.0"
 
 [[bin]]
 name = "nails"

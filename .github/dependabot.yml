@@ -7,8 +7,14 @@ updates:
     schedule:
       interval: weekly
     groups:
+      # Axum and our WebSocket client must agree on a tungstenite version.
+      websocket:
+        patterns: ["axum", "tokio-tungstenite"]
+        update-types: ["minor", "major"]
+      # Cargo treats 0.x minor bumps as breaking, so only group patch updates.
       cargo:
         patterns: ["*"]
+        update-types: ["patch"]
   - package-ecosystem: github-actions
     directory: /
     commit-message:

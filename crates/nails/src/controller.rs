@@ -8,7 +8,6 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use chrono::DateTime;
 use minijinja::Value;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Serialize;
@@ -222,6 +221,20 @@ pub(crate) fn trusted_proxy(ip: IpAddr) -> bool {
 impl Request {
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
+
+    /// Joins all `Cookie` headers with `"; "` so HTTP/2 split cookie headers are preserved.
+    pub(crate) fn cookie_header(&self) -> Option<String> {
+        let mut out = String::new();
+        for (k, v) in &self.headers {
+            if k.eq_ignore_ascii_case("cookie") {
+                if !out.is_empty() {
+                    out.push_str("; ");
+                }
+                out.push_str(v);
+            }
+        }
+        (!out.is_empty()).then_some(out)
     }
 
     pub fn is_get(&self) -> bool {
@@ -608,16 +621,18 @@ impl Ctx {
     /// `etag`, like Rails'.
     pub fn fresh_when(&mut self, etag: Option<&str>, last_modified: Option<crate::DateTime>) -> Option<Response> {
         let etag = etag.map(weak_etag);
-        let last_modified = last_modified.map(|t| t.format("%a, %d %b %Y %H:%M:%S GMT").to_string());
         let if_none_match = self.request.header("if-none-match");
-        let if_modified_since = self.request.header("if-modified-since").and_then(|v| DateTime::parse_from_rfc2822(v).ok());
-        let mut fresh = self.request.is_get() && (if_none_match.is_some() || if_modified_since.is_some());
-        if let Some(validators) = if_none_match {
-            fresh &= etag.as_deref().is_some_and(|etag| validators.split(',').map(str::trim).any(|v| v == etag || v == "*"));
-        }
-        if let Some(since) = if_modified_since {
-            fresh &= last_modified.as_deref().and_then(|t| DateTime::parse_from_rfc2822(t).ok()).is_some_and(|t| t <= since);
-        }
+        let if_modified_since = self.request.header("if-modified-since").and_then(|v| jiff::fmt::rfc2822::parse(v).ok());
+        // RFC 9110 §13.1.3: If-None-Match takes precedence over If-Modified-Since.
+        let fresh = self.request.is_get()
+            && if let Some(validators) = if_none_match {
+                etag.as_deref().is_some_and(|etag| validators.split(',').map(str::trim).any(|v| v == etag || v == "*"))
+            } else if let Some(since) = if_modified_since {
+                last_modified.is_some_and(|t| jiff::tz::Offset::UTC.to_timestamp(t).is_ok_and(|ts| ts.as_second() <= since.timestamp().as_second()))
+            } else {
+                false
+            };
+        let last_modified = last_modified.map(|t| t.strftime("%a, %d %b %Y %H:%M:%S GMT").to_string());
         self.validators = etag.map(|v| ("etag".to_string(), v)).into_iter().chain(last_modified.map(|v| ("last-modified".to_string(), v))).collect();
         fresh.then(|| head(304))
     }
@@ -804,5 +819,44 @@ mod tests {
         assert!(!safe("/posts\r\nSet-Cookie: x=1"));
         assert!(!safe("/\t/evil.com"));
         assert!(!same_origin_location("https://example.com", None));
+    }
+
+    #[test]
+    fn cookie_header_joins_multiple_headers() {
+        let req = Request {
+            headers: vec![("Cookie".into(), "a=1".into()), ("x-other".into(), "ignored".into()), ("cookie".into(), "b=2; c=3".into())],
+            ..Request::default()
+        };
+        assert_eq!(req.cookie_header().as_deref(), Some("a=1; b=2; c=3"));
+        assert_eq!(Request::default().cookie_header(), None);
+    }
+
+    #[test]
+    fn fresh_when_prefers_if_none_match_over_if_modified_since() {
+        let etag = weak_etag("v1");
+        let mut ctx = Ctx {
+            request: Request {
+                method: "GET".into(),
+                headers: vec![("if-none-match".into(), etag), ("if-modified-since".into(), "Wed, 21 Oct 2015 07:28:00 GMT".into())],
+                ..Request::default()
+            },
+            params: Params::new(),
+            session: Session::default(),
+            cookies: crate::cookies::Cookies::new(None, [0; 32], [0; 32]),
+            flash_now: BTreeMap::new(),
+            flash_next: BTreeMap::new(),
+            controller_name: String::new(),
+            controller_class: String::new(),
+            action_name: String::new(),
+            format: "html".into(),
+            app: Arc::new(crate::app::tests::app("test", crate::routing::Routes::new())),
+            log_lines: Vec::new(),
+            current: HashMap::new(),
+            validators: Vec::new(),
+            cache_control: None,
+            fragment_cache_keys: Vec::new(),
+        };
+        assert_eq!(ctx.fresh_when(Some("v1"), None).map(|r| r.status), Some(304));
+        assert!(ctx.fresh_when(Some("v2"), None).is_none());
     }
 }

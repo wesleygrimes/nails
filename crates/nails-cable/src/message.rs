@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use chrono::TimeDelta;
+use jiff::SignedDuration;
 use nails::db::{Config as DbConfig, Dialect, ToValue, Value};
 use nails::error::{Error, Result};
 use sha2::{Digest, Sha256};
@@ -166,7 +166,7 @@ pub fn count(db: Option<&DbConfig>) -> Result<i64> {
 /// when `use_skip_locked` is configured (`SolidCable::TrimJob#perform`).
 pub fn trim(db: Option<&DbConfig>, retention: Duration, batch_size: usize, use_skip_locked: bool) -> Result<usize> {
     ensure_table(db)?;
-    let delta = TimeDelta::from_std(retention).unwrap_or_else(|_| TimeDelta::days(1));
+    let delta = SignedDuration::try_from(retention).unwrap_or_else(|_| SignedDuration::from_hours(24));
     let cutoff = nails::now() - delta;
     let limit = (batch_size.max(1)) as i64;
 

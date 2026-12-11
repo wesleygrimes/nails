@@ -48,3 +48,8 @@ match_same_arms = "allow"
 case_sensitive_file_extension_comparisons = "allow"
 # Generator templates use r##"..."## throughout so editing one never needs re-hashing.
 needless_raw_string_hashes = "allow"
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"

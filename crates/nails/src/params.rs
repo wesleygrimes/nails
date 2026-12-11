@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-use chrono::{NaiveDate, NaiveDateTime};
+use crate::{Date, DateTime};
 use rust_decimal::Decimal;
 use serde::Serialize;
 
@@ -253,17 +253,19 @@ impl FromParam for bool {
     }
 }
 
-impl FromParam for NaiveDateTime {
+impl FromParam for DateTime {
     fn from_param(value: &str) -> Option<Self> {
-        ["%Y-%m-%dT%H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M:%S%.f"]
-            .iter()
-            .find_map(|fmt| NaiveDateTime::parse_from_str(value.trim(), fmt).ok())
+        let s = value.trim();
+        if !s.contains(':') {
+            return None;
+        }
+        s.parse().ok()
     }
 }
 
-impl FromParam for NaiveDate {
+impl FromParam for Date {
     fn from_param(value: &str) -> Option<Self> {
-        NaiveDate::parse_from_str(value.trim(), "%Y-%m-%d").ok()
+        value.trim().parse().ok()
     }
 }
 
@@ -279,6 +281,8 @@ impl<T: FromParam> FromParam for Option<T> {
 mod tests {
     use super::*;
 
+    // Rails: ActionController::Parameters#require and #permit
+    // https://api.rubyonrails.org/v8.1.0/classes/ActionController/Parameters.html
     #[test]
     fn require_and_permit() {
         let mut p = Params::new();
@@ -290,6 +294,8 @@ mod tests {
         assert!(matches!(p.require("user"), Err(Error::ParameterMissing(_))));
     }
 
+    // Rails: ActionController::Parameters#expect and nested array params
+    // https://guides.rubyonrails.org/v8.1/action_controller_overview.html#strong-parameters
     #[test]
     fn array_params() {
         let mut p = Params::new();
@@ -312,6 +318,8 @@ mod tests {
         assert!(post.contains_key("tag_ids[]") && post.get_all("tag_ids").is_empty());
     }
 
+    // Rails: config.filter_parameters defaults
+    // https://guides.rubyonrails.org/v8.1/action_controller_overview.html#parameters-filtering
     #[test]
     fn filter_parameters() {
         for name in ["password_confirmation", "email_address", "api_key", "OTP_code", "card_CVV", "authenticity_token"] {

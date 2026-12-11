@@ -580,7 +580,7 @@ fn memcache_ttl_raw(expires_in: Option<f64>) -> u32 {
     }
     let rounded = secs.ceil() as u64;
     if rounded > MAX_RELATIVE_TTL_SECS {
-        let now = nails::now().and_utc().timestamp().max(0) as u64;
+        let now = jiff::tz::Offset::UTC.to_timestamp(nails::now()).map_or(0, |ts| ts.as_second().max(0)) as u64;
         now.saturating_add(rounded).min(u64::from(u32::MAX)) as u32
     } else {
         rounded as u32

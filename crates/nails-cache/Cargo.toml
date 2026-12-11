@@ -16,7 +16,7 @@ categories = ["caching", "database", "web-programming"]
 name = "nails_cache"
 
 [dependencies]
-chrono = { version = "0.4.45", features = ["serde"] }
+jiff = { version = "1", features = ["serde"] }
 md-5 = "0.11"
 memcache = { version = "0.21", default-features = false }
 nails = { package = "nails-framework", version = "0.1.0", path = "../nails" }
