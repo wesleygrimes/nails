@@ -144,7 +144,7 @@ pub(crate) fn handle_conductor(
 
     // `Rails::Conductor::BaseController#ensure_development_env`
     if env != "development" {
-        return Some(Response { status: 403, headers: Vec::new(), body: Vec::new() });
+        return Some(Response::head(403));
     }
 
     let method = request.method.as_str();

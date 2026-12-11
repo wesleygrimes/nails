@@ -235,7 +235,7 @@ pub(crate) fn handle_ingress(request: &Request, body: &[u8]) -> Option<Response>
 }
 
 fn head(status: u16) -> Response {
-    Response { status, headers: Vec::new(), body: Vec::new() }
+    Response::head(status)
 }
 
 fn unauthorized() -> Response {

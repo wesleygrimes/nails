@@ -746,10 +746,6 @@ impl IntegrationTest {
         self.response.insert(response)
     }
 
-    pub fn head(&mut self, path: &str) -> &Response {
-        self.request("HEAD", path, vec![], None, None)
-    }
-
     fn cookie_header(&self) -> String {
         self.cookies.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ")
     }

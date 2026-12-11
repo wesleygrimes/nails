@@ -989,7 +989,7 @@ fn process(app: Arc<AppState>, mut request: Request, body: Vec<u8>) -> Response 
         let cookies = crate::cookies::Cookies::new(request.cookie_header().as_deref(), app.cookie_signing_key(), app.cookie_encryption_key());
         let mut session =
             if app.api_only { Session::default() } else { Session::load_from_cookies(&cookies, &app.session_cookie_name(), &app.cookie_encryption_key()) };
-        if let Some(mut resp) = crate::mailbox::handle_conductor_request(&app.env, app.api_only, &request, &params, &body, &mut session) {
+        if let Some(mut resp) = crate::mailbox::handle_conductor_request(&app.env, app.api_only, &request, &params, &request.body, &mut session) {
             if !app.api_only && session.changed() {
                 resp.headers.push(("set-cookie".into(), session.to_cookie(&app.session_cookie_name(), &app.cookie_encryption_key())));
             }
