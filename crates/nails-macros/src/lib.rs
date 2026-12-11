@@ -50,7 +50,6 @@ const RESERVED: &[&str] = &[
     "take",
     "count",
     "exists",
-    "find_by_bang",
     "find_or_initialize_by",
     "find_or_create_by",
     "none",
