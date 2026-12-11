@@ -358,23 +358,23 @@ impl InboundEmail {
         Ok(())
     }
 
-    pub fn pending_bang(&mut self) -> Result<()> {
+    pub fn mark_pending(&mut self) -> Result<()> {
         self.update_status(InboundEmailStatus::Pending)
     }
 
-    pub fn processing_bang(&mut self) -> Result<()> {
+    pub fn mark_processing(&mut self) -> Result<()> {
         self.update_status(InboundEmailStatus::Processing)
     }
 
-    pub fn delivered_bang(&mut self) -> Result<()> {
+    pub fn mark_delivered(&mut self) -> Result<()> {
         self.update_status(InboundEmailStatus::Delivered)
     }
 
-    pub fn failed_bang(&mut self) -> Result<()> {
+    pub fn mark_failed(&mut self) -> Result<()> {
         self.update_status(InboundEmailStatus::Failed)
     }
 
-    pub fn bounced_bang(&mut self) -> Result<()> {
+    pub fn mark_bounced(&mut self) -> Result<()> {
         self.update_status(InboundEmailStatus::Bounced)
     }
 

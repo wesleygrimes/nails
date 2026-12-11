@@ -94,14 +94,14 @@ impl<'a> MailboxCtx<'a> {
     }
 
     /// Marks the inbound email as `:delivered` (`delivered!`).
-    pub fn delivered_bang(&mut self) -> Result<()> {
-        self.inbound_email.delivered_bang()
+    pub fn mark_delivered(&mut self) -> Result<()> {
+        self.inbound_email.mark_delivered()
     }
 
     /// Marks the inbound email as `:bounced` (`bounced!`), halting any remaining
     /// `before_processing` / `process` / `after_processing` steps.
-    pub fn bounced_bang(&mut self) -> Result<()> {
-        self.inbound_email.bounced_bang()
+    pub fn mark_bounced(&mut self) -> Result<()> {
+        self.inbound_email.mark_bounced()
     }
 
     /// `ActionMailbox::Base#finished_processing?`: `delivered? || bounced?`.
@@ -118,7 +118,7 @@ impl<'a> MailboxCtx<'a> {
                 self.inbound_email.id, self.inbound_email.status
             ))));
         }
-        self.inbound_email.bounced_bang()?;
+        self.inbound_email.mark_bounced()?;
         message.bounce_deliver_later()
     }
 
@@ -131,7 +131,7 @@ impl<'a> MailboxCtx<'a> {
                 self.inbound_email.id, self.inbound_email.status
             ))));
         }
-        self.inbound_email.bounced_bang()?;
+        self.inbound_email.mark_bounced()?;
         message.bounce_deliver_now()
     }
 }
@@ -162,8 +162,8 @@ impl<M> MailboxNext<'_, M> {
 ///    skip `process` and `after_processing` (matching `Callbacks::TERMINATOR` + `skip_after_callbacks_if_terminated: true`).
 /// 4. Otherwise call `process`, then `after_processing` (unless terminated during `process`).
 /// 5. On `Ok(())`, call `inbound_email.delivered!()` unless already bounced.
-/// 6. On `Err(e)`, call `inbound_email.failed!()`, then invoke `rescue_from(ctx, e)`
-///    (which may call `ctx.bounced_bang()` and return `Ok(())`, or return `Err(e)`).
+/// 6. On `Err(e)`, call `inbound_email.mark_failed()`, then invoke `rescue_from(ctx, e)`
+///    (which may call `ctx.mark_bounced()` and return `Ok(())`, or return `Err(e)`).
 pub trait Mailbox: Default + Send + Sync + 'static {
     /// Mailbox class name (e.g. `"SupportMailbox"`).
     fn class_name() -> &'static str
@@ -173,7 +173,7 @@ pub trait Mailbox: Default + Send + Sync + 'static {
         std::any::type_name::<Self>().rsplit("::").next().unwrap_or(std::any::type_name::<Self>())
     }
 
-    /// `before_processing` callback. Call `ctx.bounced_bang()` / `ctx.bounce_with(...)` to halt.
+    /// `before_processing` callback. Call `ctx.mark_bounced()` / `ctx.bounce_with(...)` to halt.
     fn before_processing(&mut self, _ctx: &mut MailboxCtx<'_>) -> Result<()> {
         Ok(())
     }
@@ -191,8 +191,8 @@ pub trait Mailbox: Default + Send + Sync + 'static {
         next.call(self, ctx)
     }
 
-    /// `rescue_from`: invoked after `inbound_email.failed!()` when processing returns an error.
-    /// Return `Ok(())` to swallow the error (e.g. after calling `ctx.bounced_bang()`), or `Err(error)` to re-raise.
+    /// `rescue_from`: invoked after `inbound_email.mark_failed()` when processing returns an error.
+    /// Return `Ok(())` to swallow the error (e.g. after calling `ctx.mark_bounced()`), or `Err(error)` to re-raise.
     fn rescue_from(&mut self, _ctx: &mut MailboxCtx<'_>, error: Error) -> Result<()> {
         Err(error)
     }
@@ -213,7 +213,7 @@ pub fn receive<M: Mailbox>(inbound_email: &mut InboundEmail) -> Result<()> {
     let mut ctx = MailboxCtx::new(inbound_email)?;
 
     let tracked = (|| -> Result<()> {
-        ctx.inbound_email.processing_bang()?;
+        ctx.inbound_email.mark_processing()?;
         let res = mailbox.around_processing(
             &mut ctx,
             MailboxNext(Box::new(|mb, c| {
@@ -231,12 +231,12 @@ pub fn receive<M: Mailbox>(inbound_email: &mut InboundEmail) -> Result<()> {
         match res {
             Ok(()) => {
                 if !ctx.inbound_email.is_bounced() && !ctx.inbound_email.is_delivered() {
-                    ctx.inbound_email.delivered_bang()?;
+                    ctx.inbound_email.mark_delivered()?;
                 }
                 Ok(())
             }
             Err(err) => {
-                ctx.inbound_email.failed_bang()?;
+                ctx.inbound_email.mark_failed()?;
                 Err(err)
             }
         }

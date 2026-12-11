@@ -53,7 +53,7 @@ impl Mailbox for SupportMailbox {
     fn before_processing(&mut self, ctx: &mut MailboxCtx<'_>) -> Result<()> {
         record(format!("before:{}", ctx.inbound_email().status));
         if ctx.mail().subject() == Some("BOUNCE_SILENT") {
-            ctx.bounced_bang()?;
+            ctx.mark_bounced()?;
         } else if ctx.mail().subject() == Some("BOUNCE_WITH") {
             let reply = Mail::inline_body("Not allowed").to("sender@example.com").subject("Bounce notice");
             ctx.bounce_with(reply)?;
@@ -61,7 +61,7 @@ impl Mailbox for SupportMailbox {
             let reply = Mail::inline_body("Immediate bounce").to("sender@example.com").subject("Immediate bounce");
             ctx.bounce_now_with(reply)?;
         } else if ctx.mail().subject() == Some("DOUBLE_BOUNCE") {
-            ctx.bounced_bang()?;
+            ctx.mark_bounced()?;
             let reply = Mail::inline_body("Second bounce").to("sender@example.com").subject("Second bounce");
             let err = ctx.bounce_with(reply).unwrap_err();
             record(format!("double_bounce_err:{err}"));
@@ -88,7 +88,7 @@ impl Mailbox for SupportMailbox {
     fn rescue_from(&mut self, ctx: &mut MailboxCtx<'_>, error: Error) -> Result<()> {
         record(format!("rescue:status={}:err={error}", ctx.inbound_email().status));
         if matches!(error, Error::Other(_)) {
-            ctx.bounced_bang()?;
+            ctx.mark_bounced()?;
             return Ok(());
         }
         Err(error)
@@ -334,7 +334,7 @@ fn test_incineration_lifecycle() {
     travel_to(base, || {
         let mut email = create_inbound_email_from_fixture("welcome.eml").unwrap();
         assert_enqueued_jobs_with(1, JobFilter::new().only::<IncinerationJob>().queue("action_mailbox_incineration"), || {
-            email.delivered_bang().unwrap();
+            email.mark_delivered().unwrap();
         });
         // Not due yet: calling incinerate early keeps the record.
         assert!(!email.incinerate().unwrap());
@@ -357,17 +357,17 @@ fn test_incineration_lifecycle() {
     travel_to(base, || {
         let mut bounced = create_inbound_email_from_mail(InboundMailBuilder::new().to("a@example.com").subject("b")).unwrap();
         assert_enqueued_jobs_with(1, JobFilter::new().only::<IncinerationJob>(), || {
-            bounced.bounced_bang().unwrap();
+            bounced.mark_bounced().unwrap();
         });
         let mut failed = create_inbound_email_from_mail(InboundMailBuilder::new().to("a@example.com").subject("f")).unwrap();
         assert_enqueued_jobs_with(1, JobFilter::new().only::<IncinerationJob>(), || {
-            failed.failed_bang().unwrap();
+            failed.mark_failed().unwrap();
         });
     });
 
     // IncinerationJob discards cleanly if record was already deleted.
     let mut gone = create_inbound_email_from_mail(InboundMailBuilder::new().to("a@example.com").subject("gone")).unwrap();
-    gone.delivered_bang().unwrap();
+    gone.mark_delivered().unwrap();
     gone.destroy().unwrap();
     travel(Duration::from_hours(31 * 24), || {
         // Must not panic or propagate RecordNotFound.
@@ -377,9 +377,9 @@ fn test_incineration_lifecycle() {
     // Concurrent reroute moving status back to Pending prevents a stale Incineration handle from deleting the row.
     travel_to(base, || {
         let mut stale = create_inbound_email_from_mail(InboundMailBuilder::new().to("a@example.com").subject("rerouted")).unwrap();
-        stale.delivered_bang().unwrap();
+        stale.mark_delivered().unwrap();
         let mut concurrent = InboundEmail::find(stale.id).unwrap();
-        concurrent.pending_bang().unwrap();
+        concurrent.mark_pending().unwrap();
         travel(Duration::from_hours(31 * 24), || {
             assert!(!stale.incinerate().unwrap());
         });
@@ -392,7 +392,7 @@ fn test_incineration_lifecycle() {
     });
     let mut skipped = create_inbound_email_from_mail(InboundMailBuilder::new().to("a@example.com").subject("skip")).unwrap();
     assert_no_enqueued_jobs_with(JobFilter::new().only::<IncinerationJob>(), || {
-        skipped.delivered_bang().unwrap();
+        skipped.mark_delivered().unwrap();
     });
     nails::mailbox::configure(|m| {
         m.incinerate(true);

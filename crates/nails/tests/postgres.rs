@@ -284,7 +284,7 @@ fn postgres() {
     .unwrap();
     assert!(nested_dup.is_none());
     assert_eq!(nails::mailbox::InboundEmail::find(email.id).unwrap().source().unwrap(), raw);
-    email.delivered_bang().unwrap();
+    email.mark_delivered().unwrap();
     assert!(nails::mailbox::InboundEmail::find(email.id).unwrap().is_delivered());
     email.destroy().unwrap();
     assert!(nails::mailbox::InboundEmail::find(email.id).is_err());

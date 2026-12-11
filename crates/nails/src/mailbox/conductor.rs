@@ -399,7 +399,7 @@ fn show(prefix: &str, id_str: &str, csrf_input: &str) -> Result<Response> {
 fn reroute(prefix: &str, id_str: &str) -> Result<Response> {
     let id: i64 = id_str.parse().map_err(|_| crate::Error::RecordNotFound(format!("Invalid inbound email id {id_str:?}")))?;
     let mut email = InboundEmail::find(id)?;
-    email.pending_bang()?;
+    email.mark_pending()?;
     email.route_later()?;
     Ok(Response::redirect(&format!("{prefix}/inbound_emails/{}", email.id), 302))
 }
@@ -505,7 +505,7 @@ mod tests {
         assert_eq!(raw_email.message_id, "raw-src@example.com");
 
         // Reroute transitions back to pending and redirects to show.
-        raw_email.delivered_bang().unwrap();
+        raw_email.mark_delivered().unwrap();
         let csrf_params = Params::from_pairs(&[("authenticity_token", csrf_token.as_str())]);
         let reroute_req = Request { method: "POST".into(), path: format!("/rails/conductor/action_mailbox/{}/reroute", raw_email.id), ..Request::default() };
         let reroute_resp = handle_conductor("development", false, &reroute_req, &csrf_params, &[], &mut session).unwrap();
@@ -513,7 +513,7 @@ mod tests {
         assert_eq!(InboundEmail::find(raw_email.id).unwrap().status, InboundEmailStatus::Pending);
 
         // Incinerate endpoint redirects to index (destroys when due).
-        raw_email.delivered_bang().unwrap();
+        raw_email.mark_delivered().unwrap();
         let incin_req = Request { method: "POST".into(), path: format!("/rails/conductor/action_mailbox/{}/incinerate", raw_email.id), ..Request::default() };
         crate::testing::travel(std::time::Duration::from_hours(31 * 24), || {
             let resp = handle_conductor("development", false, &incin_req, &csrf_params, &[], &mut session).unwrap();

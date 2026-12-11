@@ -151,7 +151,7 @@ impl Router {
         if let Some(route) = self.routes.iter().find(|r| r.matches(inbound_email, &mail)) {
             route.receive(inbound_email)
         } else {
-            inbound_email.bounced_bang()?;
+            inbound_email.mark_bounced()?;
             Err(Error::Mailbox(MailboxError::RoutingError(format!(
                 "No mailbox route matched inbound email {} (recipients: {:?})",
                 inbound_email.message_id,
