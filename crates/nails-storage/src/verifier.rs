@@ -28,9 +28,20 @@ struct Envelope<T> {
 }
 
 /// HMAC-SHA256 signed message verifier matching `ActiveSupport::MessageVerifier`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct MessageVerifier {
     secret: Vec<u8>,
+}
+
+impl std::fmt::Debug for MessageVerifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MessageVerifier").field("secret", &"[REDACTED]").finish()
+    }
+}
+
+fn hmac_sha256(key: &[u8]) -> HmacSha256 {
+    // HMAC-SHA256 accepts keys of any length; `new_from_slice` cannot fail for this algorithm.
+    HmacSha256::new_from_slice(key).expect("HMAC-SHA256 accepts keys of any length")
 }
 
 impl MessageVerifier {
@@ -39,7 +50,7 @@ impl MessageVerifier {
     }
 
     pub fn from_secret_key_base(secret_key_base: &[u8]) -> Self {
-        let mut mac = HmacSha256::new_from_slice(secret_key_base).expect("HMAC key");
+        let mut mac = hmac_sha256(secret_key_base);
         mac.update(VERIFIER_SALT.as_bytes());
         Self::new(mac.finalize().into_bytes().to_vec())
     }
@@ -66,7 +77,7 @@ impl MessageVerifier {
             return None;
         }
         let sig_bytes = hex::decode(sig).ok()?;
-        let mut mac = HmacSha256::new_from_slice(&self.secret).expect("HMAC key");
+        let mut mac = hmac_sha256(&self.secret);
         mac.update(encoded.as_bytes());
         mac.verify_slice(&sig_bytes).ok()?;
 
@@ -89,7 +100,7 @@ impl MessageVerifier {
     }
 
     fn sign(&self, payload: &str) -> String {
-        let mut mac = HmacSha256::new_from_slice(&self.secret).expect("HMAC key");
+        let mut mac = hmac_sha256(&self.secret);
         mac.update(payload.as_bytes());
         hex::encode(mac.finalize().into_bytes())
     }
@@ -229,5 +240,9 @@ mod tests {
         let tok_with_dashes = v.generate(&payload, Some("blob_key"), None, None).unwrap();
         assert!(tok_with_dashes.matches("--").count() >= 2, "expected payload containing `--`: {tok_with_dashes}");
         assert_eq!(v.verified::<serde_json::Value>(&tok_with_dashes, Some("blob_key")), Some(payload));
+
+        let dbg = format!("{v:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("115, 101, 99"));
     }
 }

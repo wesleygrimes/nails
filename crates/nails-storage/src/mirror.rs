@@ -22,6 +22,13 @@ pub struct MirrorService {
     mirrors: Vec<Arc<dyn Service>>,
 }
 
+impl std::fmt::Debug for MirrorService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mirror_names: Vec<&str> = self.mirrors.iter().map(|m| m.name()).collect();
+        f.debug_struct("MirrorService").field("name", &self.name).field("primary", &self.primary.name()).field("mirrors", &mirror_names).finish()
+    }
+}
+
 impl MirrorService {
     pub fn new(name: impl Into<String>, primary: Arc<dyn Service>, mirrors: Vec<Arc<dyn Service>>) -> Self {
         Self { name: name.into(), primary, mirrors }

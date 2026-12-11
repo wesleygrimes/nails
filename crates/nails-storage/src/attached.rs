@@ -201,6 +201,7 @@ impl AttachmentReflection {
 }
 
 #[doc(hidden)]
+#[derive(Debug)]
 pub struct ModelReflectionRegistration {
     pub build: fn() -> Vec<AttachmentReflection>,
 }
@@ -363,7 +364,7 @@ impl PendingOne {
         }
         let mut copy = self.clone();
         copy.ensure_prepared(record)?;
-        Ok(copy.blob().cloned().unwrap_or_else(|| unreachable!()))
+        copy.blob().cloned().ok_or_else(|| Error::Storage(StorageError::Error("Pending attachment has no prepared blob".into())))
     }
 
     fn prepare<M: HasAttachments>(&mut self, record: &M) -> Result<()> {
@@ -394,32 +395,48 @@ impl PendingOne {
     /// transitioning `Prepared -> Saved` (or `Uploaded` when no upload is needed).
     fn persist<M: HasAttachments>(&mut self, record: &M, existing: Option<Attachment>, replace_existing: bool) -> Result<i64> {
         self.ensure_prepared(record)?;
-        match &self.state {
-            PendingState::Saved { blob, .. } | PendingState::Uploaded { blob, .. } => return Ok(blob.id),
-            PendingState::Staged(_) => unreachable!(),
-            PendingState::Prepared { .. } => {}
-        }
-
-        let PendingState::Prepared { mut blob, dirty, upload } = std::mem::replace(&mut self.state, PendingState::Staged(Box::new(AttachableInput::Empty)))
-        else {
-            unreachable!()
-        };
-        let save_res = (|| -> Result<PendingState> {
-            if blob.is_new_record() || dirty {
-                blob.save()?;
+        let prev = std::mem::replace(&mut self.state, PendingState::Staged(Box::new(AttachableInput::Empty)));
+        let (mut blob, dirty, upload) = match prev {
+            PendingState::Prepared { blob, dirty, upload } => (blob, dirty, upload),
+            PendingState::Saved { blob, attachment, upload } => {
+                let blob_id = blob.id;
+                self.state = PendingState::Saved { blob, attachment, upload };
+                return Ok(blob_id);
             }
-            let blob_id = blob.id;
-            if let Some(existing) = existing {
-                if existing.blob_id == blob_id {
-                    return Ok(match upload {
-                        Some(bytes) => PendingState::Saved { blob, attachment: Box::new(existing), upload: bytes },
-                        None => PendingState::Uploaded { blob },
-                    });
-                }
+            PendingState::Uploaded { blob } => {
+                let blob_id = blob.id;
+                self.state = PendingState::Uploaded { blob };
+                return Ok(blob_id);
+            }
+            PendingState::Staged(input) => {
+                self.state = PendingState::Staged(input);
+                return Err(Error::Storage(StorageError::Error("Pending attachment was not prepared".into())));
+            }
+        };
+
+        if blob.is_new_record() || dirty {
+            blob.save()?;
+        }
+        let blob_id = blob.id;
+        let att = if let Some(existing) = existing {
+            if existing.blob_id == blob_id {
+                existing
+            } else {
                 if replace_existing {
                     existing.destroy()?;
                 }
+                let mut att = Attachment {
+                    name: self.name.clone(),
+                    record_type: M::MODEL_NAME.to_string(),
+                    record_id: record.id(),
+                    blob_id,
+                    pending_upload: upload.is_some(),
+                    ..Attachment::default()
+                };
+                att.save()?;
+                att
             }
+        } else {
             let mut att = Attachment {
                 name: self.name.clone(),
                 record_type: M::MODEL_NAME.to_string(),
@@ -429,23 +446,14 @@ impl PendingOne {
                 ..Attachment::default()
             };
             att.save()?;
-            Ok(match upload {
-                Some(bytes) => PendingState::Saved { blob, attachment: Box::new(att), upload: bytes },
-                None => PendingState::Uploaded { blob },
-            })
-        })();
+            att
+        };
 
-        match save_res {
-            Ok(next) => {
-                let blob_id = match &next {
-                    PendingState::Saved { blob, .. } | PendingState::Uploaded { blob } => blob.id,
-                    _ => unreachable!(),
-                };
-                self.state = next;
-                Ok(blob_id)
-            }
-            Err(err) => Err(err),
-        }
+        self.state = match upload {
+            Some(bytes) => PendingState::Saved { blob, attachment: Box::new(att), upload: bytes },
+            None => PendingState::Uploaded { blob },
+        };
+        Ok(blob_id)
     }
 
     fn take_upload(self) -> Option<(Attachment, Arc<[u8]>)> {
@@ -763,6 +771,7 @@ fn should_analyze_immediately<M: HasAttachments>(name: &str) -> bool {
 
 // -- AttachedOne / AttachedMany proxies ------------------------------------
 
+#[derive(Debug)]
 pub struct AttachedOne<'a, M: HasAttachments> {
     name: &'static str,
     record: &'a mut M,
@@ -810,6 +819,7 @@ impl<'a, M: HasAttachments> AttachedOne<'a, M> {
     }
 }
 
+#[derive(Debug)]
 pub struct AttachedOneRef<'a, M: HasAttachments> {
     name: &'static str,
     record: &'a M,
@@ -880,6 +890,7 @@ impl<'a, M: HasAttachments> AttachedOneRef<'a, M> {
     }
 }
 
+#[derive(Debug)]
 pub struct AttachedMany<'a, M: HasAttachments> {
     name: &'static str,
     record: &'a mut M,
@@ -946,6 +957,7 @@ impl<'a, M: HasAttachments> AttachedMany<'a, M> {
     }
 }
 
+#[derive(Debug)]
 pub struct AttachedManyRef<'a, M: HasAttachments> {
     name: &'static str,
     record: &'a M,
@@ -1004,6 +1016,11 @@ pub struct WithAttachedOne<M> {
     pub name: &'static str,
     _marker: PhantomData<fn() -> M>,
 }
+impl<M> std::fmt::Debug for WithAttachedOne<M> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WithAttachedOne").field("name", &self.name).finish()
+    }
+}
 impl<M> Clone for WithAttachedOne<M> {
     fn clone(&self) -> Self {
         *self
@@ -1051,6 +1068,11 @@ impl<M: HasAttachments> Preload<M> for WithAttachedOne<M> {
 pub struct WithAttachedMany<M> {
     pub name: &'static str,
     _marker: PhantomData<fn() -> M>,
+}
+impl<M> std::fmt::Debug for WithAttachedMany<M> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WithAttachedMany").field("name", &self.name).finish()
+    }
 }
 impl<M> Clone for WithAttachedMany<M> {
     fn clone(&self) -> Self {

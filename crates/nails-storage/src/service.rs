@@ -184,6 +184,7 @@ pub fn parse_disposition(s: Option<&str>) -> Disposition {
 // -- Configurator & Registry -----------------------------------------------
 
 /// Instantiates [`Service`] backends from `config/storage.yml` entries.
+#[derive(Debug)]
 pub struct ServiceConfigurator {
     configurations: BTreeMap<String, ServiceEntry>,
 }
@@ -255,6 +256,12 @@ impl ServiceConfigurator {
 pub struct ServiceRegistry {
     configurator: ServiceConfigurator,
     services: RwLock<BTreeMap<String, Arc<dyn Service>>>,
+}
+
+impl std::fmt::Debug for ServiceRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServiceRegistry").field("names", &self.names()).finish()
+    }
 }
 
 impl ServiceRegistry {

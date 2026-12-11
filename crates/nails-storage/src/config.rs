@@ -78,7 +78,7 @@ pub struct ServiceEntry {
 pub type DirectUploadAuthorizer = Arc<dyn Fn(&mut nails::Ctx) -> Result<Option<nails::Response>> + Send + Sync>;
 
 /// Active Storage runtime configuration.
-#[allow(clippy::struct_excessive_bools)]
+#[expect(clippy::struct_excessive_bools, reason = "mirrors Rails config.active_storage boolean flags")]
 #[derive(Clone)]
 pub struct StorageConfig {
     pub service: Option<String>,
@@ -112,6 +112,23 @@ pub struct StorageConfig {
     pub resolve_model_to_route: RouteResolution,
     pub s3_public_uploads_via_acl: bool,
     pub multiple_file_field_include_hidden: bool,
+}
+
+impl std::fmt::Debug for StorageConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StorageConfig")
+            .field("service", &self.service)
+            .field("services", &self.service_configurations.keys().collect::<Vec<_>>())
+            .field("variant_processor", &self.variant_processor)
+            .field("analyzers_count", &self.analyzers.len())
+            .field("previewers_count", &self.previewers.len())
+            .field("analyze", &self.analyze)
+            .field("queues", &self.queues)
+            .field("max_direct_upload_size", &self.max_direct_upload_size)
+            .field("allowed_hosts", &self.allowed_hosts)
+            .field("has_direct_upload_authorizer", &self.direct_upload_authorizer.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for StorageConfig {

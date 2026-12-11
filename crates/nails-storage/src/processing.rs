@@ -38,6 +38,7 @@ pub fn default_analyzers() -> Vec<Arc<dyn Analyzer>> {
 }
 
 /// Fallback analyzer returning empty metadata (`ActiveStorage::Analyzer::NullAnalyzer`).
+#[derive(Debug)]
 pub struct NullAnalyzer;
 
 impl Analyzer for NullAnalyzer {
@@ -56,6 +57,7 @@ impl Analyzer for NullAnalyzer {
 
 /// Pure-Rust image analyzer extracting `width` and `height`, swapping them for
 /// EXIF orientations 5–8 (matching Rails' `ActiveStorage::Analyzer::ImageAnalyzer`).
+#[derive(Debug)]
 pub struct ImageAnalyzer;
 
 impl Analyzer for ImageAnalyzer {
@@ -204,6 +206,7 @@ pub fn build_transformer(transformations: &Transformations) -> Box<dyn Transform
 }
 
 /// Pass-through transformer used when `variant_processor == VariantProcessor::Disabled`.
+#[derive(Debug)]
 pub struct NullTransformer;
 
 impl Transformer for NullTransformer {
@@ -215,6 +218,7 @@ impl Transformer for NullTransformer {
 }
 
 /// Pure-Rust variant transformer backed by the `image` crate.
+#[derive(Debug)]
 pub struct ImageTransformer {
     transformations: Transformations,
 }

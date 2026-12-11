@@ -57,7 +57,7 @@ pub use config::{
 };
 pub use disk::DiskService;
 #[cfg(feature = "gcs")]
-pub use gcs::{GcsConfig, GcsService};
+pub use gcs::{GcsConfig, GcsService, SignedUrlV2Params};
 pub use jobs::{AnalyzeJob, CreateVariantsJob, MirrorJob, PurgeJob, SyncMetadataJob, TransformJob};
 pub use media::{DigestType, Filename};
 pub use mirror::MirrorService;
@@ -156,6 +156,13 @@ pub(crate) fn with_runtime_mut<R>(f: impl FnOnce(&mut StorageRuntime) -> R) -> R
 pub struct ActiveStorageBackend {
     base_config: StorageConfig,
     runtime: RwLock<StorageRuntime>,
+}
+
+impl std::fmt::Debug for ActiveStorageBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let rt = self.runtime.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        f.debug_struct("ActiveStorageBackend").field("config", &rt.config).field("registry", &rt.registry).finish_non_exhaustive()
+    }
 }
 
 impl ActiveStorageBackend {

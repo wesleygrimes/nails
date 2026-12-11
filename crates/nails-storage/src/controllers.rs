@@ -41,7 +41,7 @@ fn send_blob_byte_range_data(c: &mut Ctx, blob: &Blob, range_header: &str, dispo
         return not_satisfiable(c);
     }
     let requested: u64 = ranges.iter().fold(0u64, |acc, r| acc.saturating_add(r.end().saturating_sub(*r.start()).saturating_add(1)));
-    if requested > cfg.streaming_chunk_max_size as u64 {
+    if requested > u64::try_from(cfg.streaming_chunk_max_size).unwrap_or(u64::MAX) {
         return not_satisfiable(c);
     }
 
@@ -62,14 +62,14 @@ fn send_blob_byte_range_data(c: &mut Ctx, blob: &Blob, range_header: &str, dispo
         return Ok(add_security_headers(
             Response::stream(206, &ct, move |send| {
                 let mut offset = start;
-                let step = crate::media::DEFAULT_CHUNK_SIZE as u64;
+                let step = u64::try_from(crate::media::DEFAULT_CHUNK_SIZE).unwrap_or(u64::MAX);
                 while offset < end_excl {
                     let next = (offset + step).min(end_excl);
                     let chunk = svc.download_chunk(&key, offset..next)?;
                     if chunk.is_empty() {
                         break;
                     }
-                    offset += chunk.len() as u64;
+                    offset += u64::try_from(chunk.len()).unwrap_or(u64::MAX);
                     send(chunk)?;
                 }
                 Ok(())
@@ -262,7 +262,7 @@ impl DiskController {
             (None, _) => true,
             (Some(_), None) => false,
         };
-        let actual_len = c.request.content_length() as u64;
+        let actual_len = u64::try_from(c.request.content_length()).unwrap_or(u64::MAX);
         if !acceptable_ct || actual_len != token.content_length {
             return c.head(422);
         }

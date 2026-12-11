@@ -14,6 +14,12 @@ use crate::config::{AnalyzeMode, config};
 use crate::jobs::CreateVariantsJob;
 use crate::variant::{ProcessMode, Representation, Transformations, Variant, VariationInput};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImmediateVariants {
+    Run,
+    AlreadyProcessed,
+}
+
 /// `ActiveStorage::Attachment`: polymorphic join row linking any model record to a [`Blob`].
 #[nails::model]
 #[nails(table = "active_storage_attachments")]
@@ -122,15 +128,15 @@ impl Attachment {
         let mut blob = self.blob()?;
         blob.upload_without_unfurling(bytes)?;
         crate::blob::with_staged_bytes(&blob.key, Arc::clone(bytes), || self.process_immediate_variants(&blob))?;
-        self.run_upload_callbacks_for(&mut blob, true)
+        self.run_upload_callbacks_for(&mut blob, ImmediateVariants::AlreadyProcessed)
     }
 
     pub(crate) fn run_upload_callbacks(&self) -> Result<()> {
         let mut blob = self.blob()?;
-        self.run_upload_callbacks_for(&mut blob, false)
+        self.run_upload_callbacks_for(&mut blob, ImmediateVariants::Run)
     }
 
-    fn run_upload_callbacks_for(&self, blob: &mut Blob, skip_immediate_variants: bool) -> Result<()> {
+    fn run_upload_callbacks_for(&self, blob: &mut Blob, immediate_variants: ImmediateVariants) -> Result<()> {
         blob.mirror_later()?;
         let mode = lookup_reflection(&self.record_type, &self.name).and_then(|r| r.analyze).unwrap_or_else(|| config().analyze);
         if !blob.is_analyzed() {
@@ -140,7 +146,7 @@ impl Attachment {
                 AnalyzeMode::Lazily => {}
             }
         }
-        self.create_variants(blob, skip_immediate_variants)
+        self.create_variants(blob, immediate_variants)
     }
 
     fn process_immediate_variants(&self, blob: &Blob) -> Result<()> {
@@ -158,7 +164,7 @@ impl Attachment {
         Ok(())
     }
 
-    fn create_variants(&self, blob: &Blob, skip_immediate_variants: bool) -> Result<()> {
+    fn create_variants(&self, blob: &Blob, immediate_variants: ImmediateVariants) -> Result<()> {
         if !blob.is_representable() {
             return Ok(());
         }
@@ -169,7 +175,7 @@ impl Attachment {
         let mut later = Vec::new();
         for named in refl.named_variants.values() {
             match named.process {
-                ProcessMode::Immediately if !skip_immediate_variants => immediate.push(named.transformations.clone()),
+                ProcessMode::Immediately if immediate_variants == ImmediateVariants::Run => immediate.push(named.transformations.clone()),
                 ProcessMode::Later => later.push(named.transformations.clone()),
                 _ => {}
             }

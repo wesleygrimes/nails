@@ -105,7 +105,20 @@ impl GcsConfig {
     }
 }
 
+/// Parameters for [`GcsService::signed_url_v2`].
+#[derive(Clone, Copy, Debug)]
+pub struct SignedUrlV2Params<'a> {
+    pub method: &'a str,
+    pub key: &'a str,
+    pub expires_in: Duration,
+    pub content_md5: &'a str,
+    pub content_type: &'a str,
+    pub ext_headers: &'a BTreeMap<String, String>,
+    pub extra_query: &'a [(&'a str, &'a str)],
+}
+
 /// `ActiveStorage::Service::GCSService`
+#[derive(Debug)]
 pub struct GcsService {
     name: String,
     cfg: GcsConfig,
@@ -195,36 +208,26 @@ impl GcsService {
     }
 
     /// Generates a GCS V2 signed URL (matching Rails' `GCSService`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn signed_url_v2(
-        &self,
-        method: &str,
-        key: &str,
-        expires_in: Duration,
-        content_md5: &str,
-        content_type: &str,
-        ext_headers: &BTreeMap<String, String>,
-        extra_query: &[(&str, &str)],
-    ) -> Result<String> {
+    pub fn signed_url_v2(&self, params: SignedUrlV2Params<'_>) -> Result<String> {
         let no_ctl = |s: &str| !s.bytes().any(|b| b < 0x20 || b == 0x7F);
-        if !no_ctl(method) || !no_ctl(content_md5) || !no_ctl(content_type) {
+        if !no_ctl(params.method) || !no_ctl(params.content_md5) || !no_ctl(params.content_type) {
             return Err(Error::Storage(StorageError::Error("Invalid control character in GCS signed URL inputs".into())));
         }
-        let expires = now_unix().saturating_add(i64::try_from(expires_in.as_secs()).unwrap_or(300));
-        let encoded_key = encode_gcs_path(key);
+        let expires = now_unix().saturating_add(i64::try_from(params.expires_in.as_secs()).unwrap_or(300));
+        let encoded_key = encode_gcs_path(params.key);
         let canonical_resource = format!("/{}/{encoded_key}", self.cfg.bucket);
         let mut canonical_ext = String::new();
-        for (k, v) in ext_headers {
+        for (k, v) in params.ext_headers {
             if !crate::media::is_valid_header_token(k) || !crate::media::is_safe_header_value(v) {
                 return Err(Error::Storage(StorageError::Error("Invalid extension header in GCS signed URL".into())));
             }
             canonical_ext.push_str(&format!("{}:{}\n", k.to_ascii_lowercase(), v.trim()));
         }
-        let string_to_sign = format!("{method}\n{content_md5}\n{content_type}\n{expires}\n{canonical_ext}{canonical_resource}");
+        let string_to_sign = format!("{}\n{}\n{}\n{expires}\n{canonical_ext}{canonical_resource}", params.method, params.content_md5, params.content_type);
         let (issuer, sig_bytes) = self.sign_string(&string_to_sign)?;
         let sig_b64 = STANDARD.encode(sig_bytes);
         let mut query = vec![format!("GoogleAccessId={}", pct_encode(&issuer)), format!("Expires={expires}"), format!("Signature={}", pct_encode(&sig_b64))];
-        for (k, v) in extra_query {
+        for (k, v) in params.extra_query {
             query.push(format!("{}={}", pct_encode(k), pct_encode(v)));
         }
         Ok(format!("{}{canonical_resource}?{}", self.endpoint(), query.join("&")))
@@ -349,7 +352,7 @@ impl Service for GcsService {
             if total == 0 {
                 return Ok(());
             }
-            let chunk_size = DEFAULT_CHUNK_SIZE as u64;
+            let chunk_size = u64::try_from(DEFAULT_CHUNK_SIZE).unwrap_or(u64::MAX);
             let mut offset = 0u64;
             while offset < total {
                 let end = (offset + chunk_size).min(total);
@@ -463,7 +466,16 @@ impl Service for GcsService {
             if let Some(ct) = opts.content_type.as_deref() {
                 query.push(("response-content-type", ct));
             }
-            self.signed_url_v2("GET", key, opts.expires_in, "", "", &BTreeMap::new(), &query)
+            let empty = BTreeMap::new();
+            self.signed_url_v2(SignedUrlV2Params {
+                method: "GET",
+                key,
+                expires_in: opts.expires_in,
+                content_md5: "",
+                content_type: "",
+                ext_headers: &empty,
+                extra_query: &query,
+            })
         })
     }
 
@@ -474,7 +486,15 @@ impl Service for GcsService {
             for (k, v) in &opts.custom_metadata {
                 ext.insert(format!("x-goog-meta-{}", k.to_ascii_lowercase()), v.clone());
             }
-            self.signed_url_v2("PUT", key, opts.expires_in, &opts.checksum, "", &ext, &[])
+            self.signed_url_v2(SignedUrlV2Params {
+                method: "PUT",
+                key,
+                expires_in: opts.expires_in,
+                content_md5: &opts.checksum,
+                content_type: "",
+                ext_headers: &ext,
+                extra_query: &[],
+            })
         })
     }
 
@@ -531,7 +551,7 @@ fn encode_gcs_path(key: &str) -> String {
 }
 
 fn now_unix() -> i64 {
-    jiff::tz::Offset::UTC.to_timestamp(nails::now()).expect("UTC datetime").as_second()
+    jiff::tz::Offset::UTC.to_timestamp(nails::now()).unwrap_or_else(|_| jiff::Timestamp::now()).as_second()
 }
 
 #[cfg(test)]
@@ -582,7 +602,17 @@ mod tests {
 
         let mut ext = BTreeMap::new();
         ext.insert("x-goog-meta-author".into(), "matt".into());
-        let url = svc.signed_url_v2("PUT", "dir/file.txt", Duration::from_secs(300), "1B2M2Y8AsgTpgAmY7PhCfg==", "text/plain", &ext, &[]).unwrap();
+        let url = svc
+            .signed_url_v2(SignedUrlV2Params {
+                method: "PUT",
+                key: "dir/file.txt",
+                expires_in: Duration::from_secs(300),
+                content_md5: "1B2M2Y8AsgTpgAmY7PhCfg==",
+                content_type: "text/plain",
+                ext_headers: &ext,
+                extra_query: &[],
+            })
+            .unwrap();
 
         let query = url.split_once('?').unwrap().1;
         let params: BTreeMap<String, String> = query
@@ -625,15 +655,24 @@ mod tests {
 
         let svc = GcsService::new("gcs_sec", cfg).unwrap();
         let empty = BTreeMap::new();
-        assert!(svc.signed_url_v2("PUT", "dir/file.txt", Duration::from_secs(60), "md5\nfake", "text/plain", &empty, &[]).is_err());
-        assert!(svc.signed_url_v2("PUT", "dir/file.txt", Duration::from_secs(60), "", "text/plain\nx-goog-acl:public-read", &empty, &[]).is_err());
+        let make = |md5, ct, ext| SignedUrlV2Params {
+            method: "PUT",
+            key: "dir/file.txt",
+            expires_in: Duration::from_secs(60),
+            content_md5: md5,
+            content_type: ct,
+            ext_headers: ext,
+            extra_query: &[],
+        };
+        assert!(svc.signed_url_v2(make("md5\nfake", "text/plain", &empty)).is_err());
+        assert!(svc.signed_url_v2(make("", "text/plain\nx-goog-acl:public-read", &empty)).is_err());
 
         let mut bad_ext = BTreeMap::new();
         bad_ext.insert("x-goog-meta-author".into(), "ok\nx-goog-acl:public-read".into());
-        assert!(svc.signed_url_v2("PUT", "dir/file.txt", Duration::from_secs(60), "", "text/plain", &bad_ext, &[]).is_err());
+        assert!(svc.signed_url_v2(make("", "text/plain", &bad_ext)).is_err());
 
         let mut bad_key = BTreeMap::new();
         bad_key.insert("x-goog-meta-bad key".into(), "ok".into());
-        assert!(svc.signed_url_v2("PUT", "dir/file.txt", Duration::from_secs(60), "", "text/plain", &bad_key, &[]).is_err());
+        assert!(svc.signed_url_v2(make("", "text/plain", &bad_key)).is_err());
     }
 }

@@ -83,7 +83,7 @@ impl S3Config {
             for (k, v) in upload {
                 if k == "multipart_threshold" {
                     if let Some(n) = v.as_u64() {
-                        multipart_upload_threshold = n as usize;
+                        multipart_upload_threshold = usize::try_from(n).unwrap_or(usize::MAX);
                     }
                 } else if let Some(s) = v.as_str() {
                     upload_options.insert(k.clone(), s.to_string());
@@ -109,10 +109,20 @@ impl S3Config {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SigV4Timestamp<'a> {
+    amz_date: &'a str,
+    date_stamp: &'a str,
+}
+
 /// `ActiveStorage::Service::S3Service`
+#[derive(Debug)]
 pub struct S3Service {
     name: String,
     cfg: S3Config,
+    base_url: String,
+    base_path: String,
+    host: String,
 }
 
 impl S3Service {
@@ -120,60 +130,34 @@ impl S3Service {
         if cfg.bucket.is_empty() {
             return Err(Error::Storage(StorageError::Configuration("S3 service requires non-empty `bucket`".into())));
         }
-        Ok(Self { name: name.into(), cfg })
+        let (base_url, host) = compute_base_endpoint(&cfg)?;
+        let parsed_base = Url::parse(&base_url).map_err(|e| Error::Storage(StorageError::Configuration(format!("Invalid S3 base URL '{base_url}': {e}"))))?;
+        let base_path = parsed_base.path().trim_end_matches('/').to_string();
+        Ok(Self { name: name.into(), cfg, base_url, base_path, host })
     }
 
     pub fn config(&self) -> &S3Config {
         &self.cfg
     }
 
-    fn base_endpoint(&self) -> (String, String) {
-        if let Some(ep) = &self.cfg.endpoint {
-            let trimmed = ep.trim_end_matches('/');
-            if let Ok(parsed) = Url::parse(trimmed) {
-                let host = match parsed.port() {
-                    Some(p) => format!("{}:{p}", parsed.host_str().unwrap_or("localhost")),
-                    None => parsed.host_str().unwrap_or("localhost").to_string(),
-                };
-                if self.cfg.force_path_style {
-                    return (format!("{trimmed}/{}", self.cfg.bucket), host);
-                }
-                let scheme = parsed.scheme();
-                let vhost = format!("{}.{host}", self.cfg.bucket);
-                return (format!("{scheme}://{vhost}"), vhost);
-            }
-        }
-        if self.cfg.force_path_style {
-            let host = format!("s3.{}.amazonaws.com", self.cfg.region);
-            (format!("https://{host}/{}", self.cfg.bucket), host)
-        } else {
-            let host = format!("{}.s3.{}.amazonaws.com", self.cfg.bucket, self.cfg.region);
-            (format!("https://{host}"), host)
-        }
-    }
-
     fn object_url(&self, key: &str, query: &[(&str, &str)]) -> (String, String, String) {
-        let (base, host) = self.base_endpoint();
         let encoded_key = encode_s3_key(key);
-        let parsed_base = Url::parse(&base).expect("valid S3 base URL");
-        let base_path = parsed_base.path().trim_end_matches('/');
         let canonical_uri = if encoded_key.is_empty() {
-            if base_path.is_empty() { "/".into() } else { format!("{base_path}/") }
-        } else if base_path.is_empty() {
+            if self.base_path.is_empty() { "/".into() } else { format!("{}/", self.base_path) }
+        } else if self.base_path.is_empty() {
             format!("/{encoded_key}")
         } else {
-            format!("{base_path}/{encoded_key}")
+            format!("{}/{encoded_key}", self.base_path)
         };
-        let mut full = if encoded_key.is_empty() { format!("{base}/") } else { format!("{base}/{encoded_key}") };
+        let mut full = if encoded_key.is_empty() { format!("{}/", self.base_url) } else { format!("{}/{encoded_key}", self.base_url) };
         if !query.is_empty() {
             let qs: Vec<String> = query.iter().map(|(k, v)| format!("{}={}", aws_encode(k), aws_encode(v))).collect();
             full.push('?');
             full.push_str(&qs.join("&"));
         }
-        (full, host, canonical_uri)
+        (full, self.host.clone(), canonical_uri)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn build_signed_headers(
         &self,
         method: &str,
@@ -181,8 +165,7 @@ impl S3Service {
         query: &[(&str, &str)],
         extra_headers: &[(String, String)],
         body: &[u8],
-        amz_date: &str,
-        date_stamp: &str,
+        ts: SigV4Timestamp<'_>,
     ) -> (String, Vec<(String, String)>) {
         let (url, host, canonical_uri) = self.object_url(key, query);
         let payload_hash = hex::encode(Sha256::digest(body));
@@ -190,7 +173,7 @@ impl S3Service {
         let mut headers = BTreeMap::<String, String>::new();
         headers.insert("host".into(), host);
         headers.insert("x-amz-content-sha256".into(), payload_hash.clone());
-        headers.insert("x-amz-date".into(), amz_date.to_string());
+        headers.insert("x-amz-date".into(), ts.amz_date.to_string());
         if let Some(tok) = &self.cfg.session_token {
             headers.insert("x-amz-security-token".into(), tok.clone());
         }
@@ -203,9 +186,9 @@ impl S3Service {
         let canonical_headers: String = headers.iter().map(|(k, v)| format!("{k}:{}\n", v.trim())).collect();
         let signed_headers_str = signed_headers.join(";");
         let canonical_request = format!("{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers_str}\n{payload_hash}");
-        let credential_scope = format!("{date_stamp}/{}/s3/aws4_request", self.cfg.region);
-        let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{}", hex::encode(Sha256::digest(canonical_request.as_bytes())));
-        let signature = sigv4_sign(&self.cfg.secret_access_key, date_stamp, &self.cfg.region, "s3", &string_to_sign);
+        let credential_scope = format!("{}/{}/s3/aws4_request", ts.date_stamp, self.cfg.region);
+        let string_to_sign = format!("AWS4-HMAC-SHA256\n{}\n{credential_scope}\n{}", ts.amz_date, hex::encode(Sha256::digest(canonical_request.as_bytes())));
+        let signature = sigv4_sign(&self.cfg.secret_access_key, ts.date_stamp, &self.cfg.region, "s3", &string_to_sign);
         let authorization =
             format!("AWS4-HMAC-SHA256 Credential={}/{credential_scope}, SignedHeaders={signed_headers_str}, Signature={signature}", self.cfg.access_key_id);
         headers.insert("authorization".into(), authorization);
@@ -222,7 +205,8 @@ impl S3Service {
         body: Vec<u8>,
     ) -> Result<http_client::HttpResponse> {
         let (amz_date, date_stamp) = current_amz_timestamps();
-        let (url, wire_headers) = self.build_signed_headers(method, key, query, extra_headers, &body, &amz_date, &date_stamp);
+        let ts = SigV4Timestamp { amz_date: &amz_date, date_stamp: &date_stamp };
+        let (url, wire_headers) = self.build_signed_headers(method, key, query, extra_headers, &body, ts);
         http_client::send(method, &url, &wire_headers, body)
     }
 
@@ -236,10 +220,10 @@ impl S3Service {
         signed_extra_headers: &[(String, String)],
     ) -> String {
         let (amz_date, date_stamp) = current_amz_timestamps();
-        self.presigned_url_at(method, key, expires_in, extra_query, signed_extra_headers, &amz_date, &date_stamp)
+        let ts = SigV4Timestamp { amz_date: &amz_date, date_stamp: &date_stamp };
+        self.presigned_url_at(method, key, expires_in, extra_query, signed_extra_headers, ts)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn presigned_url_at(
         &self,
         method: &str,
@@ -247,21 +231,17 @@ impl S3Service {
         expires_in: Duration,
         extra_query: &[(&str, &str)],
         signed_extra_headers: &[(String, String)],
-        amz_date: &str,
-        date_stamp: &str,
+        ts: SigV4Timestamp<'_>,
     ) -> String {
-        let (base, host) = self.base_endpoint();
         let encoded_key = encode_s3_key(key);
-        let parsed_base = Url::parse(&base).expect("valid S3 base URL");
-        let base_path = parsed_base.path().trim_end_matches('/');
-        let canonical_uri = if base_path.is_empty() { format!("/{encoded_key}") } else { format!("{base_path}/{encoded_key}") };
+        let canonical_uri = if self.base_path.is_empty() { format!("/{encoded_key}") } else { format!("{}/{encoded_key}", self.base_path) };
 
-        let credential_scope = format!("{date_stamp}/{}/s3/aws4_request", self.cfg.region);
+        let credential_scope = format!("{}/{}/s3/aws4_request", ts.date_stamp, self.cfg.region);
         let credential = format!("{}/{credential_scope}", self.cfg.access_key_id);
         let expires_str = expires_in.as_secs().clamp(1, 604_800).to_string();
 
         let mut canonical_headers_map = BTreeMap::<String, String>::new();
-        canonical_headers_map.insert("host".into(), host);
+        canonical_headers_map.insert("host".into(), self.host.clone());
         for (k, v) in signed_extra_headers {
             canonical_headers_map.insert(k.to_ascii_lowercase(), v.clone());
         }
@@ -271,7 +251,7 @@ impl S3Service {
         let mut params: Vec<(String, String)> = vec![
             ("X-Amz-Algorithm".into(), "AWS4-HMAC-SHA256".into()),
             ("X-Amz-Credential".into(), credential),
-            ("X-Amz-Date".into(), amz_date.to_string()),
+            ("X-Amz-Date".into(), ts.amz_date.to_string()),
             ("X-Amz-Expires".into(), expires_str),
             ("X-Amz-SignedHeaders".into(), signed_headers_str.clone()),
         ];
@@ -284,9 +264,9 @@ impl S3Service {
         let query_refs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let canonical_query = canonical_query_string(&query_refs);
         let canonical_request = format!("{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers_str}\nUNSIGNED-PAYLOAD");
-        let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{}", hex::encode(Sha256::digest(canonical_request.as_bytes())));
-        let signature = sigv4_sign(&self.cfg.secret_access_key, date_stamp, &self.cfg.region, "s3", &string_to_sign);
-        format!("{base}/{encoded_key}?{canonical_query}&X-Amz-Signature={signature}")
+        let string_to_sign = format!("AWS4-HMAC-SHA256\n{}\n{credential_scope}\n{}", ts.amz_date, hex::encode(Sha256::digest(canonical_request.as_bytes())));
+        let signature = sigv4_sign(&self.cfg.secret_access_key, ts.date_stamp, &self.cfg.region, "s3", &string_to_sign);
+        format!("{}/{encoded_key}?{canonical_query}&X-Amz-Signature={signature}", self.base_url)
     }
 
     fn upload_policy_headers(&self) -> Vec<(String, String)> {
@@ -420,7 +400,7 @@ impl Service for S3Service {
             if total == 0 {
                 return Ok(());
             }
-            let chunk_size = DEFAULT_CHUNK_SIZE as u64;
+            let chunk_size = u64::try_from(DEFAULT_CHUNK_SIZE).unwrap_or(u64::MAX);
             let mut offset = 0u64;
             while offset < total {
                 let end = (offset + chunk_size).min(total);
@@ -529,8 +509,7 @@ impl Service for S3Service {
     fn url(&self, key: &str, opts: &UrlOptions) -> Result<String> {
         log::instrument_url("S3", key, || {
             if self.cfg.public {
-                let (base, _) = self.base_endpoint();
-                return Ok(format!("{base}/{}", encode_s3_key(key)));
+                return Ok(format!("{}/{}", self.base_url, encode_s3_key(key)));
             }
             let disp = content_disposition_with(opts.disposition, &opts.filename);
             let mut query = vec![("response-content-disposition", disp.as_str())];
@@ -610,6 +589,31 @@ pub fn s3_checksum_headers(digest_and_checksum: &str) -> Vec<(String, String)> {
         vec![(format!("x-amz-checksum-{}", algo.to_ascii_lowercase()), chk.to_string())]
     } else {
         vec![("Content-MD5".into(), digest_and_checksum.to_string())]
+    }
+}
+
+fn compute_base_endpoint(cfg: &S3Config) -> Result<(String, String)> {
+    if let Some(ep) = &cfg.endpoint {
+        let trimmed = ep.trim_end_matches('/');
+        let parsed = Url::parse(trimmed).map_err(|e| Error::Storage(StorageError::Configuration(format!("Invalid S3 endpoint '{ep}': {e}"))))?;
+        let host_name = parsed.host_str().ok_or_else(|| Error::Storage(StorageError::Configuration(format!("S3 endpoint '{ep}' is missing a host"))))?;
+        let host = match parsed.port() {
+            Some(p) => format!("{host_name}:{p}"),
+            None => host_name.to_string(),
+        };
+        if cfg.force_path_style {
+            return Ok((format!("{trimmed}/{}", cfg.bucket), host));
+        }
+        let scheme = parsed.scheme();
+        let vhost = format!("{}.{host}", cfg.bucket);
+        return Ok((format!("{scheme}://{vhost}"), vhost));
+    }
+    if cfg.force_path_style {
+        let host = format!("s3.{}.amazonaws.com", cfg.region);
+        Ok((format!("https://{host}/{}", cfg.bucket), host))
+    } else {
+        let host = format!("{}.s3.{}.amazonaws.com", cfg.bucket, cfg.region);
+        Ok((format!("https://{host}"), host))
     }
 }
 
@@ -709,6 +713,7 @@ mod tests {
         )
         .unwrap();
 
+        let ts = SigV4Timestamp { amz_date: "20130524T000000Z", date_stamp: "20130524" };
         // 1. Header-based GET /test.txt with Range: bytes=0-9 (must override host to examplebucket.s3.amazonaws.com)
         let (_url, headers) = s3.build_signed_headers(
             "GET",
@@ -716,8 +721,7 @@ mod tests {
             &[],
             &[("host".into(), "examplebucket.s3.amazonaws.com".into()), ("range".into(), "bytes=0-9".into())],
             b"",
-            "20130524T000000Z",
-            "20130524",
+            ts,
         );
         let auth = headers.iter().find(|(k, _)| k == "authorization").map(|(_, v)| v.as_str()).unwrap();
         assert_eq!(
@@ -726,15 +730,7 @@ mod tests {
         );
 
         // 2. Presigned GET /test.txt valid for 86400 seconds
-        let presigned = s3.presigned_url_at(
-            "GET",
-            "test.txt",
-            Duration::from_hours(24),
-            &[],
-            &[("host".into(), "examplebucket.s3.amazonaws.com".into())],
-            "20130524T000000Z",
-            "20130524",
-        );
+        let presigned = s3.presigned_url_at("GET", "test.txt", Duration::from_hours(24), &[], &[("host".into(), "examplebucket.s3.amazonaws.com".into())], ts);
         assert!(
             presigned.ends_with("&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"),
             "unexpected presigned URL signature: {presigned}"
@@ -800,5 +796,14 @@ mod tests {
         let mut bad_meta_val = base;
         bad_meta_val.custom_metadata.insert("author".into(), "ok\r\nx-amz-acl: public-read".into());
         assert!(s3.url_for_direct_upload("k1", &bad_meta_val).is_err());
+
+        // Malformed S3 endpoint/bucket must return Configuration error on construction instead of panicking later
+        let mut bad_ep = s3.config().clone();
+        bad_ep.endpoint = Some("not a valid url".into());
+        assert!(matches!(S3Service::new("bad_ep", bad_ep), Err(Error::Storage(StorageError::Configuration(_)))));
+
+        let mut bad_bucket = s3.config().clone();
+        bad_bucket.bucket = "bad bucket with spaces".into();
+        assert!(matches!(S3Service::new("bad_bucket", bad_bucket), Err(Error::Storage(StorageError::Configuration(_)))));
     }
 }

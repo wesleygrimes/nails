@@ -92,9 +92,12 @@ impl HttpResponse {
     }
 }
 
-fn runtime() -> &'static tokio::runtime::Runtime {
-    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    RT.get_or_init(|| tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("nails-storage HTTP runtime"))
+fn runtime() -> Result<&'static tokio::runtime::Runtime> {
+    static RT: OnceLock<std::result::Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+    match RT.get_or_init(|| tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().map_err(|e| e.to_string())) {
+        Ok(rt) => Ok(rt),
+        Err(msg) => Err(Error::Storage(StorageError::Error(format!("nails-storage HTTP runtime init failed: {msg}")))),
+    }
 }
 
 fn tls_connector() -> TlsConnector {
@@ -117,7 +120,7 @@ pub fn send(method: &str, url: &str, headers: &[(String, String)], body: Vec<u8>
     let uri: Uri = url.parse().map_err(|e| Error::Storage(StorageError::Error(format!("invalid URL {url}: {e}"))))?;
     let headers = headers.to_vec();
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    runtime().spawn(async move {
+    runtime()?.spawn(async move {
         let _ = tx.send(send_async(method, uri, headers, body).await);
     });
     rx.recv().map_err(|_| Error::Storage(StorageError::Error("HTTP request task cancelled".into())))?

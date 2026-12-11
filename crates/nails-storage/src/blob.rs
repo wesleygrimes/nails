@@ -219,7 +219,7 @@ impl Blob {
         const ALPHABET: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
         let mut bytes = vec![0u8; length];
         rand::fill(bytes.as_mut_slice());
-        bytes.into_iter().map(|b| ALPHABET[(b as usize) % ALPHABET.len()] as char).collect()
+        bytes.into_iter().map(|b| char::from(ALPHABET[usize::from(b) % ALPHABET.len()])).collect()
     }
 
     pub fn unattached() -> Relation<Self> {
@@ -737,6 +737,7 @@ impl Blob {
 }
 
 /// `ActiveStorage::FixtureSet`: helper for creating test fixture blobs.
+#[derive(Debug)]
 pub struct FixtureSet;
 
 impl FixtureSet {

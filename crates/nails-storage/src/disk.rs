@@ -201,8 +201,14 @@ impl Service for DiskService {
                 Error::from(e)
             }
         })?;
+        let file_len = file.metadata()?.len();
+        if range.start >= file_len || range.start >= range.end {
+            return Ok(Vec::new());
+        }
+        let clamped_end = range.end.min(file_len);
+        let len = usize::try_from(clamped_end.saturating_sub(range.start))
+            .map_err(|_| Error::Storage(StorageError::Error("requested chunk size exceeds memory limits".into())))?;
         file.seek(SeekFrom::Start(range.start))?;
-        let len = range.end.saturating_sub(range.start) as usize;
         let mut buf = vec![0u8; len];
         let mut read_total = 0;
         while read_total < len {
@@ -423,5 +429,9 @@ mod tests {
         let err = svc.upload(key, b"corrupt replacement", &bad_opts).unwrap_err();
         assert!(matches!(err, Error::Storage(StorageError::Integrity(_))));
         assert_eq!(svc.download(key).unwrap(), good_data, "failed upload must not overwrite or delete existing object");
+
+        // Unclamped huge range must clamp to actual file length without OOM
+        assert_eq!(svc.download_chunk(key, 0..u64::MAX).unwrap(), good_data);
+        assert!(svc.download_chunk(key, 10_000..u64::MAX).unwrap().is_empty());
     }
 }

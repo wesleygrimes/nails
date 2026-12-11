@@ -145,6 +145,15 @@ pub enum ChecksumHasher {
     Sha256(Sha256),
 }
 
+impl std::fmt::Debug for ChecksumHasher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Md5(_) => f.write_str("ChecksumHasher::Md5(..)"),
+            Self::Sha256(_) => f.write_str("ChecksumHasher::Sha256(..)"),
+        }
+    }
+}
+
 impl ChecksumHasher {
     pub fn for_expected(expected: &str) -> Self {
         match parse_checksum(expected).0 {
