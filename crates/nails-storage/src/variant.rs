@@ -554,6 +554,13 @@ impl Representation {
             Self::Preview(p) => p.download_stream(on_chunk),
         }
     }
+
+    pub fn image_blob(&self) -> Result<Option<Blob>> {
+        match self {
+            Self::Variant(v) => v.image_blob(),
+            Self::Preview(p) => p.image_blob(),
+        }
+    }
 }
 
 impl Serialize for Representation {

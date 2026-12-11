@@ -760,7 +760,8 @@ impl IntegrationTest {
             headers.push(("cookie".into(), self.cookie_header()));
         }
         let request = Request { method: method.into(), path, query_string: query, headers, body: vec![], remote_ip: "127.0.0.1".into(), trusted_proxy: true };
-        let response = crate::app::dispatch(self.app.clone(), request, body);
+        let mut response = crate::app::dispatch(self.app.clone(), request, body);
+        response.materialize_stream();
         for (k, v) in &response.headers {
             if k == "set-cookie" {
                 self.store_cookie(v);

@@ -144,6 +144,71 @@ mod s3_tests {
         Some((method, target, headers, body))
     }
 
+    fn verify_sigv4(method: &str, path: &str, query: &str, headers: &HashMap<String, String>, body: &[u8], secret_key: &str) -> bool {
+        use hmac::{Hmac, KeyInit, Mac};
+        use sha2::{Digest, Sha256};
+
+        type HmacSha256 = Hmac<Sha256>;
+        let hmac = |key: &[u8], data: &[u8]| -> Vec<u8> {
+            let mut mac = HmacSha256::new_from_slice(key).unwrap();
+            mac.update(data);
+            mac.finalize().into_bytes().to_vec()
+        };
+
+        let Some(auth) = headers.get("authorization").and_then(|a| a.strip_prefix("AWS4-HMAC-SHA256 ")) else {
+            return false;
+        };
+        let mut cred = None;
+        let mut signed_headers = None;
+        let mut sig = None;
+        for part in auth.split(',') {
+            let part = part.trim();
+            if let Some(v) = part.strip_prefix("Credential=") {
+                cred = Some(v);
+            } else if let Some(v) = part.strip_prefix("SignedHeaders=") {
+                signed_headers = Some(v);
+            } else if let Some(v) = part.strip_prefix("Signature=") {
+                sig = Some(v);
+            }
+        }
+        let (Some(cred), Some(signed_headers), Some(sig)) = (cred, signed_headers, sig) else {
+            return false;
+        };
+        let mut cred_parts = cred.split('/');
+        let _access_key = cred_parts.next();
+        let (Some(date_stamp), Some(region), Some(service), Some("aws4_request")) =
+            (cred_parts.next(), cred_parts.next(), cred_parts.next(), cred_parts.next())
+        else {
+            return false;
+        };
+        let Some(amz_date) = headers.get("x-amz-date") else {
+            return false;
+        };
+        let payload_hash = hex::encode(Sha256::digest(body));
+        if headers.get("x-amz-content-sha256").map(String::as_str) != Some(payload_hash.as_str()) {
+            return false;
+        }
+        let mut canonical_headers = String::new();
+        for name in signed_headers.split(';') {
+            let Some(val) = headers.get(name) else {
+                return false;
+            };
+            canonical_headers.push_str(&format!("{name}:{}\n", val.trim()));
+        }
+        let mut q_pairs: Vec<(&str, &str)> = if query.is_empty() { vec![] } else { query.split('&').map(|p| p.split_once('=').unwrap_or((p, ""))).collect() };
+        q_pairs.sort_unstable();
+        let canonical_query = q_pairs.into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("&");
+        let canonical_request = format!("{method}\n{path}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
+        let scope = format!("{date_stamp}/{region}/{service}/aws4_request");
+        let sts = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}", hex::encode(Sha256::digest(canonical_request.as_bytes())));
+        let k_date = hmac(format!("AWS4{secret_key}").as_bytes(), date_stamp.as_bytes());
+        let k_region = hmac(&k_date, region.as_bytes());
+        let k_service = hmac(&k_region, service.as_bytes());
+        let k_signing = hmac(&k_service, b"aws4_request");
+        let expected = hex::encode(hmac(&k_signing, sts.as_bytes()));
+        expected == sig
+    }
+
     async fn write_http_response(stream: &mut tokio::net::TcpStream, status: &str, headers: &[(&str, &str)], body: &[u8]) {
         let mut resp = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
         for (k, v) in headers {
@@ -180,9 +245,9 @@ mod s3_tests {
                         let raw_key = path.strip_prefix("/my-bucket/").unwrap_or("");
                         let key = raw_key.replace("%26", "&").replace("%2F", "/");
 
-                        // Verify SigV4 authorization header is always present on API requests
-                        if !headers.get("authorization").is_some_and(|a| a.starts_with("AWS4-HMAC-SHA256 ")) {
-                            write_http_response(&mut stream, "403 Forbidden", &[], b"missing sigv4").await;
+                        // Cryptographically verify the AWS SigV4 Authorization header on every request
+                        if !verify_sigv4(&method, path, query, &headers, &body, "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY") {
+                            write_http_response(&mut stream, "403 Forbidden", &[], b"<Error><Code>SignatureDoesNotMatch</Code></Error>").await;
                             return;
                         }
 

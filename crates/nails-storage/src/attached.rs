@@ -230,6 +230,12 @@ pub fn lookup_reflection(model_name: &str, name: &str) -> Option<AttachmentRefle
     REFLECTIONS.read().unwrap_or_else(std::sync::PoisonError::into_inner).get(&(model_name.to_string(), name.to_string())).cloned()
 }
 
+/// Explicitly registers a model's attachment reflections at boot so standalone
+/// `Attachment` queries (before the owner model is touched) see `dependent` and named variants.
+pub fn register_model<M: HasAttachments>() {
+    let _ = M::attachment_reflections();
+}
+
 pub fn register_named_variant<M: Model + HasAttachments>(attachment_name: &str, variant_name: impl Into<String>, variant: NamedVariant) {
     let _ = M::attachment_reflections();
     let mut guard = REFLECTIONS.write().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -536,6 +542,16 @@ pub fn save_all<M: HasAttachments>(record: &mut M) -> Result<()> {
                     }
                 }
                 AttachmentChange::CreateOne(pending) => {
+                    // On Postgres, lock the owner row so concurrent singular replacements serialize cleanly.
+                    if record.is_persisted() {
+                        nails::record::with_connection(|c| {
+                            if c.dialect() == nails::db::Dialect::Postgres {
+                                let _ =
+                                    c.query(&format!(r#"SELECT 1 FROM "{}" WHERE "id" = ? FOR UPDATE"#, M::TABLE), &[nails::db::Value::Integer(record.id())])?;
+                            }
+                            Ok(())
+                        })?;
+                    }
                     let dirty = pending.blob_dirty;
                     let blob = pending.ensure_blob(record)?;
                     if blob.is_new_record() || dirty {

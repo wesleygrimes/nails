@@ -687,7 +687,7 @@ async fn handle(State(app): State<Arc<AppState>>, ConnectInfo(addr): ConnectInfo
     to_axum(&app, response)
 }
 
-pub(crate) fn to_axum(app: &AppState, response: Response) -> axum::response::Response {
+pub(crate) fn to_axum(app: &AppState, mut response: Response) -> axum::response::Response {
     let mut headers = axum::http::HeaderMap::new();
     for (k, v) in &response.headers {
         let (Ok(name), Ok(value)) = (axum::http::HeaderName::try_from(k), axum::http::HeaderValue::try_from(v)) else {
@@ -701,7 +701,27 @@ pub(crate) fn to_axum(app: &AppState, response: Response) -> axum::response::Res
         };
         headers.append(name, value);
     }
-    let mut resp = axum::response::Response::new(axum::body::Body::from(response.body));
+    let body = if let Some(stream) = response.take_stream() {
+        let (tx, rx) = tokio::sync::mpsc::channel::<std::result::Result<axum::body::Bytes, std::io::Error>>(4);
+        let work = move || {
+            let mut send = |chunk: Vec<u8>| tx.blocking_send(Ok(axum::body::Bytes::from(chunk))).map_err(|_| Error::Other("client disconnected".into()));
+            if let Err(err) = stream(&mut send) {
+                let _ = tx.blocking_send(Err(std::io::Error::other(err.to_string())));
+            }
+        };
+        match REQUEST_RUNTIME.get() {
+            Some(requests) => {
+                requests.spawn_blocking(work);
+            }
+            None => {
+                tokio::task::spawn_blocking(work);
+            }
+        }
+        axum::body::Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) }))
+    } else {
+        axum::body::Body::from(response.body)
+    };
+    let mut resp = axum::response::Response::new(body);
     *resp.status_mut() = StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     *resp.headers_mut() = headers;
     resp
@@ -983,6 +1003,10 @@ fn process(app: Arc<AppState>, mut request: Request, body: Vec<u8>) -> Response 
         response.headers.push(("set-cookie".into(), cookie));
     }
 
+    if ctx.request.method == "HEAD" {
+        response.body.clear();
+        let _ = response.take_stream();
+    }
     crate::log(format!("Completed {} {} in {}ms", response.status, status_text(response.status), started.elapsed().as_millis()));
     response
 }
@@ -1496,13 +1520,28 @@ pub(crate) mod tests {
     #[test]
     fn invalid_response_headers_become_a_500() {
         let app = app("development", routes());
-        let bad = Response { status: 302, headers: vec![("location".into(), "/x\r\nSet-Cookie: a=b".into())], body: vec![] };
+        let bad = Response::new(302, "text/plain", vec![]).header("location", "/x\r\nSet-Cookie: a=b");
         let resp = to_axum(&app, bad);
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
 
         let ok = to_axum(&app, Response::html(201, "<p>hi</p>"));
         assert_eq!(ok.status(), StatusCode::CREATED);
         assert_eq!(ok.headers()["content-type"], "text/html; charset=utf-8");
+    }
+
+    #[test]
+    fn streaming_response_delivers_chunks_through_to_axum() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let app = app("test", routes());
+        let streamed = Response::stream(200, "application/octet-stream", |send| {
+            send(b"chunk-1-".to_vec())?;
+            send(b"chunk-2".to_vec())
+        });
+        assert!(streamed.is_streaming());
+        let axum_resp = rt.block_on(async { to_axum(&app, streamed) });
+        assert_eq!(axum_resp.status(), StatusCode::OK);
+        let bytes = rt.block_on(axum::body::to_bytes(axum_resp.into_body(), 1024)).unwrap();
+        assert_eq!(bytes.as_ref(), b"chunk-1-chunk-2");
     }
 
     #[test]

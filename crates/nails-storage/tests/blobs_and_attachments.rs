@@ -463,6 +463,68 @@ fn regression_strict_loading_pending_appends_key_reservation_shared_purge_and_di
     assert!(!flaky_user.has_pending_attachment_changes());
     assert_eq!(flaky_user.avatar_ref().download().unwrap(), b"retry-me");
 
+    // 6b. Multi-file partial upload failure: failing file 1 does not skip file 2, and retrying uploads only file 1
+    struct FailFirstKeyService {
+        fail_key: std::sync::Mutex<Option<String>>,
+        inner: nails_storage::DiskService,
+    }
+    impl nails_storage::Service for FailFirstKeyService {
+        fn name(&self) -> &str {
+            "partial_flaky"
+        }
+        fn service_type(&self) -> &'static str {
+            "PartialFlaky"
+        }
+        fn upload(&self, key: &str, bytes: &[u8], opts: &nails_storage::UploadOptions) -> Result<()> {
+            if self.fail_key.lock().unwrap().as_deref() == Some(key) {
+                return Err(Error::Storage(StorageError::Error("file 1 transient failure".into())));
+            }
+            self.inner.upload(key, bytes, opts)
+        }
+        fn download(&self, key: &str) -> Result<Vec<u8>> {
+            self.inner.download(key)
+        }
+        fn download_chunk(&self, key: &str, range: std::ops::Range<u64>) -> Result<Vec<u8>> {
+            self.inner.download_chunk(key, range)
+        }
+        fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key)
+        }
+        fn delete_prefixed(&self, prefix: &str) -> Result<()> {
+            self.inner.delete_prefixed(prefix)
+        }
+        fn exists(&self, key: &str) -> Result<bool> {
+            self.inner.exists(key)
+        }
+        fn url(&self, key: &str, opts: &nails_storage::UrlOptions) -> Result<String> {
+            self.inner.url(key, opts)
+        }
+        fn url_for_direct_upload(&self, key: &str, opts: &nails_storage::DirectUploadOptions) -> Result<String> {
+            self.inner.url_for_direct_upload(key, opts)
+        }
+    }
+    let partial_dir = tempfile::tempdir().unwrap();
+    let partial_svc = std::sync::Arc::new(FailFirstKeyService {
+        fail_key: std::sync::Mutex::new(Some("partial-key-1".into())),
+        inner: nails_storage::DiskService::new("partial_flaky", partial_dir.path(), false),
+    });
+    nails_storage::registry().register("partial_flaky", partial_svc.clone());
+
+    let mut batch_user = User { name: "Batch".into(), region: "us".into(), ..User::default() };
+    batch_user.set_highlights([
+        Attachable::new(b"one".to_vec(), "one.txt").key("partial-key-1").service_name("partial_flaky"),
+        Attachable::new(b"two".to_vec(), "two.txt").key("partial-key-2").service_name("partial_flaky"),
+    ]);
+    assert!(batch_user.save().is_err(), "partial upload failure must propagate");
+    // File 2 succeeded independently despite file 1 failing
+    assert!(partial_svc.exists("partial-key-2").unwrap());
+    assert!(!partial_svc.exists("partial-key-1").unwrap());
+    // Clearing the outage and retrying save() uploads file 1 without duplicating attachments
+    *partial_svc.fail_key.lock().unwrap() = None;
+    batch_user.save().unwrap();
+    assert!(partial_svc.exists("partial-key-1").unwrap());
+    assert_eq!(batch_user.highlights_ref().count().unwrap(), 2);
+
     // 7. Schema migration runs idempotently after boot-time ensure_tables()
     nails::migration::apply_schema(nails_storage::schema::define_schema).unwrap();
 }

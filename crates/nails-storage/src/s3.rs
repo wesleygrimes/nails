@@ -155,22 +155,24 @@ impl S3Service {
         (full, host, canonical_uri)
     }
 
-    fn signed_request(
+    #[allow(clippy::too_many_arguments)]
+    fn build_signed_headers(
         &self,
         method: &str,
         key: &str,
         query: &[(&str, &str)],
         extra_headers: &[(String, String)],
-        body: Vec<u8>,
-    ) -> Result<http_client::HttpResponse> {
+        body: &[u8],
+        amz_date: &str,
+        date_stamp: &str,
+    ) -> (String, Vec<(String, String)>) {
         let (url, host, canonical_uri) = self.object_url(key, query);
-        let (amz_date, date_stamp) = current_amz_timestamps();
-        let payload_hash = hex::encode(Sha256::digest(&body));
+        let payload_hash = hex::encode(Sha256::digest(body));
 
         let mut headers = BTreeMap::<String, String>::new();
         headers.insert("host".into(), host);
         headers.insert("x-amz-content-sha256".into(), payload_hash.clone());
-        headers.insert("x-amz-date".into(), amz_date.clone());
+        headers.insert("x-amz-date".into(), amz_date.to_string());
         if let Some(tok) = &self.cfg.session_token {
             headers.insert("x-amz-security-token".into(), tok.clone());
         }
@@ -185,12 +187,24 @@ impl S3Service {
         let canonical_request = format!("{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers_str}\n{payload_hash}");
         let credential_scope = format!("{date_stamp}/{}/s3/aws4_request", self.cfg.region);
         let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{}", hex::encode(Sha256::digest(canonical_request.as_bytes())));
-        let signature = sigv4_sign(&self.cfg.secret_access_key, &date_stamp, &self.cfg.region, "s3", &string_to_sign);
+        let signature = sigv4_sign(&self.cfg.secret_access_key, date_stamp, &self.cfg.region, "s3", &string_to_sign);
         let authorization =
             format!("AWS4-HMAC-SHA256 Credential={}/{credential_scope}, SignedHeaders={signed_headers_str}, Signature={signature}", self.cfg.access_key_id);
         headers.insert("authorization".into(), authorization);
 
-        let wire_headers: Vec<(String, String)> = headers.into_iter().collect();
+        (url, headers.into_iter().collect())
+    }
+
+    fn signed_request(
+        &self,
+        method: &str,
+        key: &str,
+        query: &[(&str, &str)],
+        extra_headers: &[(String, String)],
+        body: Vec<u8>,
+    ) -> Result<http_client::HttpResponse> {
+        let (amz_date, date_stamp) = current_amz_timestamps();
+        let (url, wire_headers) = self.build_signed_headers(method, key, query, extra_headers, &body, &amz_date, &date_stamp);
         http_client::send(method, &url, &wire_headers, body)
     }
 
@@ -203,13 +217,27 @@ impl S3Service {
         extra_query: &[(&str, &str)],
         signed_extra_headers: &[(String, String)],
     ) -> String {
+        let (amz_date, date_stamp) = current_amz_timestamps();
+        self.presigned_url_at(method, key, expires_in, extra_query, signed_extra_headers, &amz_date, &date_stamp)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn presigned_url_at(
+        &self,
+        method: &str,
+        key: &str,
+        expires_in: Duration,
+        extra_query: &[(&str, &str)],
+        signed_extra_headers: &[(String, String)],
+        amz_date: &str,
+        date_stamp: &str,
+    ) -> String {
         let (base, host) = self.base_endpoint();
         let encoded_key = encode_s3_key(key);
         let parsed_base = Url::parse(&base).expect("valid S3 base URL");
         let base_path = parsed_base.path().trim_end_matches('/');
         let canonical_uri = if base_path.is_empty() { format!("/{encoded_key}") } else { format!("{base_path}/{encoded_key}") };
 
-        let (amz_date, date_stamp) = current_amz_timestamps();
         let credential_scope = format!("{date_stamp}/{}/s3/aws4_request", self.cfg.region);
         let credential = format!("{}/{credential_scope}", self.cfg.access_key_id);
         let expires_str = expires_in.as_secs().clamp(1, 604_800).to_string();
@@ -225,7 +253,7 @@ impl S3Service {
         let mut params: Vec<(String, String)> = vec![
             ("X-Amz-Algorithm".into(), "AWS4-HMAC-SHA256".into()),
             ("X-Amz-Credential".into(), credential),
-            ("X-Amz-Date".into(), amz_date.clone()),
+            ("X-Amz-Date".into(), amz_date.to_string()),
             ("X-Amz-Expires".into(), expires_str),
             ("X-Amz-SignedHeaders".into(), signed_headers_str.clone()),
         ];
@@ -239,7 +267,7 @@ impl S3Service {
         let canonical_query = canonical_query_string(&query_refs);
         let canonical_request = format!("{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers_str}\nUNSIGNED-PAYLOAD");
         let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{}", hex::encode(Sha256::digest(canonical_request.as_bytes())));
-        let signature = sigv4_sign(&self.cfg.secret_access_key, &date_stamp, &self.cfg.region, "s3", &string_to_sign);
+        let signature = sigv4_sign(&self.cfg.secret_access_key, date_stamp, &self.cfg.region, "s3", &string_to_sign);
         format!("{base}/{encoded_key}?{canonical_query}&X-Amz-Signature={signature}")
     }
 
@@ -626,28 +654,59 @@ fn xml_unescape(s: &str) -> String {
 mod tests {
     use super::*;
 
-    // Official AWS SigV4 GetObject known-answer vector from AWS Signature Version 4 documentation.
+    // Official AWS SigV4 GetObject and Presigned URL known-answer vectors from AWS documentation.
     // https://docs.aws.amazon.com/AmazonS3/latest/API/sig-v4-header-based-auth.html
+    // https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-query-string-auth.html
     #[test]
     fn sigv4_matches_aws_known_answer_vector() {
-        let canonical_request = concat!(
-            "GET\n",
-            "/test.txt\n",
-            "\n",
-            "host:examplebucket.s3.amazonaws.com\n",
-            "range:bytes=0-9\n",
-            "x-amz-content-sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n",
-            "x-amz-date:20130524T000000Z\n",
-            "\n",
-            "host;range;x-amz-content-sha256;x-amz-date\n",
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-        let hashed_req = hex::encode(Sha256::digest(canonical_request.as_bytes()));
-        assert_eq!(hashed_req, "7344ae5b7ee6c3e7e6b0fe0640412a37625d1fbfff95c48bbb2dc43964946972");
+        let s3 = S3Service::new(
+            "aws_vector",
+            S3Config {
+                bucket: "examplebucket".into(),
+                region: "us-east-1".into(),
+                access_key_id: "AKIAIOSFODNN7EXAMPLE".into(),
+                secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+                session_token: None,
+                endpoint: None,
+                force_path_style: false,
+                public: false,
+                default_digest_type: DigestType::Md5,
+                multipart_upload_threshold: 100 * 1024 * 1024,
+                upload_options: BTreeMap::new(),
+            },
+        )
+        .unwrap();
 
-        let string_to_sign = format!("AWS4-HMAC-SHA256\n20130524T000000Z\n20130524/us-east-1/s3/aws4_request\n{hashed_req}");
-        let sig = sigv4_sign("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "20130524", "us-east-1", "s3", &string_to_sign);
-        assert_eq!(sig, "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41");
+        // 1. Header-based GET /test.txt with Range: bytes=0-9 (must override host to examplebucket.s3.amazonaws.com)
+        let (_url, headers) = s3.build_signed_headers(
+            "GET",
+            "test.txt",
+            &[],
+            &[("host".into(), "examplebucket.s3.amazonaws.com".into()), ("range".into(), "bytes=0-9".into())],
+            b"",
+            "20130524T000000Z",
+            "20130524",
+        );
+        let auth = headers.iter().find(|(k, _)| k == "authorization").map(|(_, v)| v.as_str()).unwrap();
+        assert_eq!(
+            auth,
+            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+        );
+
+        // 2. Presigned GET /test.txt valid for 86400 seconds
+        let presigned = s3.presigned_url_at(
+            "GET",
+            "test.txt",
+            Duration::from_hours(24),
+            &[],
+            &[("host".into(), "examplebucket.s3.amazonaws.com".into())],
+            "20130524T000000Z",
+            "20130524",
+        );
+        assert!(
+            presigned.ends_with("&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"),
+            "unexpected presigned URL signature: {presigned}"
+        );
     }
 
     #[test]

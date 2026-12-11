@@ -83,16 +83,65 @@ fn missing(c: &Ctx) -> Result<Response> {
     Err(Error::ActionNotFound(format!("The action '{}' could not be found for {}", c.action_name, c.controller_class)))
 }
 
-#[derive(Clone, Debug)]
+/// Streaming body producer for [`Response::stream`], invoked on a blocking
+/// worker thread with a chunk sink so large responses stream with backpressure
+/// instead of buffering into memory.
+pub type BodyStream = Box<dyn FnOnce(&mut dyn FnMut(Vec<u8>) -> Result<()>) -> Result<()> + Send>;
+
+#[derive(Clone)]
 pub struct Response {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    stream: Option<std::sync::Arc<std::sync::Mutex<Option<BodyStream>>>>,
+}
+
+impl std::fmt::Debug for Response {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Response")
+            .field("status", &self.status)
+            .field("headers", &self.headers)
+            .field("body", &self.body)
+            .field("stream", &self.is_streaming())
+            .finish()
+    }
 }
 
 impl Response {
     pub fn new(status: u16, content_type: &str, body: impl Into<Vec<u8>>) -> Self {
-        Self { status, headers: vec![("content-type".into(), content_type.into())], body: body.into() }
+        Self { status, headers: vec![("content-type".into(), content_type.into())], body: body.into(), stream: None }
+    }
+
+    /// Creates a streaming response whose body is emitted chunk-by-chunk from `producer`.
+    pub fn stream(status: u16, content_type: &str, producer: impl FnOnce(&mut dyn FnMut(Vec<u8>) -> Result<()>) -> Result<()> + Send + 'static) -> Self {
+        Self {
+            status,
+            headers: vec![("content-type".into(), content_type.into())],
+            body: Vec::new(),
+            stream: Some(std::sync::Arc::new(std::sync::Mutex::new(Some(Box::new(producer))))),
+        }
+    }
+
+    pub fn is_streaming(&self) -> bool {
+        self.stream.as_ref().is_some_and(|s| s.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some())
+    }
+
+    pub(crate) fn take_stream(&mut self) -> Option<BodyStream> {
+        self.stream.take().and_then(|s| s.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take())
+    }
+
+    /// Collects a streaming response into `self.body` (used by `IntegrationTest`).
+    pub fn materialize_stream(&mut self) {
+        if let Some(stream) = self.take_stream() {
+            let mut out = Vec::new();
+            if let Err(e) = stream(&mut |chunk| {
+                out.extend_from_slice(&chunk);
+                Ok(())
+            }) {
+                crate::log(format!("Response stream failed: {e}"));
+            }
+            self.body = out;
+        }
     }
 
     pub fn html(status: u16, body: impl Into<Vec<u8>>) -> Self {
@@ -130,7 +179,7 @@ impl Response {
 }
 
 fn head(status: u16) -> Response {
-    if matches!(status, 100..=199 | 204 | 304) { Response { status, headers: vec![], body: vec![] } } else { Response::text(status, "") }
+    if matches!(status, 100..=199 | 204 | 304) { Response { status, headers: vec![], body: vec![], stream: None } } else { Response::text(status, "") }
 }
 
 /// `disposition:` for `send_data` and `send_file`.

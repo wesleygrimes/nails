@@ -1,7 +1,9 @@
 //! Minimal synchronous HTTP/HTTPS client backed by `hyper` + `tokio-rustls`
-//! for `S3Service` and `GcsService`, avoiding heavy cloud SDK dependency trees.
+//! with per-host HTTP/1.1 keep-alive connection pooling and timeouts, for
+//! `S3Service` and `GcsService`, avoiding heavy cloud SDK dependency trees.
 
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -19,6 +21,63 @@ use tokio_rustls::TlsConnector;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_IDLE_PER_HOST: usize = 8;
+
+type PoolKey = (String, String, u16);
+type PooledSender = http1::SendRequest<Full<Bytes>>;
+
+fn pool() -> &'static Mutex<HashMap<PoolKey, Vec<PooledSender>>> {
+    static POOL: OnceLock<Mutex<HashMap<PoolKey, Vec<PooledSender>>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn take_pooled(key: &PoolKey) -> Option<PooledSender> {
+    let mut map = pool().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let list = map.get_mut(key)?;
+    while let Some(sender) = list.pop() {
+        if !sender.is_closed() {
+            return Some(sender);
+        }
+    }
+    None
+}
+
+fn return_pooled(key: PoolKey, sender: PooledSender) {
+    if sender.is_closed() {
+        return;
+    }
+    let mut map = pool().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let list = map.entry(key).or_default();
+    if list.len() < MAX_IDLE_PER_HOST {
+        list.push(sender);
+    }
+}
+
+async fn connect_sender(scheme: &str, host: &str, port: u16) -> Result<PooledSender> {
+    let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port)))
+        .await
+        .map_err(|_| Error::Storage(StorageError::Error(format!("timed out connecting to {host}:{port}"))))?
+        .map_err(|e| Error::Storage(StorageError::Error(format!("connecting to {host}:{port}: {e}"))))?;
+
+    if scheme == "https" {
+        let server_name = ServerName::try_from(host.to_string()).map_err(|e| Error::Storage(StorageError::Error(format!("invalid TLS host {host}: {e}"))))?;
+        let tls = timeout(CONNECT_TIMEOUT, tls_connector().connect(server_name, tcp))
+            .await
+            .map_err(|_| Error::Storage(StorageError::Error(format!("TLS handshake with {host} timed out"))))?
+            .map_err(|e| Error::Storage(StorageError::Error(format!("TLS handshake with {host}: {e}"))))?;
+        let (sender, conn) = http1::handshake(TokioIo::new(tls)).await.map_err(|e| Error::Storage(StorageError::Error(format!("HTTP handshake: {e}"))))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        Ok(sender)
+    } else {
+        let (sender, conn) = http1::handshake(TokioIo::new(tcp)).await.map_err(|e| Error::Storage(StorageError::Error(format!("HTTP handshake: {e}"))))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        Ok(sender)
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct HttpResponse {
@@ -68,16 +127,19 @@ pub fn send(method: &str, url: &str, headers: &[(String, String)], body: Vec<u8>
     }
 }
 
-async fn send_async(method: Method, uri: Uri, headers: Vec<(String, String)>, body: Vec<u8>) -> Result<HttpResponse> {
-    let scheme = uri.scheme_str().unwrap_or("https");
-    let host = uri.host().ok_or_else(|| Error::Storage(StorageError::Error(format!("URL missing host: {uri}"))))?.to_string();
-    let port = uri.port_u16().unwrap_or(if scheme == "https" { 443 } else { 80 });
-    let path_and_query = uri.path_and_query().map_or("/", http::uri::PathAndQuery::as_str);
-
-    let mut req_builder = Request::builder().method(method).uri(path_and_query);
+fn build_request(
+    method: &Method,
+    scheme: &str,
+    host: &str,
+    port: u16,
+    path_and_query: &str,
+    headers: &[(String, String)],
+    body: Bytes,
+) -> Result<Request<Full<Bytes>>> {
+    let mut req_builder = Request::builder().method(method.clone()).uri(path_and_query);
     let has_host = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host"));
     if !has_host {
-        let host_header = if (scheme == "http" && port == 80) || (scheme == "https" && port == 443) { host.clone() } else { format!("{host}:{port}") };
+        let host_header = if (scheme == "http" && port == 80) || (scheme == "https" && port == 443) { host.to_string() } else { format!("{host}:{port}") };
         req_builder = req_builder.header("host", host_header);
     }
     let has_len = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-length"));
@@ -89,41 +151,99 @@ async fn send_async(method: Method, uri: Uri, headers: Vec<(String, String)>, bo
         let val = HeaderValue::try_from(v.as_str()).map_err(|e| Error::Storage(StorageError::Error(format!("invalid header value for {k}: {e}"))))?;
         req_builder = req_builder.header(name, val);
     }
-    let req = req_builder.body(Full::new(Bytes::from(body))).map_err(|e| Error::Storage(StorageError::Error(format!("building request: {e}"))))?;
+    req_builder.body(Full::new(body)).map_err(|e| Error::Storage(StorageError::Error(format!("building request: {e}"))))
+}
 
-    let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect((host.as_str(), port)))
-        .await
-        .map_err(|_| Error::Storage(StorageError::Error(format!("timed out connecting to {host}:{port}"))))?
-        .map_err(|e| Error::Storage(StorageError::Error(format!("connecting to {host}:{port}: {e}"))))?;
+async fn send_async(method: Method, uri: Uri, headers: Vec<(String, String)>, body: Vec<u8>) -> Result<HttpResponse> {
+    let scheme = uri.scheme_str().unwrap_or("https").to_string();
+    let host = uri.host().ok_or_else(|| Error::Storage(StorageError::Error(format!("URL missing host: {uri}"))))?.to_string();
+    let port = uri.port_u16().unwrap_or(if scheme == "https" { 443 } else { 80 });
+    let path_and_query = uri.path_and_query().map_or("/", http::uri::PathAndQuery::as_str).to_string();
+    let body_bytes = Bytes::from(body);
+    let pool_key = (scheme.clone(), host.clone(), port);
 
+    // Try a pooled keep-alive connection first; if the peer closed it while idle, retry once on a fresh socket.
+    let mut cached = take_pooled(&pool_key);
     let resp = timeout(REQUEST_TIMEOUT, async {
-        let resp = if scheme == "https" {
-            let server_name = ServerName::try_from(host.clone()).map_err(|e| Error::Storage(StorageError::Error(format!("invalid TLS host {host}: {e}"))))?;
-            let tls =
-                tls_connector().connect(server_name, tcp).await.map_err(|e| Error::Storage(StorageError::Error(format!("TLS handshake with {host}: {e}"))))?;
-            let (mut sender, conn) =
-                http1::handshake(TokioIo::new(tls)).await.map_err(|e| Error::Storage(StorageError::Error(format!("HTTP handshake: {e}"))))?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            sender.send_request(req).await.map_err(|e| Error::Storage(StorageError::Error(format!("sending HTTPS request: {e}"))))?
+        let (sender, resp) = if let Some(mut pooled) = cached.take()
+            && pooled.ready().await.is_ok()
+        {
+            let req = build_request(&method, &scheme, &host, port, &path_and_query, &headers, body_bytes.clone())?;
+            if let Ok(r) = pooled.send_request(req).await {
+                (pooled, r)
+            } else {
+                let mut fresh = connect_sender(&scheme, &host, port).await?;
+                let req = build_request(&method, &scheme, &host, port, &path_and_query, &headers, body_bytes.clone())?;
+                let r = fresh.send_request(req).await.map_err(|e| Error::Storage(StorageError::Error(format!("sending HTTP request: {e}"))))?;
+                (fresh, r)
+            }
         } else {
-            let (mut sender, conn) =
-                http1::handshake(TokioIo::new(tcp)).await.map_err(|e| Error::Storage(StorageError::Error(format!("HTTP handshake: {e}"))))?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            sender.send_request(req).await.map_err(|e| Error::Storage(StorageError::Error(format!("sending HTTP request: {e}"))))?
+            let mut fresh = connect_sender(&scheme, &host, port).await?;
+            let req = build_request(&method, &scheme, &host, port, &path_and_query, &headers, body_bytes.clone())?;
+            let r = fresh.send_request(req).await.map_err(|e| Error::Storage(StorageError::Error(format!("sending HTTP request: {e}"))))?;
+            (fresh, r)
         };
 
         let status = resp.status().as_u16();
-        let resp_headers = resp.headers().iter().map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string())).collect();
+        let resp_headers: Vec<(String, String)> = resp.headers().iter().map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string())).collect();
+        let close_requested = resp_headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("connection") && v.eq_ignore_ascii_case("close"));
         let bytes =
             resp.into_body().collect().await.map_err(|e| Error::Storage(StorageError::Error(format!("reading response body: {e}"))))?.to_bytes().to_vec();
+        if !close_requested && !sender.is_closed() {
+            return_pooled(pool_key, sender);
+        }
         Ok::<_, Error>(HttpResponse { status, headers: resp_headers, body: bytes })
     })
     .await
     .map_err(|_| Error::Storage(StorageError::Error(format!("HTTP request to {host}:{port} timed out"))))??;
 
     Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    #[test]
+    fn reuses_keep_alive_connection_across_requests() {
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_bg = Arc::clone(&accepts);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async move {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                tx.send(format!("http://{addr}")).unwrap();
+                for _ in 0..4 {
+                    let Ok((mut stream, _)) = listener.accept().await else { break };
+                    accepts_bg.fetch_add(1, Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        while let Ok(n) = stream.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+                            if stream.write_all(resp).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+        });
+        let base = rx.recv().unwrap();
+        for _ in 0..3 {
+            let resp = send("GET", &format!("{base}/ping"), &[], vec![]).unwrap();
+            assert_eq!(resp.status, 200);
+            assert_eq!(resp.body, b"ok");
+        }
+        assert_eq!(accepts.load(Ordering::SeqCst), 1, "expected 3 sequential requests to reuse 1 TCP connection");
+    }
 }

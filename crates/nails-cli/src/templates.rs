@@ -559,6 +559,7 @@ function handleFormSubmit(event) {
     input.disabled = true;
   }
 
+  const createdInputs = [];
   const runNext = (index) => {
     if (index >= uploads.length) {
       form.removeAttribute("data-direct-uploads-processing");
@@ -587,6 +588,8 @@ function handleFormSubmit(event) {
       if (error) {
         dispatchEvent(input, "direct-upload:error", { id: upload.id, file, error: error.message });
         dispatchEvent(input, "direct-upload:end", { id: upload.id, file });
+        for (const hidden of createdInputs) hidden.remove();
+        createdInputs.length = 0;
         for (const i of inputs) i.disabled = false;
         form.removeAttribute("data-direct-uploads-processing");
         dispatchEvent(form, "direct-uploads:end");
@@ -596,6 +599,7 @@ function handleFormSubmit(event) {
         hidden.name = input.name;
         hidden.value = blob.signed_id;
         input.insertAdjacentElement("beforebegin", hidden);
+        createdInputs.push(hidden);
         dispatchEvent(input, "direct-upload:end", { id: upload.id, file });
         runNext(index + 1);
       }

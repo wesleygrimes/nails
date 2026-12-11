@@ -89,51 +89,39 @@ fn send_blob_byte_range_data(c: &mut Ctx, blob: &Blob, range_header: &str, dispo
 }
 
 fn send_blob_stream(c: &mut Ctx, blob: &Blob, disposition: Option<&str>) -> Result<Response> {
-    let mut data = Vec::new();
-    match blob.download_stream(&mut |chunk| {
-        data.extend_from_slice(chunk);
-        Ok(())
-    }) {
-        Ok(()) => {}
-        Err(Error::Storage(StorageError::FileNotFound(_))) => {
-            c.expires_now();
-            return c.head(404);
-        }
-        Err(e) => {
-            c.expires_now();
-            return Err(e);
-        }
+    let svc = blob.service()?;
+    if !svc.exists(&blob.key)? {
+        c.expires_now();
+        return c.head(404);
     }
     c.http_cache_forever(true, Some(blob.created_at));
     let disp = blob.forced_disposition_for_serving().unwrap_or_else(|| parse_disposition(disposition));
     let disp_header = content_disposition_header(disp, Some(&blob.filename().sanitized()));
     let ct = blob.content_type_for_serving();
-    let len = data.len().to_string();
-    Ok(Response::new(200, &ct, data).header("accept-ranges", "bytes").header("content-length", &len).header("content-disposition", &disp_header))
+    let key = blob.key.clone();
+    Ok(Response::stream(200, &ct, move |send| svc.download_stream(&key, &mut |chunk| send(chunk.to_vec())))
+        .header("accept-ranges", "bytes")
+        .header("content-disposition", &disp_header))
 }
 
 fn send_representation_stream(c: &mut Ctx, rep: &Representation, disposition: Option<&str>) -> Result<Response> {
-    let mut data = Vec::new();
-    match rep.download_stream(&mut |chunk| {
-        data.extend_from_slice(chunk);
-        Ok(())
-    }) {
-        Ok(()) => {}
-        Err(Error::Storage(StorageError::FileNotFound(_))) => {
-            c.expires_now();
-            return c.head(404);
-        }
-        Err(e) => {
-            c.expires_now();
-            return Err(e);
-        }
+    let Some(img_blob) = rep.image_blob()? else {
+        c.expires_now();
+        return c.head(404);
+    };
+    let svc = img_blob.service()?;
+    if !svc.exists(&img_blob.key)? {
+        c.expires_now();
+        return c.head(404);
     }
     c.http_cache_forever(true, Some(rep.blob().created_at));
     let disp = rep.forced_disposition_for_serving()?.unwrap_or_else(|| parse_disposition(disposition));
     let disp_header = content_disposition_header(disp, Some(&rep.filename()?.sanitized()));
     let ct = rep.content_type_for_serving()?;
-    let len = data.len().to_string();
-    Ok(Response::new(200, &ct, data).header("accept-ranges", "bytes").header("content-length", &len).header("content-disposition", &disp_header))
+    let key = img_blob.key;
+    Ok(Response::stream(200, &ct, move |send| svc.download_stream(&key, &mut |chunk| send(chunk.to_vec())))
+        .header("accept-ranges", "bytes")
+        .header("content-disposition", &disp_header))
 }
 
 // -- Controllers -----------------------------------------------------------
@@ -220,14 +208,14 @@ impl DiskController {
             return c.head(404);
         };
         let svc = fetch_service(Some(&payload.service_name))?;
-        let data = match svc.download(&payload.key) {
-            Ok(d) => d,
-            Err(Error::Storage(StorageError::FileNotFound(_))) => return c.head(404),
-            Err(e) => return Err(e),
-        };
+        if !svc.exists(&payload.key)? {
+            return c.head(404);
+        }
         let ct = payload.content_type.as_deref().unwrap_or("application/octet-stream");
-        let len = data.len().to_string();
-        Ok(Response::new(200, ct, data).header("content-disposition", &payload.disposition).header("content-length", &len).header("accept-ranges", "bytes"))
+        let key = payload.key;
+        Ok(Response::stream(200, ct, move |send| svc.download_stream(&key, &mut |chunk| send(chunk.to_vec())))
+            .header("content-disposition", &payload.disposition)
+            .header("accept-ranges", "bytes"))
     }
 
     pub fn update(c: &mut Ctx) -> Result<Response> {

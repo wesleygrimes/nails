@@ -47,7 +47,7 @@ use nails::storage::{Storage, StorageRouteMode};
 
 pub use attached::{
     Attachable, AttachableInput, AttachedMany, AttachedManyRef, AttachedOne, AttachedOneRef, AttachmentChange, AttachmentChanges, AttachmentDependent,
-    AttachmentMacro, AttachmentReflection, HasAttachments, PreloadedAttachment, WithAttachedMany, WithAttachedOne, lookup_reflection,
+    AttachmentMacro, AttachmentReflection, HasAttachments, PreloadedAttachment, WithAttachedMany, WithAttachedOne, lookup_reflection, register_model,
     register_model_reflections, register_named_variant,
 };
 pub use attachment::{Attachment, VariantRecord};
