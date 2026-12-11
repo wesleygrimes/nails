@@ -716,15 +716,29 @@ fn wire_browser_cable_assets(root: &Path) -> Result<(), String> {
 
 fn ensure_mailers(root: &Path) -> Result<(), String> {
     ensure_app_module(root, "mailers", crate::templates::app::MAILERS_MOD)?;
+    let mod_path = root.join("app/mailers/mod.rs");
+    let mailers_mod = std::fs::read_to_string(&mod_path).map_err(|e| e.to_string())?;
+    if !mailers_mod.contains("pub fn register(") {
+        let upgraded = format!("use nails::mailer::MailerConfig;\n\n#[allow(unused_variables)]\npub fn register(m: &mut MailerConfig) {{\n}}\n\n{mailers_mod}");
+        std::fs::write(&mod_path, upgraded).map_err(|e| e.to_string())?;
+    }
     create_file(root, "app/views/layouts/mailer.html.jinja", crate::templates::app::MAILER_LAYOUT_HTML)?;
     create_file(root, "app/views/layouts/mailer.text.jinja", crate::templates::app::MAILER_LAYOUT_TEXT)?;
     create_file(root, "app/mailers/previews/mod.rs", crate::templates::app::PREVIEWS_MOD)?;
     append_line(root, "app/mailers/mod.rs", "pub mod previews;")?;
     let main_path = application_file(root);
-    let main = std::fs::read_to_string(&main_path).map_err(|e| e.to_string())?;
+    let mut main = std::fs::read_to_string(&main_path).map_err(|e| e.to_string())?;
+    let mut main_changed = false;
+    if !main.contains(".mailer(") {
+        main = main.replacen(".routes(routes::draw)", ".routes(routes::draw)\n        .mailer(app::mailers::register)", 1);
+        main_changed = true;
+    }
     if !main.contains(".mailer_previews(") {
-        let updated = main.replacen(".routes(routes::draw)", ".routes(routes::draw)\n        .mailer_previews(app::mailers::previews::register)", 1);
-        std::fs::write(&main_path, updated).map_err(|e| e.to_string())?;
+        main = main.replacen(".routes(routes::draw)", ".routes(routes::draw)\n        .mailer_previews(app::mailers::previews::register)", 1);
+        main_changed = true;
+    }
+    if main_changed {
+        std::fs::write(&main_path, main).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -759,6 +773,14 @@ fn mailer(root: &Path, name: &str, actions: &[String]) -> Result<(), String> {
     }
     println!("      \x1b[1;32minvoke\x1b[0m  mailer");
     create_file(root, &format!("app/mailers/{file}.rs"), &t::MAILER.replace("__CLASS__", &class).replace("__ACTIONS__", &format!("{}\n", fns.trim_end())))?;
+    let mod_path = root.join("app/mailers/mod.rs");
+    let mailers_mod = std::fs::read_to_string(&mod_path).map_err(|e| e.to_string())?;
+    let register = format!("    m.register_mailer::<{class}Mailer>();\n");
+    if !mailers_mod.contains(register.trim()) {
+        let anchor = "pub fn register(m: &mut MailerConfig) {\n";
+        let updated = mailers_mod.replacen(anchor, &format!("{anchor}{register}"), 1);
+        std::fs::write(&mod_path, updated).map_err(|e| e.to_string())?;
+    }
     append_line(root, "app/mailers/mod.rs", &format!("pub mod {file};"))?;
     append_line(root, "app/mailers/mod.rs", &format!("pub use {file}::{class}Mailer;"))?;
     let adds: String = actions

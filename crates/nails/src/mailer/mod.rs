@@ -248,10 +248,12 @@ pub fn preview_with_params(name: &str, params: &Params) -> Result<Message> {
 
 /// Handles Action Mailer HTTP routes (`/nails/mails`, `/nails/mailers`, `/rails/mailers`).
 pub(crate) fn handle_request(env: &str, root: &Path, path: &str, params: &Params) -> Option<Response> {
-    if env == "development"
-        && let Some(resp) = previews::inbox(root, path)
-    {
-        return Some(resp);
+    if env == "development" && (path == "/nails/mails" || path.starts_with("/nails/mails/")) {
+        return previews::inbox(root, path);
+    }
+    let is_preview_path = path == "/nails/mailers" || path.starts_with("/nails/mailers/") || path == "/rails/mailers" || path.starts_with("/rails/mailers/");
+    if !is_preview_path {
+        return None;
     }
     let interceptors = config().preview_interceptors;
     previews::previews_page(path, params, &interceptors)

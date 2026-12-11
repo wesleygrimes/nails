@@ -30,33 +30,130 @@ pub(crate) struct MultipartField {
     pub body: Vec<u8>,
 }
 
-/// Parses an HTTP `multipart/form-data` body by delegating to `mail_parser`.
+/// Parses an HTTP `multipart/form-data` body preserving raw part bytes verbatim
+/// (no UTF-8 decoding or charset transcoding on part payloads).
 pub(crate) fn parse_multipart_form(content_type: &str, body: &[u8]) -> Vec<MultipartField> {
-    use mail_parser::{MessageParser, MimeHeaders};
-
-    let mut synthetic = Vec::with_capacity(content_type.len() + body.len() + 20);
-    synthetic.extend_from_slice(b"Content-Type: ");
-    synthetic.extend_from_slice(content_type.as_bytes());
-    synthetic.extend_from_slice(b"\r\n\r\n");
-    synthetic.extend_from_slice(body);
-
-    let Some(msg) = MessageParser::default().parse(&synthetic) else {
+    let Some(boundary) = extract_boundary(content_type) else {
         return Vec::new();
     };
-    msg.parts
-        .iter()
-        .skip(1)
-        .filter_map(|part| {
-            let disp = part.content_disposition()?;
-            let name = disp.attribute("name")?.to_string();
-            let filename = disp.attribute("filename").map(str::to_string);
-            let ct = part.content_type().map(|c| match c.subtype() {
-                Some(sub) => format!("{}/{sub}", c.ctype()).to_ascii_lowercase(),
-                None => c.ctype().to_ascii_lowercase(),
-            });
-            Some(MultipartField { name, filename, content_type: ct, body: part.contents().to_vec() })
-        })
-        .collect()
+    let mut delim = Vec::with_capacity(boundary.len() + 2);
+    delim.extend_from_slice(b"--");
+    delim.extend_from_slice(boundary.as_bytes());
+
+    let Some(first) = find_bytes(body, &delim) else {
+        return Vec::new();
+    };
+    let mut rest = &body[first + delim.len()..];
+    let mut fields = Vec::new();
+
+    loop {
+        if rest.starts_with(b"--") {
+            break;
+        }
+        if let Some(after) = rest.strip_prefix(b"\r\n") {
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix(b"\n") {
+            rest = after;
+        } else {
+            break;
+        }
+
+        let Some(next) = find_bytes(rest, &delim) else {
+            break;
+        };
+        let mut part = &rest[..next];
+        if let Some(trimmed) = part.strip_suffix(b"\r\n") {
+            part = trimmed;
+        } else if let Some(trimmed) = part.strip_suffix(b"\n") {
+            part = trimmed;
+        }
+        rest = &rest[next + delim.len()..];
+
+        let Some((header_bytes, field_body)) = split_headers_and_body(part) else {
+            continue;
+        };
+        let headers_str = String::from_utf8_lossy(header_bytes);
+        let mut name: Option<String> = None;
+        let mut filename: Option<String> = None;
+        let mut part_ct: Option<String> = None;
+
+        for line in headers_str.lines() {
+            let Some((hname, hval)) = line.split_once(':') else {
+                continue;
+            };
+            let hname = hname.trim();
+            let hval = hval.trim();
+            if hname.eq_ignore_ascii_case("content-disposition") {
+                name = extract_header_param(hval, "name");
+                filename = extract_header_param(hval, "filename");
+            } else if hname.eq_ignore_ascii_case("content-type") {
+                let media = hval.split(';').next().unwrap_or(hval).trim();
+                if !media.is_empty() {
+                    part_ct = Some(media.to_ascii_lowercase());
+                }
+            }
+        }
+
+        if let Some(name) = name {
+            fields.push(MultipartField { name, filename, content_type: part_ct, body: field_body.to_vec() });
+        }
+    }
+    fields
+}
+
+fn extract_boundary(content_type: &str) -> Option<String> {
+    extract_header_param(content_type, "boundary").filter(|b| !b.is_empty())
+}
+
+fn extract_header_param(header: &str, key: &str) -> Option<String> {
+    for segment in header.split(';').skip(1) {
+        let Some((k, v)) = segment.split_once('=') else {
+            continue;
+        };
+        if !k.trim().eq_ignore_ascii_case(key) {
+            continue;
+        }
+        let v = v.trim();
+        if let Some(inner) = v.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            let mut out = String::with_capacity(inner.len());
+            let mut chars = inner.chars();
+            while let Some(c) = chars.next() {
+                if c == '\\'
+                    && let Some(escaped) = chars.next()
+                {
+                    out.push(escaped);
+                } else {
+                    out.push(c);
+                }
+            }
+            return Some(out);
+        }
+        return Some(v.to_string());
+    }
+    None
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn split_headers_and_body(part: &[u8]) -> Option<(&[u8], &[u8])> {
+    let crlf = find_bytes(part, b"\r\n\r\n");
+    let lf = find_bytes(part, b"\n\n");
+    match (crlf, lf) {
+        (Some(c), Some(l)) if l < c => Some((&part[..l], &part[l + 2..])),
+        (Some(c), _) => Some((&part[..c], &part[c + 4..])),
+        (None, Some(l)) => Some((&part[..l], &part[l + 2..])),
+        (None, None) => None,
+    }
+}
+
+fn decode_form_component(raw: &[u8]) -> Vec<u8> {
+    let replaced: Vec<u8> = raw.iter().map(|&b| if b == b'+' { b' ' } else { b }).collect();
+    percent_encoding::percent_decode(&replaced).collect()
 }
 
 /// Configured inbound email ingress (`config.action_mailbox.ingress`).
@@ -194,8 +291,10 @@ fn extract_post_params(request: &Request, body: &[u8]) -> BTreeMap<String, Vec<u
             }
         }
     } else {
-        for (k, v) in form_urlencoded::parse(body) {
-            map.insert(k.into_owned(), v.into_owned().into_bytes());
+        for pair in body.split(|&b| b == b'&').filter(|p| !p.is_empty()) {
+            let (raw_k, raw_v) = pair.iter().position(|&b| b == b'=').map_or((pair, &[][..]), |i| (&pair[..i], &pair[i + 1..]));
+            let key = String::from_utf8_lossy(&decode_form_component(raw_k)).into_owned();
+            map.insert(key, decode_form_component(raw_v));
         }
     }
     map

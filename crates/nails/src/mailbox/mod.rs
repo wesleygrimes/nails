@@ -51,7 +51,6 @@ pub struct MailboxConfig {
     pub incinerate: bool,
     pub incinerate_after: Duration,
     pub queues: MailboxQueues,
-    pub storage_service: Option<String>,
     pub custom_store: Option<Arc<dyn RawEmailStore>>,
     pub ingress_password: Option<String>,
     pub mailgun_signing_key: Option<String>,
@@ -65,7 +64,6 @@ impl fmt::Debug for MailboxConfig {
             .field("incinerate", &self.incinerate)
             .field("incinerate_after", &self.incinerate_after)
             .field("queues", &self.queues)
-            .field("storage_service", &self.storage_service)
             .field("has_custom_store", &self.custom_store.is_some())
             .field("ingress_password", &self.ingress_password.as_ref().map(|_| "[REDACTED]"))
             .field("mailgun_signing_key", &self.mailgun_signing_key.as_ref().map(|_| "[REDACTED]"))
@@ -81,7 +79,6 @@ impl Default for MailboxConfig {
             incinerate: true,
             incinerate_after: DEFAULT_INCINERATE_AFTER,
             queues: MailboxQueues::default(),
-            storage_service: None,
             custom_store: None,
             ingress_password: None,
             mailgun_signing_key: None,
@@ -179,11 +176,6 @@ impl ActionMailbox {
         self
     }
 
-    pub fn storage_service(&mut self, service: impl Into<String>) -> &mut Self {
-        self.config.storage_service = Some(service.into());
-        self
-    }
-
     pub fn raw_email_store(&mut self, store: Option<Arc<dyn RawEmailStore>>) -> &mut Self {
         self.config.custom_store = store;
         self
@@ -268,7 +260,19 @@ pub(crate) fn handle_ingress_request(request: &Request, body: &[u8]) -> Option<R
     ingresses::handle_ingress(request, body)
 }
 
+/// Returns true when `path` targets the development Conductor UI.
+pub(crate) fn is_conductor_path(path: &str) -> bool {
+    path.starts_with("/rails/conductor/action_mailbox") || path.starts_with("/nails/conductor/action_mailbox")
+}
+
 /// Handles the development Conductor UI (`/rails/conductor/action_mailbox/*` and `/nails/conductor/action_mailbox/*`).
-pub(crate) fn handle_conductor_request(env: &str, request: &Request, params: &Params, body: &[u8]) -> Option<Response> {
-    conductor::handle_conductor(env, request, params, body)
+pub(crate) fn handle_conductor_request(
+    env: &str,
+    api_only: bool,
+    request: &Request,
+    params: &Params,
+    body: &[u8],
+    session: &mut crate::session::Session,
+) -> Option<Response> {
+    conductor::handle_conductor(env, api_only, request, params, body, session)
 }

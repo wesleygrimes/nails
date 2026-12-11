@@ -113,10 +113,23 @@ pub struct InboundEmail {
     cached_source: Option<Vec<u8>>,
 }
 
+thread_local! {
+    // Per connection (connections are per thread): has `action_mailbox_inbound_emails` been ensured?
+    static TABLE_READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl InboundEmail {
     /// Creates the `action_mailbox_inbound_emails` table and uniqueness index if missing.
+    /// Memoized per thread connection and skips DDL completely when the table already exists
+    /// (for example after `nails db:migrate`), avoiding Postgres prepared-statement invalidation.
     pub fn ensure_table() -> Result<()> {
+        if TABLE_READY.get() {
+            return Ok(());
+        }
         with_connection(|c| {
+            if c.table_exists("action_mailbox_inbound_emails")? {
+                return Ok(());
+            }
             let (pk, blob, ts) = match c.dialect() {
                 Dialect::Sqlite => ("integer PRIMARY KEY AUTOINCREMENT NOT NULL", "blob", "datetime(6)"),
                 Dialect::Postgres => ("bigserial PRIMARY KEY NOT NULL", "bytea", "timestamp(6)"),
@@ -131,10 +144,12 @@ impl InboundEmail {
                     created_at {ts} NOT NULL,
                     updated_at {ts} NOT NULL
                 );
-                CREATE UNIQUE INDEX IF NOT EXISTS index_action_mailbox_inbound_emails_uniqueness
+                CREATE UNIQUE INDEX IF NOT EXISTS index_action_mailbox_inbound_emails_on_message_id_and_message_checksum
                     ON action_mailbox_inbound_emails (message_id, message_checksum);"
             ))
-        })
+        })?;
+        TABLE_READY.set(true);
+        Ok(())
     }
 
     /// `ActionMailbox::InboundEmail.create_and_extract_message_id!(source)` with default `:pending` status.
@@ -160,31 +175,25 @@ impl InboundEmail {
         let custom_store = cfg.custom_store;
 
         // Keep DB insert and external blob write atomic so a store error never leaves an orphan row.
+        // ON CONFLICT DO NOTHING avoids raising a Postgres unique error that would abort an enclosing savepoint.
         let inserted = crate::record::transaction(|| {
-            let insert_result = with_connection(|c| {
-                c.query_row::<i64>(
+            let rows = with_connection(|c| {
+                c.query(
                     "INSERT INTO action_mailbox_inbound_emails (status, message_id, message_checksum, raw_email, created_at, updated_at)
-                     VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
+                     VALUES (?, ?, ?, ?, ?, ?)
+                     ON CONFLICT (message_id, message_checksum) DO NOTHING
+                     RETURNING id",
                     &[status.as_i64().to_value(), message_id.to_value(), message_checksum.to_value(), db_blob, now.to_value(), now.to_value()],
                 )
-            });
+            })?;
 
-            let id = match insert_result {
-                Ok(id) => id,
-                Err(Error::RecordNotUnique(_)) => return Ok(None),
-                Err(e) => return Err(e),
+            let Some(row) = rows.first() else {
+                return Ok(None);
             };
+            let id: i64 = row.get_index(0)?;
 
             if let Some(store) = custom_store {
                 store.store(&storage_key(id, &message_checksum), source_bytes)?;
-            }
-
-            if status == InboundEmailStatus::Pending {
-                let routing_queue = cfg.queues.routing.clone();
-                crate::record::after_commit(move || {
-                    let _ = RoutingJob { inbound_email_id: id }.set().queue(routing_queue).perform_later()?;
-                    Ok(())
-                })?;
             }
 
             Ok(Some(id))
@@ -193,6 +202,16 @@ impl InboundEmail {
         let Some(id) = inserted else {
             return Ok(None);
         };
+        // Enqueue outside our inner transaction so top-level ingress requests surface enqueue
+        // failures (500) instead of silently logging them inside `after_commit`, while still
+        // deferring until commit when called inside an enclosing application transaction.
+        if status == InboundEmailStatus::Pending {
+            let routing_queue = cfg.queues.routing;
+            crate::record::after_commit(move || {
+                let _ = RoutingJob { inbound_email_id: id }.set().queue(routing_queue).perform_later()?;
+                Ok(())
+            })?;
+        }
         Ok(Some(Self { id, status, message_id, message_checksum, created_at: now, updated_at: now, cached_source: Some(source_bytes.to_vec()) }))
     }
 

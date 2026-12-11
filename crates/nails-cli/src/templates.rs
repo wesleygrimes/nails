@@ -298,7 +298,14 @@ pub fn register(j: &mut Jobs) {
 }
 "##;
 
-    pub const MAILERS_MOD: &str = "// Mailers are added here by `nails generate mailer`.\n";
+    pub const MAILERS_MOD: &str = r##"// Mailers are added here by `nails generate mailer`. Workers only deliver
+// deferred mailer jobs registered below.
+use nails::mailer::MailerConfig;
+
+#[allow(unused_variables)]
+pub fn register(m: &mut MailerConfig) {
+}
+"##;
 
     pub const PREVIEWS_MOD: &str = r##"// Mailer previews, browsable at /nails/mailers in development. Added here
 // by `nails generate mailer`.

@@ -4,7 +4,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use lettre::message::header::{ContentTransferEncoding, ContentType, HeaderName, HeaderValue};
+use lettre::message::header::{ContentTransferEncoding, ContentType, Header, HeaderName, HeaderValue};
 use lettre::message::{MultiPart, SinglePart};
 use minijinja::Value;
 use serde::{Deserialize, Serialize};
@@ -1003,21 +1003,36 @@ impl Message {
 
     /// The RFC 5322 message, for SMTP or saving as `.eml`.
     pub fn to_lettre(&self) -> Result<lettre::Message> {
-        let addr = |a: &str| a.parse().map_err(|e| Error::Mailer(MailError::InvalidMessage(format!("invalid address {a:?}: {e}"))));
+        let addr = |a: &str| a.parse::<lettre::message::Mailbox>().map_err(|e| Error::Mailer(MailError::InvalidMessage(format!("invalid address {a:?}: {e}"))));
         let mut b = lettre::Message::builder().message_id(Some(format!("<{}>", self.id))).from(addr(&self.from)?).subject(self.subject.clone());
         if let Ok(zoned) = jiff::fmt::rfc2822::parse(&self.date)
             && let Ok(st) = std::time::SystemTime::try_from(zoned.timestamp())
         {
             b = b.date(st);
         }
+        let mut envelope_to: Vec<lettre::Address> = Vec::new();
         for a in &self.to {
-            b = b.to(addr(a)?);
+            let mbox = addr(a)?;
+            envelope_to.push(mbox.email.clone());
+            b = b.to(mbox);
         }
         for a in &self.cc {
-            b = b.cc(addr(a)?);
+            let mbox = addr(a)?;
+            envelope_to.push(mbox.email.clone());
+            b = b.cc(mbox);
         }
         for a in &self.bcc {
-            b = b.bcc(addr(a)?);
+            let mbox = addr(a)?;
+            envelope_to.push(mbox.email.clone());
+            b = b.bcc(mbox);
+        }
+        if let Some(rp) = self.return_path.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && !envelope_to.is_empty()
+        {
+            let rp_addr = addr(rp)?.email;
+            let envelope = lettre::address::Envelope::new(Some(rp_addr), envelope_to)
+                .map_err(|e| Error::Mailer(MailError::InvalidMessage(format!("invalid SMTP envelope: {e}"))))?;
+            b = b.envelope(envelope);
         }
         if let Some(r) = &self.reply_to {
             b = b.reply_to(addr(r)?);
@@ -1058,6 +1073,14 @@ impl Message {
                 _ => None,
             }) {
                 sp = sp.header(cte);
+            }
+            for (name, value) in &cp.headers {
+                if matches!(name.to_ascii_lowercase().as_str(), "content-type" | "content-transfer-encoding") {
+                    continue;
+                }
+                let header_name = HeaderName::new_from_ascii(name.clone())
+                    .map_err(|e| Error::Mailer(MailError::InvalidMessage(format!("invalid part header name {name:?}: {e}"))))?;
+                sp = sp.header(RawPartHeader(HeaderValue::new(header_name, value.clone())));
             }
             let base = cp.content_type.split(';').next().unwrap_or(&cp.content_type).trim().to_ascii_lowercase();
             body_parts.push((base, Part::Single(sp.body(cp.body.clone()))));
@@ -1120,6 +1143,24 @@ pub(crate) fn normalize_part_mime(content_type: &str) -> &str {
     }
 }
 
+/// Adapter so arbitrary validated `(name, value)` headers can be attached to a `lettre::SinglePartBuilder`.
+#[derive(Clone)]
+struct RawPartHeader(HeaderValue);
+
+impl Header for RawPartHeader {
+    fn name() -> HeaderName {
+        HeaderName::new_from_ascii_str("X-Part-Header")
+    }
+
+    fn parse(_s: &str) -> std::result::Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Err("RawPartHeader is write-only".into())
+    }
+
+    fn display(&self) -> HeaderValue {
+        self.0.clone()
+    }
+}
+
 enum Part {
     Single(SinglePart),
     Multi(MultiPart),
@@ -1169,14 +1210,19 @@ mod tests {
         assert!(eml.contains("In-Reply-To: <prev@example.com>"), "{eml}");
 
         let multi = Mail::new("custom/invite")
+            .from("support@example.com")
+            .return_path("bounces@example.com")
             .to("ada@example.com")
             .format(|f| {
-                f.html_body("<h1>Hi</h1>").text_body("Hi").custom("text/calendar", "BEGIN:VCALENDAR\r\nEND:VCALENDAR");
+                f.html_body("<h1>Hi</h1>").text_body("Hi").custom("text/calendar", "BEGIN:VCALENDAR\r\nEND:VCALENDAR").part_header("X-Part-Tag", "cal-v1");
             })
             .render_with(&MailerDefaults::default(), RenderOptions::default())
             .unwrap();
+        let lettre_msg = multi.to_lettre().unwrap();
+        assert_eq!(lettre_msg.envelope().from().map(ToString::to_string).as_deref(), Some("bounces@example.com"));
         let eml = String::from_utf8(multi.to_rfc822().unwrap()).unwrap();
         assert!(eml.contains("text/plain") && eml.contains("text/html") && eml.contains("text/calendar"), "{eml}");
+        assert!(eml.contains("X-Part-Tag: cal-v1"), "{eml}");
         assert!(eml.find("text/plain").unwrap() < eml.find("text/html").unwrap(), "{eml}");
     }
 }

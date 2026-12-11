@@ -315,7 +315,7 @@ pub(crate) fn deliver_message(message: &mut Message, mode: DeliveryMode) -> Resu
             Ok(())
         }
         Err(err) => {
-            if force || cfg.raise_delivery_errors {
+            if force || (cfg.raise_delivery_errors && message.raise_delivery_errors) {
                 Err(err)
             } else {
                 crate::log(format!("Suppressed delivery error for {} ({method}): {err}", message.mailer));

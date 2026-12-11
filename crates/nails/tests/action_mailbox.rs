@@ -193,8 +193,13 @@ fn test_inbound_email_creation_and_dedup() {
     assert_eq!(email.message_id, "unique-1@example.com");
     assert_eq!(email.message_checksum.len(), 40);
 
-    // Duplicate (message_id, message_checksum) returns Ok(None) cleanly.
-    let dup = InboundEmail::create_and_extract_message_id(raw).unwrap();
+    // Duplicate (message_id, message_checksum) returns Ok(None) cleanly, including inside an enclosing transaction.
+    let dup = nails::transaction(|| {
+        let dup = InboundEmail::create_and_extract_message_id(raw)?;
+        assert!(InboundEmail::count()? >= 1);
+        Ok(dup)
+    })
+    .unwrap();
     assert!(dup.is_none());
 
     // Missing Message-ID synthesizes `<checksum>@<host>.mail`.
@@ -578,6 +583,22 @@ fn test_all_five_ingresses() {
     assert_eq!(last.message_id, "sg-1@example.com");
     assert!(last.mail().unwrap().recipients().contains(&"support@example.com"));
 
+    // Non-UTF-8 8bit bytes in SendGrid multipart are preserved verbatim (no U+FFFD corruption).
+    let sg_raw_8bit = b"From: sg@example.com\r\nTo: support@example.com\r\nMessage-ID: <sg-8bit@example.com>\r\nSubject: Latin1\r\n\r\nCaf\xe9";
+    let mut sg_mp_8bit = Vec::new();
+    sg_mp_8bit.extend_from_slice(b"--sg8bit\r\nContent-Disposition: form-data; name=\"email\"\r\n\r\n");
+    sg_mp_8bit.extend_from_slice(sg_raw_8bit);
+    sg_mp_8bit.extend_from_slice(b"\r\n--sg8bit--\r\n");
+    t.request_with_headers(
+        "POST",
+        "/rails/action_mailbox/sendgrid/inbound_emails",
+        sg_mp_8bit,
+        &[("content-type", "multipart/form-data; boundary=sg8bit"), ("authorization", &basic_auth("actionmailbox", "secret-pass"))],
+    );
+    t.assert_response(204);
+    let last_8bit = InboundEmail::last().unwrap().unwrap();
+    assert_eq!(last_8bit.source().unwrap(), sg_raw_8bit);
+
     // Malformed SendGrid envelope -> 422
     let bad_sg = "email=From%3A+a%40b.com%0A%0Ahi&envelope=not-json";
     t.request_with_headers(
@@ -616,6 +637,21 @@ fn test_all_five_ingresses() {
     let last = InboundEmail::last().unwrap().unwrap();
     assert_eq!(last.message_id, "mg-1@example.com");
     assert!(last.mail().unwrap().recipients().contains(&"support@example.com"));
+
+    // Non-UTF-8 percent-encoded bytes in Mailgun urlencoded payload are preserved verbatim.
+    let mg_raw_8bit = b"From: mg@example.com\r\nTo: support@example.com\r\nMessage-ID: <mg-8bit@example.com>\r\nSubject: Latin1\r\n\r\nCaf\xe9";
+    let mg_encoded_8bit =
+        "From%3A+mg%40example.com%0D%0ATo%3A+support%40example.com%0D%0AMessage-ID%3A+%3Cmg-8bit%40example.com%3E%0D%0ASubject%3A+Latin1%0D%0A%0D%0ACaf%E9";
+    let mg_body_8bit = format!("timestamp={ts}&token={token}&signature={sig}&body-mime={mg_encoded_8bit}");
+    t.request_with_headers(
+        "POST",
+        "/rails/action_mailbox/mailgun/inbound_emails/mime",
+        mg_body_8bit.into_bytes(),
+        &[("content-type", "application/x-www-form-urlencoded")],
+    );
+    t.assert_response(204);
+    let last_mg_8bit = InboundEmail::last().unwrap().unwrap();
+    assert_eq!(last_mg_8bit.source().unwrap(), mg_raw_8bit);
 
     // Bad Mailgun signature -> 401
     t.request_with_headers(

@@ -14,8 +14,6 @@ pub enum MailboxError {
     RoutingError(String),
     /// Missing required ingress password or provider signing/API key.
     MissingCredentials(String),
-    /// Malformed webhook payload (`422 Unprocessable Content`).
-    MalformedPayload(String),
     /// Other mailbox processing error.
     Other(String),
 }
@@ -25,7 +23,6 @@ impl MailboxError {
         match self {
             MailboxError::RoutingError(_) => "ActionMailbox::Router::RoutingError",
             MailboxError::MissingCredentials(_) => "ArgumentError",
-            MailboxError::MalformedPayload(_) => "ActionMailbox::MalformedPayloadError",
             MailboxError::Other(_) => "ActionMailbox::Error",
         }
     }
@@ -34,7 +31,7 @@ impl MailboxError {
 impl fmt::Display for MailboxError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            MailboxError::RoutingError(m) | MailboxError::MissingCredentials(m) | MailboxError::MalformedPayload(m) | MailboxError::Other(m) => f.write_str(m),
+            MailboxError::RoutingError(m) | MailboxError::MissingCredentials(m) | MailboxError::Other(m) => f.write_str(m),
         }
     }
 }

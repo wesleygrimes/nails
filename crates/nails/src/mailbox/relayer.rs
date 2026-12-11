@@ -164,8 +164,13 @@ impl Relayer {
 fn exchange(stream: &mut (impl Read + Write), req: &[u8]) -> io::Result<Vec<u8>> {
     stream.write_all(req)?;
     let mut buf = Vec::new();
-    stream.read_to_end(&mut buf)?;
-    Ok(buf)
+    match stream.read_to_end(&mut buf) {
+        Ok(_) => Ok(buf),
+        // TLS peers/proxies often close without `close_notify` (`UnexpectedEof`) after sending
+        // the complete HTTP response; accept it if we already received a status line.
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && buf.windows(2).any(|w| w == b"\r\n") => Ok(buf),
+        Err(e) => Err(e),
+    }
 }
 
 fn io_err(e: io::Error) -> RelayerResult {
@@ -285,5 +290,40 @@ mod tests {
         assert_eq!(parse_url("https://[::1]/relay").unwrap(), (true, "::1".into(), 443, "/relay".into()));
         assert!(parse_url("http://[::1]junk/relay").is_err());
         assert!(parse_url("http://example.com/relay\r\nX-Injected: 1").is_err());
+    }
+
+    #[test]
+    fn exchange_preserves_status_line_on_unclean_tls_eof() {
+        struct UncleanEofStream {
+            response: &'static [u8],
+            sent: bool,
+        }
+        impl Write for UncleanEofStream {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Read for UncleanEofStream {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.sent {
+                    Err(io::Error::new(io::ErrorKind::UnexpectedEof, "peer closed without close_notify"))
+                } else {
+                    self.sent = true;
+                    let n = self.response.len().min(buf.len());
+                    buf[..n].copy_from_slice(&self.response[..n]);
+                    Ok(n)
+                }
+            }
+        }
+
+        let mut ok_stream = UncleanEofStream { response: b"HTTP/1.1 204 No Content\r\n\r\n", sent: false };
+        let bytes = exchange(&mut ok_stream, b"POST / HTTP/1.1\r\n\r\n").unwrap();
+        assert!(bytes.starts_with(b"HTTP/1.1 204"));
+
+        let mut empty_stream = UncleanEofStream { response: b"", sent: true };
+        assert!(exchange(&mut empty_stream, b"POST / HTTP/1.1\r\n\r\n").is_err());
     }
 }

@@ -275,6 +275,14 @@ fn postgres() {
     let mut email =
         nails::mailbox::InboundEmail::create_and_extract_message_id_with_status(raw, nails::mailbox::InboundEmailStatus::Processing).unwrap().unwrap();
     assert!(nails::mailbox::InboundEmail::create_and_extract_message_id_with_status(raw, nails::mailbox::InboundEmailStatus::Processing).unwrap().is_none());
+    // Duplicate inside an enclosing transaction must not abort the Postgres savepoint.
+    let nested_dup = nails::transaction(|| {
+        let dup = nails::mailbox::InboundEmail::create_and_extract_message_id_with_status(raw, nails::mailbox::InboundEmailStatus::Processing)?;
+        assert_eq!(nails::mailbox::InboundEmail::count()?, 1);
+        Ok(dup)
+    })
+    .unwrap();
+    assert!(nested_dup.is_none());
     assert_eq!(nails::mailbox::InboundEmail::find(email.id).unwrap().source().unwrap(), raw);
     email.delivered_bang().unwrap();
     assert!(nails::mailbox::InboundEmail::find(email.id).unwrap().is_delivered());

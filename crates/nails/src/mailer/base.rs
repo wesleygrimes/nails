@@ -249,16 +249,54 @@ impl<M: Mailer> ParameterizedMailer<M> {
     }
 }
 
+trait ErasedProcessedMailer: Send {
+    fn deliver(&mut self, message: &mut Message, mode: DeliveryMode) -> Result<()>;
+}
+
+struct ProcessedMailer<M: Mailer> {
+    mailer: M,
+    ctx: MailerCtx,
+}
+
+impl<M: Mailer> ErasedProcessedMailer for ProcessedMailer<M> {
+    fn deliver(&mut self, message: &mut Message, mode: DeliveryMode) -> Result<()> {
+        let next = MailerDeliverNext(Box::new(move |m: &mut M, c: &mut MailerCtx, msg: &mut Message| {
+            m.before_deliver(c, msg)?;
+            if c.is_halted() {
+                return Ok(());
+            }
+            deliver_message(msg, mode)?;
+            if !c.is_halted() {
+                m.after_deliver(c, msg)?;
+            }
+            Ok(())
+        }));
+        match self.mailer.around_deliver(&mut self.ctx, message, next) {
+            Ok(()) => Ok(()),
+            Err(err) => self.mailer.rescue_from(&mut self.ctx, err),
+        }
+    }
+}
+
 trait ErasedMailerRunner: Send + Sync {
-    fn process(&self, action: &str, params: Option<&serde_json::Value>, args: &[serde_json::Value]) -> Result<Option<Message>>;
-    fn deliver(&self, action: &str, params: Option<&serde_json::Value>, message: &mut Message, mode: DeliveryMode) -> Result<()>;
+    fn process(
+        &self,
+        action: &str,
+        params: Option<&serde_json::Value>,
+        args: &[serde_json::Value],
+    ) -> Result<Option<(Message, Box<dyn ErasedProcessedMailer>)>>;
     fn default_queue(&self) -> &'static str;
 }
 
 struct TypedMailerRunner<M: Mailer>(PhantomData<M>);
 
 impl<M: Mailer> ErasedMailerRunner for TypedMailerRunner<M> {
-    fn process(&self, action: &str, params: Option<&serde_json::Value>, args: &[serde_json::Value]) -> Result<Option<Message>> {
+    fn process(
+        &self,
+        action: &str,
+        params: Option<&serde_json::Value>,
+        args: &[serde_json::Value],
+    ) -> Result<Option<(Message, Box<dyn ErasedProcessedMailer>)>> {
         let mut mailer = M::default();
         let mut ctx = MailerCtx::new(M::mailer_path(), action, params.cloned());
         let outcome: Result<Option<Message>> = (|| {
@@ -301,31 +339,12 @@ impl<M: Mailer> ErasedMailerRunner for TypedMailerRunner<M> {
         })();
 
         match outcome {
-            Ok(msg) => Ok(msg),
+            Ok(Some(msg)) => Ok(Some((msg, Box::new(ProcessedMailer { mailer, ctx })))),
+            Ok(None) => Ok(None),
             Err(err) => {
                 mailer.rescue_from(&mut ctx, err)?;
                 Ok(None)
             }
-        }
-    }
-
-    fn deliver(&self, action: &str, params: Option<&serde_json::Value>, message: &mut Message, mode: DeliveryMode) -> Result<()> {
-        let mut mailer = M::default();
-        let mut ctx = MailerCtx::new(M::mailer_path(), action, params.cloned());
-        let next = MailerDeliverNext(Box::new(move |m: &mut M, c: &mut MailerCtx, msg: &mut Message| {
-            m.before_deliver(c, msg)?;
-            if c.is_halted() {
-                return Ok(());
-            }
-            deliver_message(msg, mode)?;
-            if !c.is_halted() {
-                m.after_deliver(c, msg)?;
-            }
-            Ok(())
-        }));
-        match mailer.around_deliver(&mut ctx, message, next) {
-            Ok(()) => Ok(()),
-            Err(err) => mailer.rescue_from(&mut ctx, err),
         }
     }
 
@@ -334,9 +353,16 @@ impl<M: Mailer> ErasedMailerRunner for TypedMailerRunner<M> {
     }
 }
 
+type ProcessedMailerHandle = Arc<Mutex<Box<dyn ErasedProcessedMailer>>>;
+
+struct ProcessedDelivery {
+    message: Box<Message>,
+    mailer: ProcessedMailerHandle,
+}
+
 enum ProcessedMessage {
     Pending,
-    Done(Option<Box<Message>>),
+    Done(Option<ProcessedDelivery>),
 }
 
 /// `ActionMailer::MessageDelivery`: lazily processes a [`Mailer`] action on first
@@ -398,22 +424,32 @@ impl MessageDelivery {
         self.args.as_deref().map_err(|err| Error::Mailer(MailError::InvalidMessage(err.clone())))
     }
 
-    /// Processes the mailer action once and returns the rendered [`Message`] (or `None` if halted).
-    pub fn message(&self) -> Result<Option<Message>> {
+    fn ensure_processed(&self) -> Result<Option<(Message, ProcessedMailerHandle)>> {
         {
             let slot = self.processed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if let ProcessedMessage::Done(existing) = &*slot {
-                return Ok(existing.as_deref().cloned());
+                return Ok(existing.as_ref().map(|d| ((*d.message).clone(), d.mailer.clone())));
             }
         }
         let args = self.validated_args()?;
-        let msg = self.runner.process(&self.action, self.params.as_ref(), args)?;
+        let produced = self.runner.process(&self.action, self.params.as_ref(), args)?;
         let mut slot = self.processed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let ProcessedMessage::Done(existing) = &*slot {
-            return Ok(existing.as_deref().cloned());
+            return Ok(existing.as_ref().map(|d| ((*d.message).clone(), d.mailer.clone())));
         }
-        *slot = ProcessedMessage::Done(msg.clone().map(Box::new));
-        Ok(msg)
+        if let Some((msg, mailer)) = produced {
+            let handle = Arc::new(Mutex::new(mailer));
+            *slot = ProcessedMessage::Done(Some(ProcessedDelivery { message: Box::new(msg.clone()), mailer: handle.clone() }));
+            Ok(Some((msg, handle)))
+        } else {
+            *slot = ProcessedMessage::Done(None);
+            Ok(None)
+        }
+    }
+
+    /// Processes the mailer action once and returns the rendered [`Message`] (or `None` if halted).
+    pub fn message(&self) -> Result<Option<Message>> {
+        Ok(self.ensure_processed()?.map(|(msg, _)| msg))
     }
 
     pub fn deliver_now(&self) -> Result<Option<Message>> {
@@ -425,10 +461,10 @@ impl MessageDelivery {
     }
 
     fn deliver_now_inner(&self, mode: DeliveryMode) -> Result<Option<Message>> {
-        let Some(mut msg) = self.message()? else {
+        let Some((mut msg, mailer)) = self.ensure_processed()? else {
             return Ok(None);
         };
-        self.runner.deliver(&self.action, self.params.as_ref(), &mut msg, mode)?;
+        mailer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).deliver(&mut msg, mode)?;
         Ok(Some(msg))
     }
 
@@ -513,11 +549,11 @@ impl Job for MailerDeliveryJob {
     fn perform(&mut self, _ctx: &mut JobCtx) -> Result<()> {
         let runner = lookup_mailer(&self.mailer)
             .ok_or_else(|| Error::Mailer(MailError::UnknownMailer(format!("mailer {:?} is not registered (call register_mailer::<M>())", self.mailer))))?;
-        let Some(mut message) = runner.process(&self.action, self.params.as_ref(), &self.args)? else {
+        let Some((mut message, mut processed)) = runner.process(&self.action, self.params.as_ref(), &self.args)? else {
             return Ok(());
         };
         let mode = if self.delivery_method == "deliver_now!" { DeliveryMode::Force } else { DeliveryMode::Standard };
-        runner.deliver(&self.action, self.params.as_ref(), &mut message, mode)
+        processed.deliver(&mut message, mode)
     }
 }
 

@@ -35,6 +35,7 @@ fn take_log() -> Vec<String> {
 struct InvitationsMailer {
     inviter_email: Option<String>,
     invitee_email: Option<String>,
+    action_tag: Option<String>,
 }
 
 #[nails::mailer]
@@ -92,7 +93,8 @@ impl InvitationsMailer {
     }
 
     fn after_deliver(&mut self, _ctx: &mut MailerCtx, message: &Message) -> Result<()> {
-        push_log(format!("after_deliver:{}", message.subject));
+        let tag = self.action_tag.as_deref().unwrap_or("none");
+        push_log(format!("after_deliver:{}:{tag}", message.subject));
         Ok(())
     }
 
@@ -106,6 +108,7 @@ impl InvitationsMailer {
 
     pub fn invite(&mut self, project: Option<String>, ctx: &mut MailerCtx) -> Result<Mail> {
         let project = project.unwrap_or_else(|| "Basecamp".to_string());
+        self.action_tag = Some(format!("tag:{project}"));
         ctx.attach_inline("logo.png", b"PNGDATA".to_vec())?;
         ctx.add_header("X-Project", &project);
         let mail = ctx.mail().subject(format!("Invited to {project}")).with(context! { project, inviter => self.inviter_email.clone().unwrap_or_default() });
@@ -199,7 +202,7 @@ fn test_parameterized_mailer_callbacks_and_defaults() {
             "around_action:after",
             "around_deliver:before",
             "before_deliver:Invited to Rails 8",
-            "after_deliver:Invited to Rails 8",
+            "after_deliver:Invited to Rails 8:tag:Rails 8",
             "around_deliver:after",
         ]
     );
@@ -273,11 +276,39 @@ fn test_lazy_delivery_and_deliver_later_and_rescue() {
         InvitationsMailer::with(params.clone()).invite(Some("QueuedProject".into())).deliver_later().unwrap();
     });
 
-    // deliver_enqueued_emails_with filters by queue.
+    // deliver_enqueued_emails_with filters by queue and preserves self state through after_deliver.
+    take_log();
     assert_eq!(deliver_enqueued_emails_with(Some("other_queue"), None), 0);
     assert_eq!(deliver_enqueued_emails_with(Some("custom_mailers"), None), 1);
     assert_emails_count(1);
     assert_eq!(deliveries()[0].to, vec!["later@example.com"]);
+    assert!(take_log().iter().any(|e| e == "after_deliver:Invited to QueuedProject:tag:QueuedProject"));
+
+    // Boot-registered mailer delivers a serialized MailerDeliveryJob without ever calling its builder in-process.
+    #[derive(Default)]
+    struct WorkerOnlyMailer;
+    #[nails::mailer]
+    impl WorkerOnlyMailer {
+        pub fn ping(&mut self, ctx: &mut MailerCtx) -> Mail {
+            ctx.mail().body("worker-pong").to("ops@example.com").subject("WorkerPing")
+        }
+    }
+    configure(|c| {
+        c.register_mailer::<WorkerOnlyMailer>();
+    });
+    assert_emails(1, || {
+        nails::mailer::MailerDeliveryJob {
+            mailer: "WorkerOnlyMailer".into(),
+            action: "ping".into(),
+            delivery_method: "deliver_now".into(),
+            params: None,
+            args: Vec::new(),
+        }
+        .perform_later()
+        .unwrap();
+        assert_eq!(deliver_enqueued_emails(), 1);
+    });
+    assert_eq!(deliveries().last().unwrap().subject, "WorkerPing");
 
     // ActionMailer.deliver_all_later batch-enqueues multiple deliveries with wait option.
     let d1 = InvitationsMailer::with(json!({ "invitee": "b1@example.com" })).invite(Some("B1".into()));
@@ -408,6 +439,28 @@ fn test_custom_and_file_delivery_methods(root: &std::path::Path) {
     assert!(failed.is_err(), "deliver_later_bang must raise even when raise_delivery_errors is false");
     configure(|c| {
         c.raise_delivery_errors(true);
+    });
+
+    // Per-message `message.raise_delivery_errors = false` set by an interceptor suppresses transport
+    // errors even when global `raise_delivery_errors` is true, while `deliver_now_bang` still raises.
+    struct SuppressErrorsInterceptor;
+    impl MailInterceptor for SuppressErrorsInterceptor {
+        fn name(&self) -> &str {
+            "suppress_errors"
+        }
+        fn delivering_email(&self, message: &mut Message) -> Result<()> {
+            message.raise_delivery_errors = false;
+            Ok(())
+        }
+    }
+    configure(|c| {
+        c.register_interceptor(Arc::new(SuppressErrorsInterceptor));
+    });
+    Mail::inline_body("err").to("a@example.com").subject("PerMsgSuppressed").delivery_method("failing").deliver_now().unwrap();
+    let forced = Mail::inline_body("err").to("a@example.com").subject("PerMsgForced").delivery_method("failing").deliver_now_bang().unwrap_err();
+    assert!(matches!(forced, Error::Mailer(MailError::Delivery(_))), "{forced:?}");
+    configure(|c| {
+        c.unregister_interceptor("suppress_errors");
     });
 
     // Custom FileSettings location
