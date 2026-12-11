@@ -28,6 +28,10 @@ name = "nails-framework-cable"
 version_group = "nails"
 
 [[package]]
+name = "nails-framework-storage"
+version_group = "nails"
+
+[[package]]
 name = "nails-framework-cli"
 version_group = "nails"
 changelog_update = true
@@ -37,6 +41,7 @@ changelog_include = [
   "nails-framework-macros",
   "nails-framework-queue",
   "nails-framework-cable",
+  "nails-framework-storage",
 ]
 git_tag_enable = true
 git_tag_name = "v{{ version }}"

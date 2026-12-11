@@ -368,6 +368,38 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks +
         Ok(())
     }
 
+    /// Whether this record has queued Active Storage attachment changes.
+    #[doc(hidden)]
+    fn has_pending_attachment_changes(&self) -> bool {
+        false
+    }
+
+    /// Runs immediate analysis on pending attachment changes (`before_validation`).
+    #[doc(hidden)]
+    fn analyze_attachments(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Persists pending attachment and blob records inside the save transaction (`after_save`).
+    #[doc(hidden)]
+    fn save_attachments(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Extracts pending attachment upload work to run in `after_commit` on create/update.
+    #[doc(hidden)]
+    fn take_pending_attachment_uploads(&mut self) -> Option<Box<dyn FnOnce() -> Result<()>>> {
+        None
+    }
+
+    /// Assigns uploaded files or signed blob IDs from `Params` onto attachment attributes.
+    #[doc(hidden)]
+    fn assign_uploaded_files(&mut self, _attributes: &Params) {}
+
+    /// Clears queued attachment changes (e.g. after `reload`).
+    #[doc(hidden)]
+    fn clear_attachment_changes(&mut self) {}
+
     // -- Querying ----------------------------------------------------------
 
     fn query() -> Relation<Self> {
@@ -546,6 +578,7 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks +
         for (name, value) in attributes.iter().filter(|(name, _)| !name.ends_with("[]")) {
             self.assign_attribute(name, value);
         }
+        self.assign_uploaded_files(attributes);
     }
 
     fn is_new_record(&self) -> bool {
@@ -610,6 +643,7 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks +
     /// save rolls back, the record is left as it was before, so it can be
     /// retried.
     fn save(&mut self) -> Result<()> {
+        self.analyze_attachments()?;
         self.before_validation()?;
         let errors = self.errors();
         if !errors.is_empty() {
@@ -638,6 +672,10 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks +
                 self.after_update()?;
             }
             self.after_save()?;
+            self.save_attachments()?;
+            if let Some(upload) = self.take_pending_attachment_uploads() {
+                after_commit(upload)?;
+            }
             if Self::HAS_CALLBACKS {
                 let record = self.clone();
                 after_commit(move || {

@@ -16,9 +16,9 @@ there, not every option. Each gap links the one issue that tracks it.
 | Action View | done | |
 | Active Job and Solid Queue | done | |
 | Action Mailer | done | |
-| Testing | partial | `fixture_file_upload` and multipart posts ([#166](https://github.com/wesleygrimes/nails/issues/166), after Active Storage) |
+| Testing | done | |
 | Command line and generators | done | |
-| Active Storage | missing | [#7](https://github.com/wesleygrimes/nails/issues/7) |
+| Active Storage | done | |
 | Action Cable and Solid Cable | done | |
 | Action Text | missing | [#171](https://github.com/wesleygrimes/nails/issues/171) |
 | Action Mailbox | missing | [#172](https://github.com/wesleygrimes/nails/issues/172) |
@@ -178,6 +178,22 @@ When a gap closes, update its row in the same pull request.
 | `ActionCable::Connection::TestCase`, `ActionCable::Channel::TestCase` | `ConnectionTest<Conn>`, `ChannelTest<Ch>` (`stub_connection`, `subscribe`, `perform`, `advance_time`, `transmissions`, `assert_has_stream_for`) |
 | `assert_broadcasts`, `assert_no_broadcasts`, `assert_broadcast_on`, `capture_broadcasts` | same names in `nails::testing` (accepting `&str` or `String`), plus `ChatChannel::assert_broadcasts(&room, 1, \|\| ...)` via `ChannelTestAssertions` |
 
+## Active Storage
+
+| Rails | Nails |
+|---|---|
+| `has_one_attached :avatar` / `has_many_attached :photos` | `#[has_one_attached(avatar)]` / `#[has_many_attached(photos)]` on `#[nails::model]` (options: `dependent = purge_later \| purge \| none`, `service = "..."`, `service_fn = method`, `analyze = later \| immediately \| lazily`, `strict_loading`, `variant(name, ..., process = lazily \| later \| immediately)`) |
+| `user.avatar.attach(io: ..., filename: ...)` / `purge` / `purge_later` / `detach` | `user.avatar().attach(Attachable::new(bytes, "a.png"))?`, `.purge()?`, `.purge_later()?`, `.detach()?`, `user.set_avatar(...)`, `user.avatar_ref().is_attached()?`, `.download()?`, `user.avatar_blob()?` |
+| `User.with_attached_avatar` | `User::with_attached_avatar().load_included()?` (2 queries for attachments + blobs, no N+1) |
+| `ActiveStorage::Blob.create_and_upload!`, `create_before_direct_upload!`, `compose`, `signed_id`, `find_signed!`, `unattached` | `Blob::create_and_upload(&bytes, CreateBlobOptions::new("a.png"))?`, `Blob::create_before_direct_upload(...)`, `Blob::compose(...)`, `blob.signed_id(...)`, `Blob::find_signed_bang(...)`, `Blob::unattached()` |
+| `blob.variant(resize_to_limit: [100, 100]).processed` / `user.avatar.variant(:thumb)` | `blob.variant(Transformations::new().resize_to_limit(100, 100))?.processed()?`, `user.avatar_ref().variant("thumb")?.processed()?` (pure-Rust `image` default; optional `ImageMagick`, `Vips`, `Disabled`, or custom `Transformer`) |
+| `blob.preview(resize_to_limit: [200, 200]).processed` / `blob.representation(...)` | `blob.preview(...)?.processed()?`, `blob.representation(...)?.processed()?` (Poppler, MuPDF, FFmpeg video, or custom `Previewer`) |
+| `ActiveStorage::Analyzer` (Image, Video, Audio, Null) | Pure-Rust `ImageAnalyzer` (dimensions + EXIF orientation) plus `VideoAnalyzer` / `AudioAnalyzer` (FFprobe), `NullAnalyzer`, or custom `Analyzer` |
+| `config/storage.yml` (`Disk`, `Mirror`, `S3`, `GCS`) | Same `config/storage.yml` via `nails_storage::install`: `Disk` and `Mirror` built in; `S3` (`features = ["s3"]`, SigV4 + multipart + presigned URLs) and `GCS` (`features = ["gcs"]`, JSON API + V2 signed URLs) |
+| `/rails/active_storage/blobs/(redirect\|proxy)/...`, `representations/...`, `disk/...`, `direct_uploads` | Mounted automatically by `.storage(nails_storage::install)` with RFC 9110 byte ranges (`206`/`416`), `If-Modified-Since` (`304`), `skip_session`, XSS `application/octet-stream` + `attachment` enforcement, and `public/assets/activestorage.js` |
+| `rails_blob_path`, `rails_representation_path`, `rails_storage_proxy_path`, `url_for`, `image_tag`, `file_field(..., direct_upload: true)` | Same names in Jinja views and Rust (`nails_storage::prelude::*`) |
+| `bin/rails active_storage:install` | `nails active_storage:install` (and `nails storage:status`) |
+
 ## Testing
 
 | Rails | Nails |
@@ -196,7 +212,7 @@ When a gap closes, update its row in the same pull request.
 | `travel_to(time) { }`, `travel 1.day { }`, `freeze_time { }` | `travel_to(time, \|\| ...)`, `travel(Duration::from_secs(86_400), \|\| ...)`, `freeze_time(\|\| ...)` (moves `nails::now()` on the test's thread) |
 | `sign_in_as(user)` (from `g authentication`) | `sign_in_as(&mut t, &user)`, `sign_out(&mut t)` in test/test_helpers/session_test_helper.rs |
 | fixtures: `<%= 2.days.ago %>`, `<%= Time.current %>`, `<%= Date.current %>` | `{{ 2.days.ago }}`, `{{ 3.hours.from_now }}`, `{{ now }}`, `{{ today }}` (seconds to weeks; no other Ruby) |
-| `fixture_file_upload`, multipart posts | not yet ([#166](https://github.com/wesleygrimes/nails/issues/166), after Active Storage) |
+| `fixture_file_upload`, multipart posts | `fixture_file_upload(path, content_type)`, `t.post_multipart(path, params, files)` (`patch_multipart`, `put_multipart`, `put_raw`) |
 | `bin/rails test:system` | `nails test:system` (headless Chrome; fixtures reloaded per test, one test at a time) |
 | `bin/rails g system_test posts` | `nails g system_test posts` (the first adds test/system and the `system-tests` feature) |
 | `visit posts_url; click_on "New post"` | `t.visit(&t.path("posts")); t.click_on("New post")` |

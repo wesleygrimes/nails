@@ -1,0 +1,59 @@
+[package]
+name = "nails-framework-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/nails-framework-storage"
+readme = "README.md"
+description = "Active Storage for Nails: model attachments, Disk/Mirror/S3/GCS services, image variants, previews, analyzers, direct uploads, and streaming controllers"
+keywords = ["rails", "active-storage", "uploads", "s3", "nails"]
+categories = ["web-programming", "database", "filesystem"]
+
+[lib]
+name = "nails_storage"
+
+[dependencies]
+aws-lc-rs = { version = "1", optional = true }
+base64 = "0.23"
+bytes = { version = "1.12.2", optional = true }
+hex = "0.4"
+hmac = "0.13"
+http = { version = "1.5.0", optional = true }
+http-body-util = { version = "0.1.5", optional = true }
+http-range-header = "0.4"
+hyper = { version = "1", features = ["client", "http1"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio"], optional = true }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico"] }
+jiff = { version = "1", features = ["serde"] }
+md-5 = "0.11"
+mime_guess = "2.0.5"
+minijinja = { version = "2", features = ["loader", "json"] }
+nails = { package = "nails-framework", version = "0.1.0", path = "../nails" }
+percent-encoding = "2.3.2"
+rand = "0.10"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+serde_yaml = "0.9"
+sha1 = "0.11"
+sha2 = "0.11"
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "time"], optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"], optional = true }
+url = "2"
+webpki-roots = { version = "1", optional = true }
+
+[features]
+default = []
+postgres = ["nails/postgres"]
+s3 = ["dep:bytes", "dep:http", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:rustls", "dep:tokio", "dep:tokio-rustls", "dep:webpki-roots"]
+gcs = ["dep:aws-lc-rs", "dep:bytes", "dep:http", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:rustls", "dep:tokio", "dep:tokio-rustls", "dep:webpki-roots"]
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
+
+[lints]
+workspace = true

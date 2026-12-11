@@ -2,7 +2,8 @@
 //! with Rails-style nesting (`post[title]`), `require` and `permit`.
 
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
 
 use crate::{Date, DateTime};
 use rust_decimal::Decimal;
@@ -10,10 +11,61 @@ use serde::Serialize;
 
 use crate::error::{Error, Result};
 
-#[derive(Clone, Debug, Default, Serialize)]
-#[serde(transparent)]
+/// `ActionDispatch::Http::UploadedFile`: a file received in a `multipart/form-data`
+/// request or created with [`crate::testing::fixture_file_upload`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UploadedFile {
+    pub original_filename: String,
+    pub content_type: Option<String>,
+    pub bytes: Arc<[u8]>,
+}
+
+impl UploadedFile {
+    pub fn new(filename: impl Into<String>, content_type: Option<String>, bytes: impl Into<Vec<u8>>) -> Self {
+        Self { original_filename: filename.into(), content_type, bytes: Arc::from(bytes.into().into_boxed_slice()) }
+    }
+
+    /// Reads a file from disk into an [`UploadedFile`], guessing its content type
+    /// from the extension when `content_type` is `None`.
+    pub fn from_path(path: impl AsRef<Path>, content_type: Option<&str>) -> Result<Self> {
+        let path = path.as_ref();
+        let bytes = std::fs::read(path).map_err(|e| Error::Other(format!("Cannot read uploaded file {}: {e}", path.display())))?;
+        let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or("upload").to_string();
+        let ct = content_type.map(str::to_string).or_else(|| mime_guess::from_path(path).first_raw().map(str::to_string));
+        Ok(Self::new(filename, ct, bytes))
+    }
+
+    pub fn original_filename(&self) -> &str {
+        &self.original_filename
+    }
+
+    pub fn content_type(&self) -> Option<&str> {
+        self.content_type.as_deref()
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn size(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct Params {
     map: BTreeMap<String, Value>,
+    files: BTreeMap<String, Vec<UploadedFile>>,
+}
+
+impl Serialize for Params {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        self.map.serialize(serializer)
+    }
 }
 
 /// Keys ending in `[]` (`tag_ids[]`) collect every value; others keep the last.
@@ -73,8 +125,35 @@ impl Params {
         value.map_or_default(|v| v.values().iter().map(String::as_str).collect())
     }
 
+    /// Attaches an [`UploadedFile`] under `key` (appends when `key` ends in `[]`).
+    pub fn insert_file(&mut self, key: impl Into<String>, file: UploadedFile) {
+        let key = key.into();
+        if key.ends_with("[]") {
+            self.files.entry(key).or_default().push(file);
+        } else {
+            self.files.insert(key, vec![file]);
+        }
+    }
+
+    /// Returns the last uploaded file for `key` (or `key[]`).
+    pub fn file(&self, key: &str) -> Option<&UploadedFile> {
+        let name = key.strip_suffix("[]").unwrap_or(key);
+        self.files.get(key).or_else(|| self.files.get(name)).or_else(|| self.files.get(&format!("{name}[]"))).and_then(|v| v.last())
+    }
+
+    /// Returns all uploaded files for `key` (checking `key[]` then `key`).
+    pub fn files(&self, key: &str) -> &[UploadedFile] {
+        let name = key.strip_suffix("[]").unwrap_or(key);
+        self.files.get(&format!("{name}[]")).or_else(|| self.files.get(name)).map_or(&[], Vec::as_slice)
+    }
+
+    /// Iterates over every `(key, files)` entry in uploaded files.
+    pub fn iter_files(&self) -> impl Iterator<Item = (&str, &[UploadedFile])> {
+        self.files.iter().map(|(k, v)| (k.as_str(), v.as_slice()))
+    }
+
     pub fn contains_key(&self, key: &str) -> bool {
-        self.map.contains_key(key)
+        self.map.contains_key(key) || self.files.contains_key(key)
     }
 
     /// Every `(key, value)` pair; an array key repeats once per element.
@@ -83,7 +162,7 @@ impl Params {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.map.is_empty() && self.files.is_empty()
     }
 
     /// `params[:id]`, parsed as an integer primary key.
@@ -103,6 +182,12 @@ impl Params {
                 nested.map.insert(format!("{head}{tail}"), v.clone());
             }
         }
+        for (k, v) in &self.files {
+            if let Some(rest) = k.strip_prefix(&prefix) {
+                let (head, tail) = rest.split_once(']').unwrap_or((rest, ""));
+                nested.files.insert(format!("{head}{tail}"), v.clone());
+            }
+        }
         if nested.is_empty() {
             return Err(Error::ParameterMissing(format!("param is missing or the value is empty: {key}")));
         }
@@ -112,14 +197,22 @@ impl Params {
     /// `.permit(:title, tag_ids: [])` is `.permit(&["title", "tag_ids[]"])`:
     /// drop everything not explicitly allowed.
     pub fn permit(&self, keys: &[&str]) -> Params {
-        let unpermitted: Vec<String> =
-            self.map.keys().filter(|k| !keys.contains(&k.as_str())).map(|k| format!(":{}", k.strip_suffix("[]").unwrap_or(k))).collect();
+        let mut unpermitted: Vec<String> = self
+            .map
+            .keys()
+            .chain(self.files.keys())
+            .filter(|k| !keys.contains(&k.as_str()))
+            .map(|k| format!(":{}", k.strip_suffix("[]").unwrap_or(k)))
+            .collect();
+        unpermitted.sort();
+        unpermitted.dedup();
         if !unpermitted.is_empty() {
             let noun = if unpermitted.len() == 1 { "parameter" } else { "parameters" };
             crate::log(format!("Unpermitted {noun}: {}", unpermitted.join(", ")));
         }
         let map = self.map.iter().filter(|(k, _)| keys.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
-        Params { map }
+        let files = self.files.iter().filter(|(k, _)| keys.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+        Params { map, files }
     }
 
     /// Rails 8 `params.expect(post: [:title, tag_ids: []])` is
@@ -135,6 +228,79 @@ impl Params {
         }
     }
 
+    /// Parses a `multipart/form-data; boundary=...` request body into scalar params
+    /// and [`UploadedFile`] entries.
+    pub fn parse_multipart(&mut self, content_type: &str, body: &[u8]) {
+        let Some(boundary) = multipart_boundary(content_type) else {
+            return;
+        };
+        let delim = format!("--{boundary}").into_bytes();
+        let mut pos = 0;
+        while let Some(idx) = find_bytes(&body[pos..], &delim) {
+            let mut part_start = pos + idx + delim.len();
+            if body.get(part_start..part_start + 2) == Some(b"--") {
+                break;
+            }
+            if body.get(part_start..part_start + 2) == Some(b"\r\n") {
+                part_start += 2;
+            } else if body.get(part_start) == Some(&b'\n') {
+                part_start += 1;
+            }
+            let Some(next_idx) = find_bytes(&body[part_start..], &delim) else {
+                break;
+            };
+            let mut part = &body[part_start..part_start + next_idx];
+            if let Some(stripped) = part.strip_suffix(b"\r\n") {
+                part = stripped;
+            } else if let Some(stripped) = part.strip_suffix(b"\n") {
+                part = stripped;
+            }
+            self.parse_multipart_part(part);
+            pos = part_start + next_idx;
+        }
+    }
+
+    fn parse_multipart_part(&mut self, part: &[u8]) {
+        let (header_bytes, body_bytes) = if let Some(i) = find_bytes(part, b"\r\n\r\n") {
+            (&part[..i], &part[i + 4..])
+        } else if let Some(i) = find_bytes(part, b"\n\n") {
+            (&part[..i], &part[i + 2..])
+        } else {
+            return;
+        };
+        let headers = String::from_utf8_lossy(header_bytes);
+        let mut name: Option<String> = None;
+        let mut filename: Option<String> = None;
+        let mut part_content_type: Option<String> = None;
+        for line in headers.lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                let k = k.trim();
+                let v = v.trim();
+                if k.eq_ignore_ascii_case("content-disposition") {
+                    name = header_param(v, "name");
+                    filename = header_param(v, "filename");
+                } else if k.eq_ignore_ascii_case("content-type") {
+                    part_content_type = Some(v.to_string());
+                }
+            }
+        }
+        let Some(name) = name else {
+            return;
+        };
+        match filename {
+            Some(fname) => {
+                // Browsers submit an empty filename with 0 bytes when a file input is left blank.
+                if fname.is_empty() && body_bytes.is_empty() {
+                    return;
+                }
+                self.insert_file(name, UploadedFile::new(fname, part_content_type, body_bytes.to_vec()));
+            }
+            None => {
+                self.insert(name, String::from_utf8_lossy(body_bytes).into_owned());
+            }
+        }
+    }
+
     /// Rails-style inspect output for the request log, with secrets filtered
     /// and `post[title]` keys nested: `{"post" => {"title" => "Hi", "tag_ids" => ["1"]}}`.
     pub fn inspect(&self) -> String {
@@ -144,6 +310,13 @@ impl Params {
                 Value::One(v) => one(v),
                 Value::Many(vs) => format!("[{}]", vs.iter().map(one).collect::<Vec<_>>().join(", ")),
             }
+        }
+        fn shown_file(f: &UploadedFile) -> String {
+            format!(
+                "#<ActionDispatch::Http::UploadedFile @original_filename={:?}, @content_type={:?}>",
+                f.original_filename,
+                f.content_type.as_deref().unwrap_or("application/octet-stream")
+            )
         }
         #[derive(Default)]
         struct Hash {
@@ -161,6 +334,19 @@ impl Params {
             let leaf = path.pop().unwrap_or_default();
             let hash = path.into_iter().fold(&mut root, |h, seg| h.nested.entry(seg.to_string()).or_default());
             hash.leaves.push(format!("{leaf:?} => {}", shown(leaf, v)));
+        }
+        for (k, files) in &self.files {
+            let is_array = k.ends_with("[]");
+            let k = k.strip_suffix("[]").unwrap_or(k);
+            let mut path: Vec<&str> = k.split('[').map(|s| s.trim_end_matches(']')).collect();
+            let leaf = path.pop().unwrap_or_default();
+            let hash = path.into_iter().fold(&mut root, |h, seg| h.nested.entry(seg.to_string()).or_default());
+            let formatted = if is_array || files.len() > 1 {
+                format!("[{}]", files.iter().map(shown_file).collect::<Vec<_>>().join(", "))
+            } else {
+                files.first().map_or_else(|| "nil".into(), shown_file)
+            };
+            hash.leaves.push(format!("{leaf:?} => {formatted}"));
         }
         render(root)
     }
@@ -184,6 +370,34 @@ impl Params {
     pub(crate) fn insert_empty_array(&mut self, key: String) {
         self.map.entry(key).or_insert_with(|| Value::Many(vec![]));
     }
+}
+
+fn multipart_boundary(content_type: &str) -> Option<String> {
+    header_param(content_type, "boundary").filter(|b| !b.is_empty())
+}
+
+fn header_param(header: &str, name: &str) -> Option<String> {
+    for part in header.split(';').skip(1) {
+        let part = part.trim();
+        let (k, v) = part.split_once('=')?;
+        if k.trim().eq_ignore_ascii_case(name) {
+            let v = v.trim();
+            let unquoted = if let Some(inner) = v.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                inner.replace("\\\"", "\"").replace("\\\\", "\\")
+            } else {
+                v.to_string()
+            };
+            return Some(unquoted);
+        }
+    }
+    None
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 /// Rails' generated `filter_parameters`: partial, case-insensitive name matches.
@@ -330,5 +544,36 @@ mod tests {
         let mut args = serde_json::json!({"user": {"email": "a@b.c", "name": "Ann"}});
         filter_json(&mut args);
         assert_eq!(args, serde_json::json!({"user": {"email": "[FILTERED]", "name": "Ann"}}));
+    }
+
+    // Rails: ActionDispatch::Http::UploadedFile and multipart/form-data parameter parsing
+    // https://api.rubyonrails.org/v8.1.0/classes/ActionDispatch/Http/UploadedFile.html
+    #[test]
+    fn multipart_form_parsing_with_files_and_strong_params() {
+        let boundary = "----TestBoundary";
+        let ct = format!("multipart/form-data; boundary={boundary}");
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            b"------TestBoundary\r\nContent-Disposition: form-data; name=\"post[title]\"\r\n\r\nHello\r\n\
+              ------TestBoundary\r\nContent-Disposition: form-data; name=\"post[avatar]\"; filename=\"face.png\"\r\nContent-Type: image/png\r\n\r\n\x89PNG\r\n\
+              ------TestBoundary\r\nContent-Disposition: form-data; name=\"post[photos][]\"; filename=\"a.jpg\"\r\nContent-Type: image/jpeg\r\n\r\nAAA\r\n\
+              ------TestBoundary\r\nContent-Disposition: form-data; name=\"post[photos][]\"; filename=\"b.jpg\"\r\nContent-Type: image/jpeg\r\n\r\nBBB\r\n\
+              ------TestBoundary\r\nContent-Disposition: form-data; name=\"post[empty]\"; filename=\"\"\r\nContent-Type: application/octet-stream\r\n\r\n\r\n\
+              ------TestBoundary\r\nContent-Disposition: form-data; name=\"post[blocked]\"; filename=\"x.txt\"\r\nContent-Type: text/plain\r\n\r\nNO\r\n\
+              ------TestBoundary--\r\n",
+        );
+        let mut p = Params::new();
+        p.parse_multipart(&ct, &body);
+        assert!(p.file("post[empty]").is_none());
+        let post = p.expect("post", &["title", "avatar", "photos[]"]).unwrap();
+        assert_eq!(post.get("title"), Some("Hello"));
+        let avatar = post.file("avatar").expect("avatar file");
+        assert_eq!(avatar.original_filename(), "face.png");
+        assert_eq!(avatar.content_type(), Some("image/png"));
+        assert_eq!(avatar.bytes(), b"\x89PNG");
+        assert_eq!(post.files("photos").len(), 2);
+        assert_eq!(post.files("photos")[1].original_filename(), "b.jpg");
+        assert!(post.file("blocked").is_none());
+        assert!(post.inspect().contains("ActionDispatch::Http::UploadedFile"));
     }
 }

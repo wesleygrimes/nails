@@ -158,7 +158,7 @@ const RFC_5987_ESCAPED: &AsciiSet = &TRADITIONAL_ESCAPED.add(b' ').remove(b'&');
 
 /// `ActionDispatch::Http::ContentDisposition.format`: an ASCII `filename=`
 /// for old clients and an RFC 6266 `filename*=` with the UTF-8 name.
-fn content_disposition(disposition: Disposition, filename: Option<&str>) -> String {
+pub fn content_disposition_header(disposition: Disposition, filename: Option<&str>) -> String {
     let kind = match disposition {
         Disposition::Attachment => "attachment",
         Disposition::Inline => "inline",
@@ -168,6 +168,10 @@ fn content_disposition(disposition: Disposition, filename: Option<&str>) -> Stri
     };
     let ascii: String = name.chars().map(|ch| if ch.is_ascii() { ch } else { '?' }).collect();
     format!("{kind}; filename=\"{}\"; filename*=UTF-8''{}", utf8_percent_encode(&ascii, TRADITIONAL_ESCAPED), utf8_percent_encode(name, RFC_5987_ESCAPED))
+}
+
+fn content_disposition(disposition: Disposition, filename: Option<&str>) -> String {
+    content_disposition_header(disposition, filename)
 }
 
 /// `ActiveSupport::Digest.hexdigest`: SHA-256, cut to 32 hex characters.
@@ -183,6 +187,8 @@ pub struct Request {
     pub path: String,
     pub query_string: String,
     pub headers: Vec<(String, String)>,
+    /// Raw request body bytes (`request.body`).
+    pub body: Vec<u8>,
     /// `request.remote_ip`: the client's address, read through trusted proxies.
     pub remote_ip: String,
     /// Whether the TCP peer is a trusted proxy, so `X-Forwarded-*` headers can be trusted.
@@ -259,8 +265,29 @@ impl Request {
 
     /// `request.base_url`: protocol, host and port, as the client saw them through the proxy.
     pub fn base_url(&self) -> String {
-        let protocol = if self.is_ssl() { "https" } else { "http" };
+        let protocol = self.protocol();
         format!("{protocol}://{}", self.host_with_port().unwrap_or("localhost"))
+    }
+
+    /// `request.protocol` without the `://` suffix (`"http"` or `"https"`).
+    pub fn protocol(&self) -> &'static str {
+        if self.is_ssl() { "https" } else { "http" }
+    }
+
+    /// `request.port`: explicit port from `Host`/`X-Forwarded-Host`, if present.
+    pub fn port(&self) -> Option<u16> {
+        let host = self.host_with_port()?;
+        host.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok())
+    }
+
+    /// `request.content_mime_type`: media type before any `; charset=...` parameter.
+    pub fn content_mime_type(&self) -> Option<&str> {
+        self.header("content-type").map(|ct| ct.split(';').next().unwrap_or(ct).trim()).filter(|s| !s.is_empty())
+    }
+
+    /// `request.content_length`: `Content-Length` header if present, else `self.body.len()`.
+    pub fn content_length(&self) -> usize {
+        self.header("content-length").and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(self.body.len())
     }
 }
 
@@ -310,6 +337,10 @@ pub struct Ctx {
     pub(crate) current: HashMap<TypeId, Box<dyn Any>>,
     /// Validators from `fresh_when`, added to a successful response.
     pub(crate) validators: Vec<(String, String)>,
+    /// Cache headers from `expires_in` / `expires_now` / `http_cache_forever`.
+    pub(crate) cache_headers: Vec<(String, String)>,
+    /// `request.session_options[:skip] = true` (prevents emitting a session `Set-Cookie`).
+    pub(crate) skip_session: bool,
 }
 
 /// Shared read access to per-request / per-connection typed `Current` values
@@ -379,6 +410,42 @@ impl Ctx {
 
     pub fn env(&self) -> &str {
         &self.app.env
+    }
+
+    /// Returns the booted [`AppState`].
+    pub fn app_state(&self) -> &Arc<AppState> {
+        &self.app
+    }
+
+    /// `request.session_options[:skip] = true`: omits `Set-Cookie` for the session
+    /// so CDNs and browsers can cache the response.
+    pub fn skip_session(&mut self) {
+        self.skip_session = true;
+    }
+
+    /// `expires_in duration, public: ...`: sets `Cache-Control: max-age=...`.
+    pub fn expires_in(&mut self, duration: Duration, public: bool) {
+        let visibility = if public { "public" } else { "private" };
+        self.set_cache_control(format!("max-age={}, {visibility}", duration.as_secs()));
+    }
+
+    /// `expires_now`: sets `Cache-Control: no-cache`.
+    pub fn expires_now(&mut self) {
+        self.set_cache_control("no-cache".into());
+    }
+
+    /// `http_cache_forever public: ..., last_modified: ...`: sets immutable
+    /// 1-year `Cache-Control` and returns `Some(304)` when `If-Modified-Since`
+    /// matches `last_modified`.
+    pub fn http_cache_forever(&mut self, public: bool, last_modified: Option<crate::DateTime>) -> Option<Response> {
+        let visibility = if public { "public" } else { "private" };
+        self.set_cache_control(format!("max-age=31556952, {visibility}, immutable"));
+        if let Some(lm) = last_modified { self.fresh_when(None, Some(lm)) } else { None }
+    }
+
+    fn set_cache_control(&mut self, value: String) {
+        self.cache_headers.retain(|(k, _)| k != "cache-control");
+        self.cache_headers.push(("cache-control".into(), value));
     }
 
     /// Rails' `Current` attributes: a value kept for the rest of this
@@ -630,6 +697,8 @@ mod tests {
             log_lines: Vec::new(),
             current: HashMap::new(),
             validators: Vec::new(),
+            cache_headers: Vec::new(),
+            skip_session: false,
         };
         assert_eq!(ctx.fresh_when(Some("v1"), None).map(|r| r.status), Some(304));
         assert!(ctx.fresh_when(Some("v2"), None).is_none());

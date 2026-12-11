@@ -117,7 +117,8 @@ blog/
 │   ├── credentials.yml.enc
 │   ├── database.yml
 │   ├── master.key           # git-ignored
-│   └── routes.rs
+│   ├── routes.rs
+│   └── storage.yml
 ├── db/
 │   ├── migrate/
 │   │   ├── 20261201195110_create_posts.rs
@@ -163,6 +164,12 @@ blog/
   crate supporting Solid Cable (SQLite/PostgreSQL batched writes, polling
   listener, autotrimming, optional payload encryption), native PostgreSQL
   `LISTEN`/`NOTIFY` (`adapter: postgresql`), and Redis pub/sub (`adapter: redis`).
+- **Active Storage:** `#[has_one_attached]` and `#[has_many_attached]` with
+  named variants, `with_attached_*` preloading, Disk, Mirror, S3, and GCS
+  services (`config/storage.yml`), pure-Rust `image` (plus ImageMagick/libvips)
+  variants, analyzers and previewers, byte-range streaming proxy/redirect
+  controllers, direct uploads (`public/assets/activestorage.js`), and
+  `fixture_file_upload` / multipart posts (`nails-storage`).
 - **Testing:** fixtures, integration tests, `assert_select`, and system tests
   in headless Chrome.
 - **Databases:** SQLite by default, Postgres with `-d postgresql`.

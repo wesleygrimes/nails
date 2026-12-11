@@ -348,9 +348,25 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
     env.add_function("file_field", move |state: &State, name: String, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
         let (input_name, id, _) = field(state, &name)?;
         let multiple: Option<bool> = kwargs.get("multiple")?;
-        let attrs = html_attrs(&kwargs, &["multiple"])?;
-        let (multiple, input_name) = if multiple.unwrap_or(false) { ("multiple=\"multiple\" ", format!("{input_name}[]")) } else { ("", input_name) };
-        Ok(safe(format!("<input {multiple}type=\"file\" name=\"{}\" id=\"{id}\"{attrs}>", h(&input_name))))
+        let direct_upload: Option<bool> = kwargs.get("direct_upload")?;
+        let include_hidden: Option<bool> = kwargs.get("include_hidden")?;
+        let mut attrs = html_attrs(&kwargs, &["multiple", "direct_upload", "include_hidden"])?;
+        if direct_upload.unwrap_or(false)
+            && let Some(url) = crate::storage::direct_uploads_path()
+        {
+            attrs.push_str(&format!(" data-direct-upload-url=\"{}\"", h(&url)));
+        }
+        let is_multiple = multiple.unwrap_or(false);
+        let (multiple_attr, final_name, hidden_input) = if is_multiple {
+            let arr_name = format!("{input_name}[]");
+            let emit_hidden =
+                include_hidden.unwrap_or_else(|| crate::storage::active_backend().is_some() && crate::storage::multiple_file_field_include_hidden());
+            let hidden_html = if emit_hidden { hidden(&arr_name, "") } else { String::new() };
+            ("multiple=\"multiple\" ", arr_name, hidden_html)
+        } else {
+            ("", input_name, String::new())
+        };
+        Ok(safe(format!("{hidden_input}<input {multiple_attr}type=\"file\" name=\"{}\" id=\"{id}\"{attrs}>", h(&final_name))))
     });
 
     env.add_function("radio_button", move |state: &State, name: String, tag_value: Value, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
@@ -541,12 +557,71 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
         Ok(safe(format!("<turbo-cable-stream-source channel=\"{}\" signed-stream-name=\"{}\"{attrs}></turbo-cable-stream-source>", h(&channel), h(&signed))))
     });
 
+    for (fn_name, mode, absolute) in [
+        ("rails_blob_path", crate::storage::StorageRouteMode::Default, false),
+        ("rails_blob_url", crate::storage::StorageRouteMode::Default, true),
+        ("rails_representation_path", crate::storage::StorageRouteMode::Default, false),
+        ("rails_representation_url", crate::storage::StorageRouteMode::Default, true),
+        ("rails_storage_redirect_path", crate::storage::StorageRouteMode::Redirect, false),
+        ("rails_storage_redirect_url", crate::storage::StorageRouteMode::Redirect, true),
+        ("rails_storage_proxy_path", crate::storage::StorageRouteMode::Proxy, false),
+        ("rails_storage_proxy_url", crate::storage::StorageRouteMode::Proxy, true),
+    ] {
+        env.add_function(fn_name, move |state: &State, source: Value, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
+            let disposition: Option<String> = kwargs.get("disposition")?;
+            let expires_in: Option<u64> = kwargs.get("expires_in")?;
+            let path = crate::storage::resolve_view_path(&source, mode, disposition.as_deref(), expires_in)
+                .ok_or_else(|| route_error(format!("{fn_name} expects an Active Storage blob, attachment, variant, or preview")))?
+                .map_err(route_error)?;
+            let prefix = if absolute { ViewRequest::from_state(state)?.host.clone() } else { String::new() };
+            let url = format!("{prefix}{path}");
+            Ok(if state.auto_escape() == AutoEscape::Html { safe(h(&url)) } else { Value::from(url) })
+        });
+    }
+
+    env.add_function("url_for", |state: &State, source: Value, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
+        let disposition: Option<String> = kwargs.get("disposition")?;
+        let expires_in: Option<u64> = kwargs.get("expires_in")?;
+        if let Some(res) = crate::storage::resolve_view_path(&source, crate::storage::StorageRouteMode::Default, disposition.as_deref(), expires_in) {
+            let path = res.map_err(route_error)?;
+            return Ok(if state.auto_escape() == AutoEscape::Html { safe(h(&path)) } else { Value::from(path) });
+        }
+        let s = source.to_string();
+        Ok(if state.auto_escape() == AutoEscape::Html { safe(h(&s)) } else { Value::from(s) })
+    });
+
+    env.add_function("image_tag", |source: Value, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
+        let attrs = html_attrs(&kwargs, &[])?;
+        let src = if let Some(res) = crate::storage::resolve_view_path(&source, crate::storage::StorageRouteMode::Default, None, None) {
+            res.map_err(route_error)?
+        } else {
+            source.to_string()
+        };
+        Ok(safe(format!("<img src=\"{}\"{attrs}>", h(&src))))
+    });
+
     env.add_filter("truncate", |s: String, length: Option<usize>| -> String {
         let length = length.unwrap_or(30);
         if s.chars().count() <= length { s } else { format!("{}...", s.chars().take(length.saturating_sub(3)).collect::<String>()) }
     });
 
     env
+}
+
+/// Renders an inline `MiniJinja` template string with all Rails view helpers registered.
+pub fn render_inline(ctx: &mut Ctx, source: &str, locals: Value) -> Result<String> {
+    let token = if ctx.app.api_only { String::new() } else { ctx.csrf_token() };
+    let host = ctx.request.base_url();
+    let env = environment(&ctx.app);
+    let mut vars: BTreeMap<String, Value> = BTreeMap::new();
+    vars.insert(VIEW_REQUEST.into(), ViewRequest::value(host, token));
+    if let Ok(keys) = locals.try_iter() {
+        for key in keys {
+            let value = locals.get_item(&key).unwrap_or(Value::UNDEFINED);
+            vars.insert(key.to_string(), value);
+        }
+    }
+    Ok(env.render_named_str("inline.html.jinja", source, &vars)?)
 }
 
 /// Renders a template inside the application layout.

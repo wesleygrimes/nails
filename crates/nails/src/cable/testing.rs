@@ -332,7 +332,7 @@ impl<C: Connection> ConnectionTest<C> {
             params.insert(k, v);
         }
 
-        let request = Request { method: "GET".into(), path, query_string: query, headers, remote_ip: "127.0.0.1".into(), trusted_proxy: true };
+        let request = Request { method: "GET".into(), path, query_string: query, headers, body: vec![], remote_ip: "127.0.0.1".into(), trusted_proxy: true };
         let mut ctx = ConnectionCtx::new(request, params, cookies, self.session.clone(), None, Vec::new());
         ctx.set_sink(self.sink.clone());
         ctx

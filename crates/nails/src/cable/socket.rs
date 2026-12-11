@@ -123,6 +123,7 @@ pub fn router(server: Arc<CableServer>) -> axum::Router {
             path: parts.uri.path().to_string(),
             query_string: parts.uri.query().unwrap_or("").to_string(),
             headers: parts.headers.iter().map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string())).collect(),
+            body: vec![],
             remote_ip: crate::controller::remote_ip(
                 addr.ip(),
                 &parts.headers.get_all("x-forwarded-for").iter().filter_map(|v| v.to_str().ok()).collect::<Vec<_>>().join(","),
