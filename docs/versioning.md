@@ -51,4 +51,4 @@ These can change in any release:
 ## When in doubt
 
 Treat a change as breaking. Ask in the pull request if you're unsure, and
-give the PR title a `!` (`feat!: rename find_by_bang`) when it breaks.
+give the PR title a `!` (`feat!: rename a finder`) when it breaks.

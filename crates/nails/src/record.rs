@@ -317,6 +317,18 @@ macro_rules! to_param_display {
 }
 to_param_display!(i64, i32, u32, u64, str, String);
 
+/// Converts an optional record into a required one.
+pub trait OptionalRecord<T> {
+    /// Returns [`Error::RecordNotFound`] (HTTP 404) if the record is missing.
+    fn or_not_found(self) -> Result<T>;
+}
+
+impl<T: Model> OptionalRecord<T> for Option<T> {
+    fn or_not_found(self) -> Result<T> {
+        self.ok_or_else(|| Error::RecordNotFound(format!("Couldn't find {}", T::MODEL_NAME)))
+    }
+}
+
 /// The `ActiveRecord` API. Implemented by `#[nails::model]`; every query and
 /// persistence method is provided.
 pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks + 'static {
@@ -442,11 +454,6 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks +
 
     fn exists(id: i64) -> Result<bool> {
         Self::query().where_eq("id", id).exists()
-    }
-
-    /// `Post.find_by!(title: "Hello")`: `RecordNotFound` (404) when missing.
-    fn find_by_bang(column: &str, value: impl ToValue) -> Result<Self> {
-        Self::find_by(column, value)?.ok_or_else(|| Error::RecordNotFound(format!("Couldn't find {}", Self::MODEL_NAME)))
     }
 
     /// `Post.find_or_initialize_by(title: "Hello")`
