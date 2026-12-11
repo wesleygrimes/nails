@@ -1,6 +1,5 @@
 //! RFC 5322 email & MIME parsing backed by [`mail_parser`], plus RFC 5322
-//! address formatting (`ActionMailer::Base#email_address_with_name`) and
-//! `multipart/form-data` parsing for Action Mailbox ingresses and the conductor.
+//! address formatting (`ActionMailer::Base#email_address_with_name`).
 
 use std::fmt;
 
@@ -327,39 +326,6 @@ impl ParsedMail {
         let target = cid.trim().trim_start_matches("cid:").trim_matches(|c| c == '<' || c == '>');
         self.parts.iter().find(|p| p.content_id.as_deref().is_some_and(|c| c == target))
     }
-}
-
-/// A parsed `multipart/form-data` field (shared by Action Mailbox ingresses and the dev conductor).
-#[derive(Clone, Debug)]
-pub(crate) struct MultipartField {
-    pub name: String,
-    pub filename: Option<String>,
-    pub content_type: Option<String>,
-    pub body: Vec<u8>,
-}
-
-/// Parses an HTTP `multipart/form-data` body by delegating to `mail_parser`.
-pub(crate) fn parse_multipart_form(content_type: &str, body: &[u8]) -> Vec<MultipartField> {
-    let mut synthetic = Vec::with_capacity(content_type.len() + body.len() + 20);
-    synthetic.extend_from_slice(b"Content-Type: ");
-    synthetic.extend_from_slice(content_type.as_bytes());
-    synthetic.extend_from_slice(b"\r\n\r\n");
-    synthetic.extend_from_slice(body);
-
-    let Some(msg) = MessageParser::default().parse(&synthetic) else {
-        return Vec::new();
-    };
-    msg.parts
-        .iter()
-        .skip(1)
-        .filter_map(|part| {
-            let disp = part.content_disposition()?;
-            let name = disp.attribute("name")?.to_string();
-            let filename = disp.attribute("filename").map(str::to_string);
-            let ct = part.content_type().map(|c| format_ct(c));
-            Some(MultipartField { name, filename, content_type: ct, body: part.contents().to_vec() })
-        })
-        .collect()
 }
 
 fn addresses_from_mp(addr: &Address<'_>) -> Vec<MailAddress> {

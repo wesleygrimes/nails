@@ -15,10 +15,10 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use hmac::{Hmac, KeyInit, Mac};
 use nails::mailbox::{
-    ActionMailbox, All, InboundEmail, InboundEmailStatus, IncinerationJob, Ingress, Mailbox, MailboxCtx, MailboxError, MailboxNext, RawEmailStore, Relayer,
-    RouteMatcher, RoutingJob,
+    ActionMailbox, All, InboundEmail, InboundEmailStatus, InboundMailBuilder, IncinerationJob, Ingress, Mailbox, MailboxCtx, MailboxError, MailboxNext,
+    RawEmailStore, Relayer, RouteMatcher, RoutingJob,
 };
-use nails::mailer::{InboundMailBuilder, Mail, ParsedMail};
+use nails::mailer::{Mail, ParsedMail};
 use nails::prelude::*;
 use nails::testing::{
     IntegrationTest, JobFilter, MailboxTest, assert_difference, assert_emails, assert_enqueued_emails, assert_enqueued_jobs_with, assert_enqueued_with,
@@ -393,6 +393,28 @@ fn test_custom_raw_email_store() {
 
     loaded.destroy().unwrap();
     assert!(store.0.lock().unwrap().is_empty());
+
+    // Failing external store rolls back the DB row (no orphan `raw_email = NULL` record).
+    struct FailingStore;
+    impl RawEmailStore for FailingStore {
+        fn store(&self, _key: &str, _bytes: &[u8]) -> Result<()> {
+            Err(Error::Other("object store unavailable".into()))
+        }
+        fn download(&self, _key: &str) -> Result<Vec<u8>> {
+            Err(Error::Other("object store unavailable".into()))
+        }
+        fn delete(&self, _key: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+    nails::mailbox::configure(|m| {
+        m.raw_email_store(Some(Arc::new(FailingStore)));
+    });
+    let before = InboundEmail::count().unwrap();
+    let err = InboundEmail::create_and_extract_message_id_with_status(raw, InboundEmailStatus::Processing).unwrap_err();
+    assert!(err.to_string().contains("object store unavailable"));
+    assert_eq!(InboundEmail::count().unwrap(), before);
+
     nails::mailbox::configure(|m| {
         m.raw_email_store(None);
     });
@@ -404,18 +426,27 @@ fn test_all_five_ingresses() {
     let mut t = IntegrationTest::new(application);
     let sample_eml = "From: sender@example.com\r\nTo: support@example.com\r\nMessage-ID: <ingress-1@example.com>\r\nSubject: Ingress\r\n\r\nHello";
 
-    // Unconfigured ingress -> 404.
+    // Unconfigured ingress -> 404 without executing the handler or persisting anything!
     nails::mailbox::configure(|m| {
-        m.clear_ingress();
+        m.clear_ingress().ingress_password("secret-pass");
     });
-    t.request_with_headers("POST", "/rails/action_mailbox/relay/inbound_emails", sample_eml.as_bytes().to_vec(), &[("content-type", "message/rfc822")]);
-    t.assert_response(404);
+    assert_no_enqueued_jobs_with(JobFilter::new().only::<RoutingJob>(), || {
+        let before = InboundEmail::count().unwrap();
+        t.request_with_headers(
+            "POST",
+            "/rails/action_mailbox/relay/inbound_emails",
+            sample_eml.as_bytes().to_vec(),
+            &[("content-type", "message/rfc822"), ("authorization", &basic_auth("actionmailbox", "secret-pass"))],
+        );
+        t.assert_response(404);
+        assert_eq!(InboundEmail::count().unwrap(), before);
+    });
 
     // 1. Relay ingress (both /rails/... and /nails/... alias)
-    nails::mailbox::configure(|m| {
-        m.ingress(Ingress::Relay);
-    });
     // Missing credentials -> 500
+    nails::mailbox::configure(|m| {
+        m.ingress(Ingress::Relay).clear_ingress_password();
+    });
     t.request_with_headers("POST", "/rails/action_mailbox/relay/inbound_emails", sample_eml.as_bytes().to_vec(), &[("content-type", "message/rfc822")]);
     t.assert_response(500);
 
@@ -466,6 +497,14 @@ fn test_all_five_ingresses() {
         m.ingress(Ingress::Postmark);
     });
     let postmark_eml = "From: pm@example.com\r\nTo: other@example.com\r\nMessage-ID: <pm-1@example.com>\r\nSubject: PM\r\n\r\nHi";
+    // Malformed JSON reaches Postmark ingress and returns 422 (not 400 from generic JSON parser).
+    t.request_with_headers(
+        "POST",
+        "/rails/action_mailbox/postmark/inbound_emails",
+        b"{not valid json".to_vec(),
+        &[("content-type", "application/json"), ("authorization", &basic_auth("actionmailbox", "secret-pass"))],
+    );
+    t.assert_response(422);
     // Missing RawEmail -> 422
     t.request_with_headers(
         "POST",

@@ -11,97 +11,36 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
 use crate::jobs::{EnqueuedJob, Job, JobCtx};
 use crate::mailer::delivery::{self, deliver_message};
-use crate::mailer::message::{Attachment, DeliveryOptions, Mail, MailError, Message};
+use crate::mailer::message::{Attachment, DeliveryOptions, Mail, MailError, MailerDefaults, Message};
 
 /// Exact Rails error message when `deliver_later` is called after `MessageDelivery#message`.
 pub const ALREADY_PROCESSED_MESSAGE: &str = "You've accessed the message before asking to deliver it later, so you may have made local changes that would be silently lost if we enqueued a job to deliver it. Why? Only the mailer method *arguments* are passed with the delivery job! Do not access the message in any way if you mean to deliver it later. Workarounds: 1. don't touch the message before calling #deliver_later, 2. only touch the message *within your mailer method*, or 3. use a custom Active Job instead of #deliver_later.";
 
-/// Default headers and rendering options (`default from: ..., reply_to: ...`).
-/// Because [`Mailer::default_headers`] is called per-dispatch, values returned
-/// from it are naturally evaluated dynamically on every email.
-#[derive(Clone, Debug, Default)]
-pub struct MailerDefaults {
-    pub from: Option<String>,
-    pub reply_to: Option<String>,
-    pub sender: Option<String>,
-    pub return_path: Option<String>,
-    pub to: Vec<String>,
-    pub cc: Vec<String>,
-    pub bcc: Vec<String>,
-    pub subject: Option<String>,
-    pub charset: Option<String>,
-    pub content_type: Option<String>,
-    pub mime_version: Option<String>,
-    pub parts_order: Option<Vec<String>>,
-    pub headers: Vec<(String, String)>,
+/// Normalizes `#[nails::mailer]` action return types (`Mail`, `Option<Mail>`, `Result<Mail>`, `Result<Option<Mail>>`).
+pub trait IntoMailResult {
+    fn into_mail_result(self) -> Result<Option<Mail>>;
 }
 
-impl MailerDefaults {
-    pub fn new() -> Self {
-        Self::default()
+impl IntoMailResult for Mail {
+    fn into_mail_result(self) -> Result<Option<Mail>> {
+        Ok(Some(self))
     }
+}
 
-    pub fn from(mut self, address: impl Into<String>) -> Self {
-        self.from = Some(address.into());
-        self
+impl IntoMailResult for Option<Mail> {
+    fn into_mail_result(self) -> Result<Option<Mail>> {
+        Ok(self)
     }
+}
 
-    pub fn reply_to(mut self, address: impl Into<String>) -> Self {
-        self.reply_to = Some(address.into());
-        self
+impl IntoMailResult for Result<Mail> {
+    fn into_mail_result(self) -> Result<Option<Mail>> {
+        self.map(Some)
     }
+}
 
-    pub fn sender(mut self, address: impl Into<String>) -> Self {
-        self.sender = Some(address.into());
-        self
-    }
-
-    pub fn return_path(mut self, address: impl Into<String>) -> Self {
-        self.return_path = Some(address.into());
-        self
-    }
-
-    pub fn to(mut self, address: impl Into<String>) -> Self {
-        self.to.push(address.into());
-        self
-    }
-
-    pub fn cc(mut self, address: impl Into<String>) -> Self {
-        self.cc.push(address.into());
-        self
-    }
-
-    pub fn bcc(mut self, address: impl Into<String>) -> Self {
-        self.bcc.push(address.into());
-        self
-    }
-
-    pub fn subject(mut self, subject: impl Into<String>) -> Self {
-        self.subject = Some(subject.into());
-        self
-    }
-
-    pub fn charset(mut self, charset: impl Into<String>) -> Self {
-        self.charset = Some(charset.into());
-        self
-    }
-
-    pub fn content_type(mut self, ct: impl Into<String>) -> Self {
-        self.content_type = Some(ct.into());
-        self
-    }
-
-    pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        self.headers.push((name.into(), value.into()));
-        self
-    }
-
-    pub fn parts_order<I, S>(mut self, order: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        self.parts_order = Some(order.into_iter().map(Into::into).collect());
+impl IntoMailResult for Result<Option<Mail>> {
+    fn into_mail_result(self) -> Result<Option<Mail>> {
         self
     }
 }
@@ -341,7 +280,10 @@ impl<M: Mailer> ErasedMailerRunner for TypedMailerRunner<M> {
             {
                 mail = mail.delivery_method(dm);
             }
-            mail = mail.apply_defaults(&mailer.default_headers(&ctx)).apply_defaults(&delivery::config().default_options).mailer_class_name(M::class_name());
+            mail = mail
+                .apply_defaults(&mailer.default_headers(&ctx))
+                .apply_defaults(&delivery::delivery_config().default_options)
+                .mailer_class_name(M::class_name());
             mail.render().map(Some)
         })();
 

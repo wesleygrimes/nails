@@ -753,7 +753,7 @@ fn mailer(root: &Path, name: &str, actions: &[String]) -> Result<(), String> {
     let mut fns = String::new();
     for action in actions {
         fns.push_str(&format!(
-            "    // Subject defaults to {:?}.\n    pub fn {action}() -> Mail {{\n        let greeting = \"Hi\";\n        Mail::new(\"{file}/{action}\").to(\"to@example.org\").with(context! {{ greeting }})\n    }}\n\n",
+            "    // Subject defaults to {:?}.\n    pub fn {action}(&mut self, ctx: &mut MailerCtx) -> Mail {{\n        let greeting = \"Hi\";\n        ctx.mail().to(\"to@example.org\").with(context! {{ greeting }})\n    }}\n\n",
             cruet::to_sentence_case(action)
         ));
     }
@@ -764,7 +764,7 @@ fn mailer(root: &Path, name: &str, actions: &[String]) -> Result<(), String> {
     let adds: String = actions
         .iter()
         .map(|action| {
-            format!("    // Preview this email at http://localhost:3000/nails/mailers/{file}/{action}\n    p.add(\"{file}/{action}\", || Ok({class}Mailer::{action}()));\n")
+            format!("    // Preview this email at http://localhost:3000/nails/mailers/{file}/{action}\n    p.add_delivery(\"{file}/{action}\", |_| Ok({class}Mailer::{action}()));\n")
         })
         .collect();
     if !actions.is_empty() {

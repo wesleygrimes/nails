@@ -1,5 +1,5 @@
-//! Action Mailer delivery pipeline, configuration, transports, interceptors,
-//! and observers (`test`, `file`, `smtp`, `sendmail`, and custom [`DeliveryMethod`]).
+//! Action Mailer delivery pipeline, transports, interceptors, observers, and
+//! [`MailDeliveryJob`] (`test`, `file`, `smtp`, `sendmail`, and custom [`DeliveryMethod`]).
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -10,11 +10,11 @@ use std::time::Instant;
 
 use lettre::Transport;
 use lettre::transport::smtp::authentication::{Credentials as SmtpCredentials, Mechanism as SmtpMechanism};
+use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::mailer::base::{Mailer, MailerDefaults, register_mailer};
-use crate::mailer::message::{MailError, Message};
-use crate::mailer::previews::{PreviewInterceptor, register_preview_interceptor, unregister_preview_interceptor};
+use crate::jobs::{EnqueuedJob, Job};
+use crate::mailer::message::{DeliveryOptions, Mail, MailError, MailerDefaults, Message};
 
 /// Pluggable mail delivery backend (`ActionMailer::Base.add_delivery_method`).
 pub trait DeliveryMethod: Send + Sync {
@@ -92,10 +92,9 @@ impl Default for SendmailSettings {
     }
 }
 
-/// Unified Action Mailer configuration (`config.action_mailer.*`), used by
-/// `Application::mailer(|m| ...)` and [`configure`].
+/// Runtime delivery settings owned by [`crate::mailer::MailerConfig`].
 #[derive(Clone)]
-pub struct MailerConfig {
+pub(crate) struct DeliveryConfig {
     pub delivery_method: Option<String>,
     pub perform_deliveries: bool,
     pub raise_delivery_errors: bool,
@@ -104,12 +103,12 @@ pub struct MailerConfig {
     pub smtp_settings: Option<SmtpSettings>,
     pub file_settings: Option<FileSettings>,
     pub sendmail_settings: SendmailSettings,
-    custom_methods: HashMap<String, Arc<dyn DeliveryMethod>>,
-    interceptors: Vec<Arc<dyn MailInterceptor>>,
-    observers: Vec<Arc<dyn MailObserver>>,
+    pub custom_methods: HashMap<String, Arc<dyn DeliveryMethod>>,
+    pub interceptors: Vec<Arc<dyn MailInterceptor>>,
+    pub observers: Vec<Arc<dyn MailObserver>>,
 }
 
-impl Default for MailerConfig {
+impl Default for DeliveryConfig {
     fn default() -> Self {
         Self {
             delivery_method: None,
@@ -127,113 +126,7 @@ impl Default for MailerConfig {
     }
 }
 
-impl MailerConfig {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn delivery_method(&mut self, method: impl Into<String>) -> &mut Self {
-        self.delivery_method = Some(method.into());
-        self
-    }
-
-    pub fn clear_delivery_method(&mut self) -> &mut Self {
-        self.delivery_method = None;
-        self
-    }
-
-    pub fn add_delivery_method(&mut self, name: impl Into<String>, method: Arc<dyn DeliveryMethod>) -> &mut Self {
-        self.custom_methods.insert(name.into().to_ascii_lowercase(), method);
-        self
-    }
-
-    pub fn perform_deliveries(&mut self, perform: bool) -> &mut Self {
-        self.perform_deliveries = perform;
-        self
-    }
-
-    pub fn raise_delivery_errors(&mut self, raise: bool) -> &mut Self {
-        self.raise_delivery_errors = raise;
-        self
-    }
-
-    pub fn show_previews(&mut self, show: bool) -> &mut Self {
-        self.show_previews = Some(show);
-        self
-    }
-
-    pub fn default_options(&mut self, defaults: MailerDefaults) -> &mut Self {
-        self.default_options = defaults;
-        self
-    }
-
-    pub fn smtp_settings(&mut self, settings: SmtpSettings) -> &mut Self {
-        self.smtp_settings = Some(settings);
-        self
-    }
-
-    pub fn file_settings(&mut self, settings: FileSettings) -> &mut Self {
-        self.file_settings = Some(settings);
-        self
-    }
-
-    pub fn sendmail_settings(&mut self, settings: SendmailSettings) -> &mut Self {
-        self.sendmail_settings = settings;
-        self
-    }
-
-    pub fn register_interceptor(&mut self, interceptor: Arc<dyn MailInterceptor>) -> &mut Self {
-        let name = interceptor.name().to_string();
-        if !self.interceptors.iter().any(|i| i.name() == name) {
-            self.interceptors.push(interceptor);
-        }
-        self
-    }
-
-    pub fn unregister_interceptor(&mut self, name: &str) -> &mut Self {
-        self.interceptors.retain(|i| i.name() != name);
-        self
-    }
-
-    pub fn clear_interceptors(&mut self) -> &mut Self {
-        self.interceptors.clear();
-        self
-    }
-
-    pub fn register_observer(&mut self, observer: Arc<dyn MailObserver>) -> &mut Self {
-        let name = observer.name().to_string();
-        if !self.observers.iter().any(|o| o.name() == name) {
-            self.observers.push(observer);
-        }
-        self
-    }
-
-    pub fn unregister_observer(&mut self, name: &str) -> &mut Self {
-        self.observers.retain(|o| o.name() != name);
-        self
-    }
-
-    pub fn clear_observers(&mut self) -> &mut Self {
-        self.observers.clear();
-        self
-    }
-
-    pub fn register_preview_interceptor(&mut self, interceptor: Arc<dyn PreviewInterceptor>) -> &mut Self {
-        register_preview_interceptor(interceptor);
-        self
-    }
-
-    pub fn unregister_preview_interceptor(&mut self, name: &str) -> &mut Self {
-        unregister_preview_interceptor(name);
-        self
-    }
-
-    pub fn register_mailer<M: Mailer>(&mut self) -> &mut Self {
-        register_mailer::<M>();
-        self
-    }
-
-    /// Resolves the active delivery method (`delivery_method` -> `NAILS_MAIL_DELIVERY` -> env default).
+impl DeliveryConfig {
     pub fn resolved_delivery_method(&self) -> String {
         if let Some(m) = &self.delivery_method {
             return m.clone();
@@ -250,33 +143,24 @@ impl MailerConfig {
         }
     }
 
-    /// Whether mailer previews are enabled (defaults to `env == "development"`).
     pub fn resolved_show_previews(&self) -> bool {
         self.show_previews.unwrap_or_else(|| crate::app::current().map_or("development", |a| a.env.as_str()) == "development")
     }
-
-    pub(crate) fn install(self) {
-        *CONFIG.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(self);
-    }
 }
 
-static CONFIG: RwLock<Option<MailerConfig>> = RwLock::new(None);
+static DELIVERY_CONFIG: RwLock<Option<DeliveryConfig>> = RwLock::new(None);
 static DELIVERIES: Mutex<Vec<Message>> = Mutex::new(Vec::new());
 
-/// Returns a snapshot of the active [`MailerConfig`].
-pub fn config() -> MailerConfig {
-    CONFIG.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone().unwrap_or_default()
+pub(crate) fn delivery_config() -> DeliveryConfig {
+    DELIVERY_CONFIG.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone().unwrap_or_default()
 }
 
-/// Mutates the active [`MailerConfig`] in place.
-pub fn configure(f: impl FnOnce(&mut MailerConfig)) {
-    let mut guard = CONFIG.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-    f(guard.get_or_insert_with(MailerConfig::default));
+pub(crate) fn install_delivery_config(cfg: DeliveryConfig) {
+    *DELIVERY_CONFIG.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cfg);
 }
 
-/// Resets global mailer configuration to defaults.
-pub fn reset_config() {
-    *CONFIG.write().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+pub(crate) fn reset_delivery_config() {
+    *DELIVERY_CONFIG.write().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
 /// Messages captured in test mode (`ActionMailer::Base.deliveries`).
@@ -289,10 +173,75 @@ pub fn clear_deliveries() {
     DELIVERIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
 }
 
+impl Mail {
+    /// Renders the HTML, text, and custom parts into a [`Message`] using active global defaults.
+    pub fn render(&self) -> Result<Message> {
+        let cfg = delivery_config();
+        self.render_with(&cfg.default_options, cfg.perform_deliveries, cfg.raise_delivery_errors)
+    }
+
+    pub fn deliver_now(self) -> Result<Message> {
+        self.deliver_now_inner(false)
+    }
+
+    pub fn deliver_now_bang(self) -> Result<Message> {
+        self.deliver_now_inner(true)
+    }
+
+    fn deliver_now_inner(self, force: bool) -> Result<Message> {
+        let started = Instant::now();
+        let mut message = self.render()?;
+        crate::log(format!("{}: processed outbound mail in {:.1}ms", message.mailer, started.elapsed().as_secs_f64() * 1000.0));
+        deliver_message(&mut message, force)?;
+        Ok(message)
+    }
+
+    pub fn deliver_later(self) -> Result<EnqueuedJob> {
+        self.deliver_later_with(DeliveryOptions::new())
+    }
+
+    pub fn deliver_later_with(self, options: DeliveryOptions) -> Result<EnqueuedJob> {
+        options.apply_to(MailDeliveryJob { message: self.render()? }).perform_later()
+    }
+
+    pub fn deliver_later_bang(self) -> Result<EnqueuedJob> {
+        self.deliver_later_bang_with(DeliveryOptions::new())
+    }
+
+    pub fn deliver_later_bang_with(self, options: DeliveryOptions) -> Result<EnqueuedJob> {
+        let mut message = self.render()?;
+        message.force_delivery = true;
+        options.apply_to(MailDeliveryJob { message }).perform_later()
+    }
+}
+
+impl Message {
+    pub fn deliver(&self) -> Result<()> {
+        deliver_message(&mut self.clone(), false)
+    }
+
+    pub fn deliver_bang(&self) -> Result<()> {
+        deliver_message(&mut self.clone(), true)
+    }
+}
+
+/// Background job that delivers a pre-rendered [`Message`] (`Mail::deliver_later`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MailDeliveryJob {
+    pub message: Message,
+}
+
+impl Job for MailDeliveryJob {
+    fn perform(&mut self, _ctx: &mut crate::jobs::JobCtx) -> Result<()> {
+        let force = self.message.force_delivery;
+        deliver_message(&mut self.message, force)
+    }
+}
+
 /// Full Rails delivery pipeline: interceptors -> `perform_deliveries` -> transport ->
 /// `raise_delivery_errors` -> observers.
 pub(crate) fn deliver_message(message: &mut Message, force: bool) -> Result<()> {
-    let cfg = config();
+    let cfg = delivery_config();
 
     for interceptor in &cfg.interceptors {
         interceptor.delivering_email(message)?;
@@ -333,7 +282,7 @@ pub(crate) fn deliver_message(message: &mut Message, force: bool) -> Result<()> 
     }
 }
 
-fn dispatch_transport(cfg: &MailerConfig, method: &str, message: &Message) -> Result<()> {
+fn dispatch_transport(cfg: &DeliveryConfig, method: &str, message: &Message) -> Result<()> {
     let key = method.to_ascii_lowercase();
     if let Some(custom) = cfg.custom_methods.get(&key) {
         return custom.deliver(message);
@@ -356,7 +305,7 @@ fn dispatch_transport(cfg: &MailerConfig, method: &str, message: &Message) -> Re
     }
 }
 
-fn deliver_via_file(cfg: &MailerConfig, message: &Message) -> Result<()> {
+fn deliver_via_file(cfg: &DeliveryConfig, message: &Message) -> Result<()> {
     let (dir, ext) = match &cfg.file_settings {
         Some(fs) => (fs.location.clone(), fs.extension.clone().unwrap_or_else(|| ".json".into())),
         None => (crate::app::current().map_or_else(|| PathBuf::from("."), |a| a.root.clone()).join("tmp/mails"), ".json".into()),
@@ -372,7 +321,7 @@ fn deliver_via_file(cfg: &MailerConfig, message: &Message) -> Result<()> {
     Ok(())
 }
 
-fn deliver_via_sendmail(cfg: &MailerConfig, message: &Message) -> Result<()> {
+fn deliver_via_sendmail(cfg: &DeliveryConfig, message: &Message) -> Result<()> {
     let settings = &cfg.sendmail_settings;
     let rfc822 = message.to_rfc822(false)?;
     let mut cmd = Command::new(&settings.location);
@@ -402,7 +351,7 @@ fn deliver_via_sendmail(cfg: &MailerConfig, message: &Message) -> Result<()> {
     }
 }
 
-fn smtp_transport(cfg: &MailerConfig) -> Result<lettre::SmtpTransport> {
+fn smtp_transport(cfg: &DeliveryConfig) -> Result<lettre::SmtpTransport> {
     if let Some(settings) = &cfg.smtp_settings {
         let mut builder = if settings.tls {
             lettre::SmtpTransport::relay(&settings.address)

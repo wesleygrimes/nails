@@ -11,7 +11,7 @@ use crate::DateTime;
 use crate::db::{Dialect, Row, ToValue, Value};
 use crate::error::{Error, Result};
 use crate::jobs::{EnqueuedJob, Job, JobCtx, OnError};
-use crate::mailbox::{config, incineration_queue_name, route_inbound_email, routing_queue_name};
+use crate::mailbox::{DEFAULT_INCINERATION_QUEUE, DEFAULT_ROUTING_QUEUE, config, route_inbound_email};
 use crate::mailer::ParsedMail;
 use crate::record::with_connection;
 
@@ -156,38 +156,43 @@ impl InboundEmail {
         let uses_custom_store = cfg.custom_store.is_some();
         let now = crate::now();
         let db_blob: Value = if uses_custom_store { Value::Null } else { Value::Blob(source_bytes.to_vec()) };
+        let custom_store = cfg.custom_store;
 
-        let insert_result = with_connection(|c| {
-            c.query_row::<i64>(
-                "INSERT INTO action_mailbox_inbound_emails (status, message_id, message_checksum, raw_email, created_at, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
-                &[status.as_i64().to_value(), message_id.to_value(), message_checksum.to_value(), db_blob, now.to_value(), now.to_value()],
-            )
-        });
+        // Keep DB insert and external blob write atomic so a store error never leaves an orphan row.
+        let inserted = crate::record::transaction(|| {
+            let insert_result = with_connection(|c| {
+                c.query_row::<i64>(
+                    "INSERT INTO action_mailbox_inbound_emails (status, message_id, message_checksum, raw_email, created_at, updated_at)
+                     VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
+                    &[status.as_i64().to_value(), message_id.to_value(), message_checksum.to_value(), db_blob, now.to_value(), now.to_value()],
+                )
+            });
 
-        let id = match insert_result {
-            Ok(id) => id,
-            Err(Error::RecordNotUnique(_)) => return Ok(None),
-            Err(e) => return Err(e),
+            let id = match insert_result {
+                Ok(id) => id,
+                Err(Error::RecordNotUnique(_)) => return Ok(None),
+                Err(e) => return Err(e),
+            };
+
+            if let Some(store) = custom_store {
+                store.store(&storage_key(id, &message_checksum), source_bytes)?;
+            }
+
+            if status == InboundEmailStatus::Pending {
+                let routing_queue = cfg.queues.routing.clone();
+                crate::record::after_commit(move || {
+                    let _ = RoutingJob { inbound_email_id: id }.set().queue(routing_queue).perform_later()?;
+                    Ok(())
+                })?;
+            }
+
+            Ok(Some(id))
+        })?;
+
+        let Some(id) = inserted else {
+            return Ok(None);
         };
-
-        if let Some(store) = cfg.custom_store {
-            let key = storage_key(id, &message_checksum);
-            store.store(&key, source_bytes)?;
-        }
-
-        let record = Self { id, status, message_id, message_checksum, created_at: now, updated_at: now, cached_source: Some(source_bytes.to_vec()) };
-
-        // `Routable`: after_create_commit :route_later, if: :pending?
-        if record.is_pending() {
-            let email_id = record.id;
-            crate::record::after_commit(move || {
-                let _ = RoutingJob { inbound_email_id: email_id }.perform_later()?;
-                Ok(())
-            })?;
-        }
-
-        Ok(Some(record))
+        Ok(Some(Self { id, status, message_id, message_checksum, created_at: now, updated_at: now, cached_source: Some(source_bytes.to_vec()) }))
     }
 
     /// `ActionMailbox::InboundEmail.find(id)`.
@@ -355,7 +360,7 @@ impl InboundEmail {
 
     /// `Routable#route_later`: enqueues [`RoutingJob`] for this email.
     pub fn route_later(&self) -> Result<EnqueuedJob> {
-        RoutingJob { inbound_email_id: self.id }.perform_later()
+        RoutingJob { inbound_email_id: self.id }.set().queue(config().queues.routing).perform_later()
     }
 
     /// `Routable#route`: routes this email synchronously through the configured router.
@@ -374,12 +379,16 @@ impl InboundEmail {
         Incineration::new(self).run()
     }
 
-    /// Destroys the database row and any external stored raw email payload.
+    /// Destroys the database row and schedules external raw email deletion after commit.
     pub fn destroy(&self) -> Result<()> {
-        let cfg = config();
         with_connection(|c| c.execute("DELETE FROM action_mailbox_inbound_emails WHERE id = ?", &[self.id.to_value()]))?;
-        if let Some(store) = cfg.custom_store {
-            store.delete(&storage_key(self.id, &self.message_checksum))?;
+        self.schedule_store_delete()
+    }
+
+    fn schedule_store_delete(&self) -> Result<()> {
+        if let Some(store) = config().custom_store {
+            let key = storage_key(self.id, &self.message_checksum);
+            crate::record::after_commit(move || store.delete(&key))?;
         }
         Ok(())
     }
@@ -395,10 +404,16 @@ impl<'a> Incineration<'a> {
         Self { inbound_email }
     }
 
-    /// Destroys the email if both `due?` and `processed?`. Returns `true` if destroyed.
+    /// Destroys the email if both `due?` and `processed?` (guarded in SQL against concurrent reroutes).
     pub fn run(self) -> Result<bool> {
-        if self.is_due() && self.is_processed() {
-            self.inbound_email.destroy()?;
+        if !self.is_due() || !self.is_processed() {
+            return Ok(false);
+        }
+        let deleted = with_connection(|c| {
+            c.execute("DELETE FROM action_mailbox_inbound_emails WHERE id = ? AND status IN (2, 3, 4)", &[self.inbound_email.id.to_value()])
+        })?;
+        if deleted > 0 {
+            self.inbound_email.schedule_store_delete()?;
             Ok(true)
         } else {
             Ok(false)
@@ -425,7 +440,7 @@ pub struct RoutingJob {
 
 impl Job for RoutingJob {
     fn queue(&self) -> &str {
-        routing_queue_name()
+        DEFAULT_ROUTING_QUEUE
     }
 
     fn perform(&mut self, _ctx: &mut JobCtx) -> Result<()> {
@@ -446,13 +461,14 @@ impl IncinerationJob {
     }
 
     pub(crate) fn schedule_id(inbound_email_id: i64) -> Result<EnqueuedJob> {
-        Self { inbound_email_id }.set().wait(config().incinerate_after).perform_later()
+        let cfg = config();
+        Self { inbound_email_id }.set().queue(cfg.queues.incineration).wait(cfg.incinerate_after).perform_later()
     }
 }
 
 impl Job for IncinerationJob {
     fn queue(&self) -> &str {
-        incineration_queue_name()
+        DEFAULT_INCINERATION_QUEUE
     }
 
     fn on_error(&self, _ctx: &JobCtx, err: &Error) -> OnError {

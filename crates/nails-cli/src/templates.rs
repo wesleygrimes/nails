@@ -1148,8 +1148,10 @@ impl Job for __CLASS__Job {
 
     pub const MAILER: &str = r##"use nails::prelude::*;
 
+#[derive(Default)]
 pub struct __CLASS__Mailer;
 
+#[nails::mailer]
 impl __CLASS__Mailer {
 __ACTIONS__}
 "##;

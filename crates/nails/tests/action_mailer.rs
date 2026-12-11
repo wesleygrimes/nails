@@ -11,9 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nails::mailer::{
-    DeliveryMethod, DeliveryOptions, FileSettings, Mail, MailError, MailInterceptor, MailObserver, Mailer, MailerConfig, MailerCtx, MailerDefaults,
-    MailerDeliveryJob, MailerPreviews, Message, PreviewInterceptor, configure, deliver_all_later, preview_with_params, register_preview_interceptor,
-    reset_preview_interceptors, unregister_preview_interceptor,
+    DeliveryMethod, DeliveryOptions, FileSettings, Mail, MailError, MailInterceptor, MailObserver, MailerConfig, MailerCtx, MailerDefaults, MailerDeliveryJob,
+    MailerPreviews, Message, PreviewInterceptor, configure, deliver_all_later, preview_with_params,
 };
 use nails::prelude::*;
 use nails::testing::{
@@ -38,7 +37,8 @@ struct InvitationsMailer {
     invitee_email: Option<String>,
 }
 
-impl Mailer for InvitationsMailer {
+#[nails::mailer]
+impl InvitationsMailer {
     fn default_headers(&self, _ctx: &MailerCtx) -> MailerDefaults {
         let mut d = MailerDefaults::new().from("invites@example.com").header("X-Mailer-App", "Nails");
         if let Some(to) = &self.invitee_email {
@@ -104,24 +104,24 @@ impl Mailer for InvitationsMailer {
         Err(error)
     }
 
-    fn dispatch(&mut self, action: &str, args: &[serde_json::Value], ctx: &mut MailerCtx) -> Result<Option<Mail>> {
-        match action {
-            "invite" => {
-                let project = args.first().and_then(serde_json::Value::as_str).unwrap_or("Basecamp");
-                ctx.attach_inline("logo.png", b"PNGDATA".to_vec())?;
-                ctx.add_header("X-Project", project);
-                let mail =
-                    ctx.mail().subject(format!("Invited to {project}")).with(context! { project, inviter => self.inviter_email.clone().unwrap_or_default() });
-                // Verify LateAttachmentsProxy guard when attaching after `ctx.mail()`.
-                if ctx.param_str("late_attach") == Some("yes") {
-                    ctx.attach("too_late.txt", b"nope".to_vec())?;
-                }
-                Ok(Some(mail))
-            }
-            "null_mail" => Ok(None),
-            "boom" => Err(Error::Other("recoverable mailer boom".into())),
-            other => Err(Error::ActionNotFound(other.into())),
+    pub fn invite(&mut self, project: Option<String>, ctx: &mut MailerCtx) -> Result<Mail> {
+        let project = project.unwrap_or_else(|| "Basecamp".to_string());
+        ctx.attach_inline("logo.png", b"PNGDATA".to_vec())?;
+        ctx.add_header("X-Project", &project);
+        let mail = ctx.mail().subject(format!("Invited to {project}")).with(context! { project, inviter => self.inviter_email.clone().unwrap_or_default() });
+        // Verify LateAttachmentsProxy guard when attaching after `ctx.mail()`.
+        if ctx.param_str("late_attach") == Some("yes") {
+            ctx.attach("too_late.txt", b"nope".to_vec())?;
         }
+        Ok(mail)
+    }
+
+    pub fn null_mail(&mut self, _ctx: &mut MailerCtx) -> Option<Mail> {
+        None
+    }
+
+    pub fn boom(&mut self, _ctx: &mut MailerCtx) -> Result<Mail> {
+        Err(Error::Other("recoverable mailer boom".into()))
     }
 }
 
@@ -180,7 +180,7 @@ fn test_parameterized_mailer_callbacks_and_defaults() {
         "inviter": "boss@example.com",
         "invitee": "new@example.com"
     }))
-    .action("invite", vec![json!("Rails 8")]);
+    .invite(Some("Rails 8".into()));
     assert!(!delivery.is_processed());
 
     let msg = delivery.deliver_now().unwrap().unwrap();
@@ -216,7 +216,7 @@ fn test_parameterized_mailer_callbacks_and_defaults() {
     // Halting in before_action skips action, after_action, and delivery.
     take_log();
     assert_no_emails(|| {
-        let d = InvitationsMailer::with(json!({ "halt_action": "yes" })).action("invite", vec![]);
+        let d = InvitationsMailer::with(json!({ "halt_action": "yes" })).invite(None);
         assert!(d.deliver_now().unwrap().is_none());
     });
     assert_eq!(take_log(), vec!["around_action:before", "before_action:invite", "around_action:after"]);
@@ -224,7 +224,7 @@ fn test_parameterized_mailer_callbacks_and_defaults() {
     // Halting in before_deliver skips delivery and after_deliver.
     take_log();
     assert_no_emails(|| {
-        let d = InvitationsMailer::with(json!({ "invitee": "a@b.com", "halt_deliver": "yes" })).action("invite", vec![]);
+        let d = InvitationsMailer::with(json!({ "invitee": "a@b.com", "halt_deliver": "yes" })).invite(None);
         let _ = d.deliver_now().unwrap();
     });
     assert_eq!(
@@ -240,16 +240,16 @@ fn test_parameterized_mailer_callbacks_and_defaults() {
         ]
     );
 
-    // NullMail (action returns Ok(None)) skips deliver callbacks and sends nothing.
+    // NullMail (action returns None) skips deliver callbacks and sends nothing.
     take_log();
     assert_no_emails(|| {
-        let d = InvitationsMailer::action("null_mail", vec![]);
+        let d = InvitationsMailer::null_mail();
         assert!(d.deliver_now().unwrap().is_none());
     });
     assert_eq!(take_log(), vec!["around_action:before", "before_action:null_mail", "after_action", "around_action:after"]);
 
     // LateAttachmentsProxy rejects attaching after `ctx.mail()`.
-    let late = InvitationsMailer::with(json!({ "invitee": "a@b.com", "late_attach": "yes" })).action("invite", vec![]);
+    let late = InvitationsMailer::with(json!({ "invitee": "a@b.com", "late_attach": "yes" })).invite(None);
     let err = late.deliver_now().unwrap_err();
     assert!(matches!(err, Error::Mailer(MailError::LateAttachment(_))), "{err:?}");
 }
@@ -260,7 +260,7 @@ fn test_lazy_delivery_and_deliver_later_and_rescue() {
     let _db = setup(application);
 
     // Accessing `.message()` before `.deliver_later()` fails with ALREADY_PROCESSED_MESSAGE.
-    let delivery = InvitationsMailer::with(json!({ "invitee": "lazy@example.com" })).action("invite", vec![json!("Lazy")]);
+    let delivery = InvitationsMailer::with(json!({ "invitee": "lazy@example.com" })).invite(Some("Lazy".into()));
     assert!(delivery.message().unwrap().is_some());
     assert!(delivery.is_processed());
     let err = delivery.deliver_later().unwrap_err();
@@ -270,7 +270,7 @@ fn test_lazy_delivery_and_deliver_later_and_rescue() {
     let params = json!({ "invitee": "later@example.com" });
     let args = vec![json!("QueuedProject")];
     assert_enqueued_email_with::<InvitationsMailer, _>("invite", Some(&params), Some(&args), Some("custom_mailers"), || {
-        InvitationsMailer::with(params.clone()).action("invite", args.clone()).deliver_later().unwrap();
+        InvitationsMailer::with(params.clone()).invite(Some("QueuedProject".into())).deliver_later().unwrap();
     });
 
     // deliver_enqueued_emails_with filters by queue.
@@ -280,8 +280,8 @@ fn test_lazy_delivery_and_deliver_later_and_rescue() {
     assert_eq!(deliveries()[0].to, vec!["later@example.com"]);
 
     // ActionMailer.deliver_all_later batch-enqueues multiple deliveries with wait option.
-    let d1 = InvitationsMailer::with(json!({ "invitee": "b1@example.com" })).action("invite", vec![json!("B1")]);
-    let d2 = InvitationsMailer::with(json!({ "invitee": "b2@example.com" })).action("invite", vec![json!("B2")]);
+    let d1 = InvitationsMailer::with(json!({ "invitee": "b1@example.com" })).invite(Some("B1".into()));
+    let d2 = InvitationsMailer::with(json!({ "invitee": "b2@example.com" })).invite(Some("B2".into()));
     assert_enqueued_emails(2, || {
         let jobs = deliver_all_later(&[d1, d2], DeliveryOptions::new().wait(Duration::from_mins(10))).unwrap();
         assert_eq!(jobs.len(), 2);
@@ -295,7 +295,7 @@ fn test_lazy_delivery_and_deliver_later_and_rescue() {
     // capture_emails captures both deliver_now and deliver_later!
     let captured = capture_emails(|| {
         Mail::inline_body("now").to("now@example.com").subject("Now").deliver_now().unwrap();
-        InvitationsMailer::with(json!({ "invitee": "cap@example.com" })).action("invite", vec![json!("Cap")]).deliver_later().unwrap();
+        InvitationsMailer::with(json!({ "invitee": "cap@example.com" })).invite(Some("Cap".into())).deliver_later().unwrap();
     });
     assert_eq!(captured.len(), 2);
     assert_eq!(captured[0].subject, "Now");
@@ -303,7 +303,7 @@ fn test_lazy_delivery_and_deliver_later_and_rescue() {
 
     // rescue_from catches recoverable errors inside background MailerDeliveryJob!
     take_log();
-    InvitationsMailer::action("boom", vec![]).deliver_later().unwrap();
+    InvitationsMailer::boom().deliver_later().unwrap();
     assert_eq!(perform_enqueued_jobs(), 1);
     assert!(take_log().iter().any(|l| l.contains("rescue_from:recoverable mailer boom")));
 }
@@ -395,13 +395,17 @@ fn test_custom_and_file_delivery_methods(root: &std::path::Path) {
     Mail::inline_body("custom").to("a@example.com").subject("Recorded").delivery_method("recording").deliver_now().unwrap();
     assert_eq!(*recorded.lock().unwrap(), vec!["Recorded".to_string()]);
 
-    // raise_delivery_errors = false suppresses transport error in deliver_now, but deliver_now_bang still raises!
+    // raise_delivery_errors = false suppresses transport error in deliver_now,
+    // while deliver_now_bang and deliver_later_bang both still raise!
     configure(|c| {
         c.raise_delivery_errors(false);
     });
     Mail::inline_body("err").to("a@example.com").subject("Suppressed").delivery_method("failing").deliver_now().unwrap();
     let err = Mail::inline_body("err").to("a@example.com").subject("Forced").delivery_method("failing").deliver_now_bang().unwrap_err();
     assert!(matches!(err, Error::Mailer(MailError::Delivery(_))), "{err:?}");
+    Mail::inline_body("err").to("a@example.com").subject("ForcedLater").delivery_method("failing").deliver_later_bang().unwrap();
+    let failed = std::panic::catch_unwind(perform_enqueued_jobs);
+    assert!(failed.is_err(), "deliver_later_bang must raise even when raise_delivery_errors is false");
     configure(|c| {
         c.raise_delivery_errors(true);
     });
@@ -434,9 +438,8 @@ fn test_previews_and_downloads_and_helpers() {
 
     let mut t = IntegrationTest::new(application);
     configure(|c| {
-        c.show_previews(true);
+        c.show_previews(true).register_preview_interceptor(Arc::new(TagPreviewInterceptor));
     });
-    register_preview_interceptor(Arc::new(TagPreviewInterceptor));
 
     let p = preview_with_params("invitations_mailer/invite", &Params::from_pairs(&[("project", "Alpha")])).unwrap();
     assert_eq!(p.subject, "[PREVIEW] Preview Alpha");
@@ -464,10 +467,8 @@ fn test_previews_and_downloads_and_helpers() {
     t.assert_response(200);
     assert_eq!(t.body(), "hello attachment");
 
-    unregister_preview_interceptor("tag_preview");
-    reset_preview_interceptors();
     configure(|c| {
-        c.show_previews = None;
+        c.unregister_preview_interceptor("tag_preview").reset_preview_interceptors().clear_show_previews();
     });
 
     // Verify MailerDeliveryJob wire name

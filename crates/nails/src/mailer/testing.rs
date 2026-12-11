@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use crate::DateTime;
 use crate::jobs::Job;
 use crate::mailer::base::{Mailer, MailerDeliveryJob};
-use crate::mailer::delivery::deliveries;
-use crate::mailer::message::{MailDeliveryJob, Message, normalize_part_mime};
+use crate::mailer::delivery::{MailDeliveryJob, deliveries};
+use crate::mailer::message::{Message, normalize_part_mime};
 use crate::testing::{JobFilter, assert_enqueued_jobs_with, pending_job_envelopes, perform_enqueued_jobs_with};
 
 /// Returns a [`JobFilter`] matching both [`MailDeliveryJob`] and [`MailerDeliveryJob`].

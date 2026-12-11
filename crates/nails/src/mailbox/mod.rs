@@ -3,20 +3,23 @@
 //! `SendGrid`, Mailgun, and Mandrill, asynchronous [`RoutingJob`], automatic
 //! [`IncinerationJob`], a development Conductor UI, and [`testing`] helpers.
 
-pub mod base;
-pub mod conductor;
-pub mod inbound_email;
-pub mod ingresses;
-pub mod relayer;
-pub mod router;
+mod base;
+mod conductor;
+mod inbound_email;
+mod ingresses;
+mod relayer;
+mod router;
 pub mod testing;
 
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use crate::controller::{Request, Response};
 use crate::error::Result;
+use crate::params::Params;
 
 pub use base::{BounceMessage, Mailbox, MailboxCtx, MailboxError, MailboxNext, receive};
+pub use conductor::InboundMailBuilder;
 pub use inbound_email::{DatabaseRawEmailStore, InboundEmail, InboundEmailStatus, Incineration, IncinerationJob, RawEmailStore, RoutingJob, raw_email_store};
 pub use ingresses::Ingress;
 pub use relayer::{Relayer, RelayerResult, run_ingress_command};
@@ -78,44 +81,24 @@ struct MailboxState {
 }
 
 static STATE: RwLock<Option<MailboxState>> = RwLock::new(None);
-// Leaked queue names so `Job::queue(&self) -> &str` can return configured queue names.
-static ROUTING_QUEUE: RwLock<&'static str> = RwLock::new(DEFAULT_ROUTING_QUEUE);
-static INCINERATION_QUEUE: RwLock<&'static str> = RwLock::new(DEFAULT_INCINERATION_QUEUE);
-
-fn leak_queue_name(name: &str, default: &'static str) -> &'static str {
-    if name == default { default } else { Box::leak(name.to_string().into_boxed_str()) }
-}
-
-pub(crate) fn routing_queue_name() -> &'static str {
-    *ROUTING_QUEUE.read().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-pub(crate) fn incineration_queue_name() -> &'static str {
-    *INCINERATION_QUEUE.read().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
 
 /// Returns a snapshot of the active [`MailboxConfig`].
 pub fn config() -> MailboxConfig {
     STATE.read().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().map_or_else(MailboxConfig::default, |s| s.config.clone())
 }
 
-/// Mutates the active Action Mailbox configuration and routes in place.
+/// Mutates the active Action Mailbox configuration and routes atomically.
 pub fn configure(f: impl FnOnce(&mut ActionMailbox)) {
     let mut guard = STATE.write().unwrap_or_else(std::sync::PoisonError::into_inner);
     let state = guard.get_or_insert_with(MailboxState::default);
     let mut builder = ActionMailbox { config: state.config.clone(), router: state.router.clone() };
     f(&mut builder);
-    *ROUTING_QUEUE.write().unwrap_or_else(std::sync::PoisonError::into_inner) = leak_queue_name(&builder.config.queues.routing, DEFAULT_ROUTING_QUEUE);
-    *INCINERATION_QUEUE.write().unwrap_or_else(std::sync::PoisonError::into_inner) =
-        leak_queue_name(&builder.config.queues.incineration, DEFAULT_INCINERATION_QUEUE);
     state.config = builder.config;
     state.router = builder.router;
 }
 
 /// Resets global Action Mailbox configuration and routes to defaults.
 pub fn reset_config() {
-    *ROUTING_QUEUE.write().unwrap_or_else(std::sync::PoisonError::into_inner) = DEFAULT_ROUTING_QUEUE;
-    *INCINERATION_QUEUE.write().unwrap_or_else(std::sync::PoisonError::into_inner) = DEFAULT_INCINERATION_QUEUE;
     *STATE.write().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
@@ -191,6 +174,11 @@ impl ActionMailbox {
         self
     }
 
+    pub fn clear_ingress_password(&mut self) -> &mut Self {
+        self.config.ingress_password = None;
+        self
+    }
+
     pub fn mailgun_signing_key(&mut self, key: impl Into<String>) -> &mut Self {
         self.config.mailgun_signing_key = Some(key.into());
         self
@@ -232,9 +220,6 @@ impl ActionMailbox {
     }
 
     pub(crate) fn install(self, enabled: bool) {
-        *ROUTING_QUEUE.write().unwrap_or_else(std::sync::PoisonError::into_inner) = leak_queue_name(&self.config.queues.routing, DEFAULT_ROUTING_QUEUE);
-        *INCINERATION_QUEUE.write().unwrap_or_else(std::sync::PoisonError::into_inner) =
-            leak_queue_name(&self.config.queues.incineration, DEFAULT_INCINERATION_QUEUE);
         *STATE.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(MailboxState { config: self.config, router: self.router, enabled });
     }
 }
@@ -246,4 +231,15 @@ pub(crate) fn prepare_schema() -> Result<()> {
         InboundEmail::ensure_table()?;
     }
     Ok(())
+}
+
+/// Handles Action Mailbox ingress webhooks (`/rails/action_mailbox/*` and `/nails/action_mailbox/*`).
+/// Runs before generic JSON parameter parsing so malformed provider payloads receive `422`.
+pub(crate) fn handle_ingress_request(request: &Request, body: &[u8]) -> Option<Response> {
+    ingresses::handle_ingress(request, body)
+}
+
+/// Handles the development Conductor UI (`/rails/conductor/action_mailbox/*` and `/nails/conductor/action_mailbox/*`).
+pub(crate) fn handle_conductor_request(env: &str, request: &Request, params: &Params, body: &[u8]) -> Option<Response> {
+    conductor::handle_conductor(env, request, params, body)
 }

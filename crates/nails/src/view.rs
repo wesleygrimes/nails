@@ -34,6 +34,18 @@ pub fn h(s: &str) -> String {
     out
 }
 
+/// Shared development-tool HTML page shell (used by mailer previews, dev inbox, and Action Mailbox Conductor).
+pub(crate) fn dev_page(status: u16, title: &str, body: String) -> crate::controller::Response {
+    let style = "body{font-family:system-ui,sans-serif;margin:0;color:#261b23}header{background:#c52f24;color:#fff;padding:1rem 2rem}h1{margin:0;font-size:1.4rem}main{padding:1rem 2rem}table{border-collapse:collapse;width:100%;margin-top:1rem}td,th{padding:.4rem .6rem;border-bottom:1px solid #eee;text-align:left}a{color:#c52f24}iframe{width:100%;height:60vh;border:1px solid #ddd}pre{background:#f6f6f6;padding:1rem;white-space:pre-wrap}dl{display:grid;grid-template-columns:max-content 1fr;gap:.2rem 1rem}dt{font-weight:600}label{font-weight:600;display:block;margin-top:.6rem}input[type=text],textarea{width:min(40rem,100%);padding:.4rem;font-family:inherit}button,input[type=submit]{margin-top:.8rem;padding:.4rem .9rem;cursor:pointer}ul.actions{display:flex;gap:.5rem;list-style:none;padding:0}";
+    crate::controller::Response::html(
+        status,
+        format!(
+            "<!DOCTYPE html><html><head><title>{0}</title><style>{style}</style></head><body><header><h1>{0}</h1></header><main>{body}</main></body></html>",
+            h(title)
+        ),
+    )
+}
+
 /// Escapes a template value unless it is already marked safe.
 fn h_value(v: &Value) -> String {
     if v.is_safe() { v.to_string() } else { h(&v.to_string()) }

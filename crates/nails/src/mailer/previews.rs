@@ -13,7 +13,7 @@ use crate::mailer::base::MessageDelivery;
 use crate::mailer::delivery;
 use crate::mailer::message::Message;
 use crate::params::Params;
-use crate::view::h;
+use crate::view::{dev_page, h};
 
 /// `ActionMailer::Previews`: transforms a rendered message before it is previewed.
 pub trait PreviewInterceptor: Send + Sync {
@@ -58,42 +58,6 @@ impl PreviewInterceptor for InlinePreviewInterceptor {
     }
 }
 
-static PREVIEW_INTERCEPTORS: RwLock<Option<Vec<Arc<dyn PreviewInterceptor>>>> = RwLock::new(None);
-
-fn with_preview_interceptors<R>(f: impl FnOnce(&mut Vec<Arc<dyn PreviewInterceptor>>) -> R) -> R {
-    let mut guard = PREVIEW_INTERCEPTORS.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let list = guard.get_or_insert_with(|| vec![Arc::new(InlinePreviewInterceptor)]);
-    f(list)
-}
-
-/// `ActionMailer::Base.register_preview_interceptor`.
-pub fn register_preview_interceptor(interceptor: Arc<dyn PreviewInterceptor>) {
-    with_preview_interceptors(|list| {
-        if !list.iter().any(|i| i.name() == interceptor.name()) {
-            list.push(interceptor);
-        }
-    });
-}
-
-/// `ActionMailer::Base.unregister_preview_interceptor`.
-pub fn unregister_preview_interceptor(name: &str) {
-    with_preview_interceptors(|list| list.retain(|i| i.name() != name));
-}
-
-/// Resets preview interceptors back to the default (`[InlinePreviewInterceptor]`).
-pub fn reset_preview_interceptors() {
-    let mut guard = PREVIEW_INTERCEPTORS.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-    *guard = Some(vec![Arc::new(InlinePreviewInterceptor)]);
-}
-
-fn inform_preview_interceptors(message: &mut Message) -> Result<()> {
-    let interceptors = with_preview_interceptors(|list| list.clone());
-    for interceptor in interceptors {
-        interceptor.previewing_email(message)?;
-    }
-    Ok(())
-}
-
 type PreviewFn = Arc<dyn Fn(&Params) -> Result<Message> + Send + Sync>;
 
 /// `ActionMailer::Preview`s, registered with `Application::mailer_previews`:
@@ -136,14 +100,8 @@ pub(crate) fn install_previews(previews: MailerPreviews) {
     *guard = Some(previews);
 }
 
-/// Renders a registered preview without delivering it, running all registered
-/// preview interceptors (including [`InlinePreviewInterceptor`]).
-pub fn preview(name: &str) -> Result<Message> {
-    preview_with_params(name, &Params::new())
-}
-
-/// Renders a registered preview with query [`Params`], running all preview interceptors.
-pub fn preview_with_params(name: &str, params: &Params) -> Result<Message> {
+/// Renders a registered preview with query [`Params`], running `interceptors`.
+pub(crate) fn preview_with_interceptors(name: &str, params: &Params, interceptors: &[Arc<dyn PreviewInterceptor>]) -> Result<Message> {
     let func = PREVIEWS
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -151,19 +109,10 @@ pub fn preview_with_params(name: &str, params: &Params) -> Result<Message> {
         .and_then(|p| p.0.iter().find(|(n, _)| n == name).map(|(_, f)| f.clone()))
         .ok_or_else(|| Error::Other(format!("No mailer preview named {name}")))?;
     let mut msg = func(params)?;
-    inform_preview_interceptors(&mut msg)?;
+    for interceptor in interceptors {
+        interceptor.previewing_email(&mut msg)?;
+    }
     Ok(msg)
-}
-
-pub(crate) fn dev_page(status: u16, title: &str, body: String) -> Response {
-    let style = "body{font-family:system-ui,sans-serif;margin:0;color:#261b23}header{background:#c52f24;color:#fff;padding:1rem 2rem}h1{margin:0;font-size:1.4rem}main{padding:1rem 2rem}table{border-collapse:collapse;width:100%;margin-top:1rem}td,th{padding:.4rem .6rem;border-bottom:1px solid #eee;text-align:left}a{color:#c52f24}iframe{width:100%;height:60vh;border:1px solid #ddd}pre{background:#f6f6f6;padding:1rem;white-space:pre-wrap}dl{display:grid;grid-template-columns:max-content 1fr;gap:.2rem 1rem}dt{font-weight:600}label{font-weight:600;display:block;margin-top:.6rem}input[type=text],textarea{width:min(40rem,100%);padding:.4rem;font-family:inherit}button,input[type=submit]{margin-top:.8rem;padding:.4rem .9rem;cursor:pointer}ul.actions{display:flex;gap:.5rem;list-style:none;padding:0}";
-    Response::html(
-        status,
-        format!(
-            "<!DOCTYPE html><html><head><title>{0}</title><style>{style}</style></head><body><header><h1>{0}</h1></header><main>{body}</main></body></html>",
-            h(title)
-        ),
-    )
 }
 
 fn page(status: u16, title: &str, body: String) -> Response {
@@ -219,8 +168,8 @@ fn show(back: &str, download_prefix: Option<&str>, m: &Message) -> String {
 /// - `/<prefix>/mailers/<mailer>`: lists one mailer's previews
 /// - `/<prefix>/mailers/<mailer>/<action>`: renders one preview (`?part=text/html|text/plain`)
 /// - `/<prefix>/mailers/download/<mailer>/<action>`: downloads raw `.eml` (or `?filename=...` attachment)
-pub(crate) fn previews_page(path: &str, params: &Params) -> Option<Response> {
-    if !delivery::config().resolved_show_previews() {
+pub(crate) fn previews_page(path: &str, params: &Params, interceptors: &[Arc<dyn PreviewInterceptor>]) -> Option<Response> {
+    if !delivery::delivery_config().resolved_show_previews() {
         return None;
     }
     let (prefix, rest) = if let Some(r) = path.strip_prefix("/nails/mailers") {
@@ -236,7 +185,7 @@ pub(crate) fn previews_page(path: &str, params: &Params) -> Option<Response> {
 
     // `/rails/mailers/download/*path`
     if let Some(dl_name) = name.strip_prefix("download/") {
-        return Some(match preview_with_params(dl_name, params) {
+        return Some(match preview_with_interceptors(dl_name, params, interceptors) {
             Ok(m) => {
                 if let Some(filename) = params.get("filename")
                     && let Some(att) = m.attachments.iter().find(|a| a.filename == filename)
@@ -279,7 +228,7 @@ pub(crate) fn previews_page(path: &str, params: &Params) -> Option<Response> {
     }
     let back = format!("<a href=\"{prefix}\">&larr; Previews</a>");
     let dl = format!("{prefix}/download/{name}");
-    Some(match preview_with_params(name, params) {
+    Some(match preview_with_interceptors(name, params, interceptors) {
         Ok(m) => {
             if let Some(part) = params.get("part")
                 && let Some(content) = m.part_body(part)

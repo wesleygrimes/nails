@@ -114,6 +114,12 @@ impl<'a> MailboxCtx<'a> {
     /// `ActionMailbox::Base#bounce_with(message)`: marks the inbound email `:bounced`
     /// and enqueues `message` via `deliver_later`.
     pub fn bounce_with(&mut self, message: impl BounceMessage) -> Result<EnqueuedJob> {
+        if self.finished_processing() {
+            return Err(Error::Mailbox(MailboxError::Other(format!(
+                "Inbound email {} already finished processing ({})",
+                self.inbound_email.id, self.inbound_email.status
+            ))));
+        }
         self.inbound_email.bounced_bang()?;
         message.bounce_deliver_later()
     }
@@ -121,6 +127,12 @@ impl<'a> MailboxCtx<'a> {
     /// `ActionMailbox::Base#bounce_now_with(message)`: marks the inbound email `:bounced`
     /// and sends `message` immediately via `deliver_now`.
     pub fn bounce_now_with(&mut self, message: impl BounceMessage) -> Result<Option<Message>> {
+        if self.finished_processing() {
+            return Err(Error::Mailbox(MailboxError::Other(format!(
+                "Inbound email {} already finished processing ({})",
+                self.inbound_email.id, self.inbound_email.status
+            ))));
+        }
         self.inbound_email.bounced_bang()?;
         message.bounce_deliver_now()
     }

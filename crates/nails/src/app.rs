@@ -939,6 +939,11 @@ fn process(app: Arc<AppState>, mut request: Request, body: Vec<u8>) -> Response 
         jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S %z")
     ));
 
+    if let Some(resp) = crate::mailbox::handle_ingress_request(&request, &body) {
+        crate::log(format!("Completed {} {} in {}ms", resp.status, status_text(resp.status), started.elapsed().as_millis()));
+        return resp;
+    }
+
     let mut params = Params::new();
     params.parse_urlencoded(request.query_string.as_bytes());
     let content_type = request.header("content-type").unwrap_or("").to_string();
@@ -970,24 +975,12 @@ fn process(app: Arc<AppState>, mut request: Request, body: Vec<u8>) -> Response 
         verb = m.to_uppercase();
     }
 
-    if let Some(resp) = crate::mailbox::ingresses::handle_ingress(&request, &body) {
+    if let Some(resp) = crate::mailbox::handle_conductor_request(&app.env, &request, &params, &body) {
         crate::log(format!("Completed {} {} in {}ms", resp.status, status_text(resp.status), started.elapsed().as_millis()));
         return resp;
     }
 
-    if let Some(resp) = crate::mailbox::conductor::handle_conductor(&app.env, &request, &params, &body) {
-        crate::log(format!("Completed {} {} in {}ms", resp.status, status_text(resp.status), started.elapsed().as_millis()));
-        return resp;
-    }
-
-    if app.env == "development"
-        && let Some(resp) = crate::mailer::inbox(&app.root, &request.path)
-    {
-        crate::log(format!("Completed {} {} in {}ms", resp.status, status_text(resp.status), started.elapsed().as_millis()));
-        return resp;
-    }
-
-    if let Some(resp) = crate::mailer::previews_page(&request.path, &params) {
+    if let Some(resp) = crate::mailer::handle_request(&app.env, &app.root, &request.path, &params) {
         crate::log(format!("Completed {} {} in {}ms", resp.status, status_text(resp.status), started.elapsed().as_millis()));
         return resp;
     }

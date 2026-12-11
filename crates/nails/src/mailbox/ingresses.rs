@@ -14,12 +14,49 @@ use sha2::Sha256;
 
 use crate::controller::{Request, Response};
 use crate::error::{Error, Result};
-use crate::mailer::rfc5322::parse_multipart_form;
 use crate::session::constant_time_eq;
 
 use super::base::MailboxError;
 use super::config;
 use super::inbound_email::InboundEmail;
+
+/// A parsed `multipart/form-data` field (shared by ingresses and the dev conductor).
+#[derive(Clone, Debug)]
+pub(crate) struct MultipartField {
+    pub name: String,
+    pub filename: Option<String>,
+    pub content_type: Option<String>,
+    pub body: Vec<u8>,
+}
+
+/// Parses an HTTP `multipart/form-data` body by delegating to `mail_parser`.
+pub(crate) fn parse_multipart_form(content_type: &str, body: &[u8]) -> Vec<MultipartField> {
+    use mail_parser::{MessageParser, MimeHeaders};
+
+    let mut synthetic = Vec::with_capacity(content_type.len() + body.len() + 20);
+    synthetic.extend_from_slice(b"Content-Type: ");
+    synthetic.extend_from_slice(content_type.as_bytes());
+    synthetic.extend_from_slice(b"\r\n\r\n");
+    synthetic.extend_from_slice(body);
+
+    let Some(msg) = MessageParser::default().parse(&synthetic) else {
+        return Vec::new();
+    };
+    msg.parts
+        .iter()
+        .skip(1)
+        .filter_map(|part| {
+            let disp = part.content_disposition()?;
+            let name = disp.attribute("name")?.to_string();
+            let filename = disp.attribute("filename").map(str::to_string);
+            let ct = part.content_type().map(|c| match c.subtype() {
+                Some(sub) => format!("{}/{sub}", c.ctype()).to_ascii_lowercase(),
+                None => c.ctype().to_ascii_lowercase(),
+            });
+            Some(MultipartField { name, filename, content_type: ct, body: part.contents().to_vec() })
+        })
+        .collect()
+}
 
 /// Configured inbound email ingress (`config.action_mailbox.ingress`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,20 +95,29 @@ impl Ingress {
 /// `/rails/action_mailbox/*` or `/nails/action_mailbox/*` route.
 pub(crate) fn handle_ingress(request: &Request, body: &[u8]) -> Option<Response> {
     let sub = request.path.strip_prefix("/rails/action_mailbox").or_else(|| request.path.strip_prefix("/nails/action_mailbox"))?;
-    let (ingress, resp) = match (request.method.as_str(), sub) {
-        ("POST", "/relay/inbound_emails") => (Ingress::Relay, handle_relay(request, body)),
-        ("POST", "/postmark/inbound_emails") => (Ingress::Postmark, handle_postmark(request, body)),
-        ("POST", "/sendgrid/inbound_emails") => (Ingress::Sendgrid, handle_sendgrid(request, body)),
-        ("POST", "/mailgun/inbound_emails/mime") => (Ingress::Mailgun, handle_mailgun(request, body)),
-        ("GET" | "HEAD", "/mandrill/inbound_emails") => (Ingress::Mandrill, Ok(head(200))),
-        ("POST", "/mandrill/inbound_emails") => (Ingress::Mandrill, handle_mandrill(request, body)),
+    let ingress = match (request.method.as_str(), sub) {
+        ("POST", "/relay/inbound_emails") => Ingress::Relay,
+        ("POST", "/postmark/inbound_emails") => Ingress::Postmark,
+        ("POST", "/sendgrid/inbound_emails") => Ingress::Sendgrid,
+        ("POST", "/mailgun/inbound_emails/mime") => Ingress::Mailgun,
+        ("GET" | "HEAD" | "POST", "/mandrill/inbound_emails") => Ingress::Mandrill,
         _ => return None,
     };
 
+    // `before_action :ensure_configured` must run BEFORE any ingress handler executes.
     let configured = config().ingress.or_else(|| std::env::var("NAILS_ACTION_MAILBOX_INGRESS").ok().and_then(|v| Ingress::parse(&v)));
     if configured != Some(ingress) {
         return Some(head(404));
     }
+
+    let resp = match (ingress, request.method.as_str()) {
+        (Ingress::Relay, _) => handle_relay(request, body),
+        (Ingress::Postmark, _) => handle_postmark(request, body),
+        (Ingress::Sendgrid, _) => handle_sendgrid(request, body),
+        (Ingress::Mailgun, _) => handle_mailgun(request, body),
+        (Ingress::Mandrill, "GET" | "HEAD") => Ok(head(200)),
+        (Ingress::Mandrill, _) => handle_mandrill(request, body),
+    };
 
     Some(match resp {
         Ok(response) => response,

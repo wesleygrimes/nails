@@ -6,11 +6,123 @@
 use crate::controller::{Request, Response};
 use crate::error::Result;
 use crate::mailbox::inbound_email::InboundEmail;
-use crate::mailer::previews::dev_page;
-use crate::mailer::rfc5322::parse_multipart_form;
-use crate::mailer::{Attachment, InboundMailBuilder};
+use crate::mailbox::ingresses::parse_multipart_form;
+use crate::mailer::{Attachment, Message};
 use crate::params::Params;
-use crate::view::h;
+use crate::view::{dev_page, h};
+
+/// Thin RFC 5322 builder backed by [`Message`] (used by the development Conductor
+/// and Action Mailbox test helpers).
+#[derive(Clone, Debug, Default)]
+pub struct InboundMailBuilder {
+    msg: Message,
+}
+
+impl InboundMailBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from(mut self, addr: impl Into<String>) -> Self {
+        let s = addr.into();
+        if !s.trim().is_empty() {
+            self.msg.from = s;
+        }
+        self
+    }
+
+    pub fn to(mut self, addr: impl Into<String>) -> Self {
+        let s = addr.into();
+        if !s.trim().is_empty() {
+            self.msg.to.push(s);
+        }
+        self
+    }
+
+    pub fn cc(mut self, addr: impl Into<String>) -> Self {
+        let s = addr.into();
+        if !s.trim().is_empty() {
+            self.msg.cc.push(s);
+        }
+        self
+    }
+
+    pub fn bcc(mut self, addr: impl Into<String>) -> Self {
+        let s = addr.into();
+        if !s.trim().is_empty() {
+            self.msg.bcc.push(s);
+        }
+        self
+    }
+
+    pub fn reply_to(mut self, addr: impl Into<String>) -> Self {
+        self.msg.reply_to = Some(addr.into());
+        self
+    }
+
+    pub fn x_original_to(mut self, addr: impl Into<String>) -> Self {
+        let s = addr.into();
+        if !s.trim().is_empty() {
+            self.msg.headers.push(("X-Original-To".into(), s));
+        }
+        self
+    }
+
+    pub fn in_reply_to(mut self, id: impl Into<String>) -> Self {
+        let s = id.into();
+        if !s.trim().is_empty() {
+            self.msg.headers.push(("In-Reply-To".into(), s));
+        }
+        self
+    }
+
+    pub fn subject(mut self, subject: impl Into<String>) -> Self {
+        self.msg.subject = subject.into();
+        self
+    }
+
+    pub fn body(mut self, body: impl Into<String>) -> Self {
+        self.msg.text = Some(body.into());
+        self
+    }
+
+    pub fn html_body(mut self, html: impl Into<String>) -> Self {
+        self.msg.html = Some(html.into());
+        self
+    }
+
+    pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.msg.headers.push((name.into(), value.into()));
+        self
+    }
+
+    pub fn attach(mut self, filename: impl Into<String>, body: impl Into<Vec<u8>>) -> Self {
+        self.msg.attachments.push(Attachment::new(filename, body, false));
+        self
+    }
+
+    pub fn attach_inline(mut self, filename: impl Into<String>, body: impl Into<Vec<u8>>) -> Self {
+        self.msg.attachments.push(Attachment::new(filename, body, true));
+        self
+    }
+
+    pub fn attach_with(mut self, attachment: Attachment) -> Self {
+        self.msg.attachments.push(attachment);
+        self
+    }
+
+    /// Renders this builder to raw RFC 5322 bytes with `Bcc` preserved in headers.
+    pub fn to_rfc822(&self) -> Result<Vec<u8>> {
+        let now = jiff::tz::Offset::UTC.to_timestamp(crate::now()).expect("UTC civil time");
+        let mut msg = self.msg.clone();
+        msg.id = crate::mailer::message_id(now.as_microsecond(), "example.com");
+        msg.date = jiff::fmt::rfc2822::to_string(&now.to_zoned_datetime(jiff::tz::TimeZone::UTC)).expect("RFC 2822 date");
+        if msg.text.is_none() && msg.html.is_none() {
+            msg.text = Some(String::new());
+        }
+        msg.to_rfc822(true)
+    }
+}
 
 /// Handles any `/rails/conductor/action_mailbox/*` or `/nails/conductor/action_mailbox/*` request.
 pub(crate) fn handle_conductor(env: &str, request: &Request, params: &Params, body: &[u8]) -> Option<Response> {
@@ -125,7 +237,7 @@ fn create(prefix: &str, request: &Request, params: &Params, body: &[u8]) -> Resu
                     if let Some(fct) = field.content_type {
                         att = att.with_content_type(fct);
                     }
-                    builder.attachments.push(att);
+                    builder = builder.attach_with(att);
                 }
                 continue;
             }

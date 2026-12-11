@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use crate::error::{Error, Result};
 use crate::mailbox::base::{Mailbox, receive};
+use crate::mailbox::conductor::InboundMailBuilder;
 use crate::mailbox::inbound_email::{InboundEmail, InboundEmailStatus};
-use crate::mailer::InboundMailBuilder;
 
 /// `create_inbound_email_from_source(source, status: :processing)`:
 /// persists an [`InboundEmail`] with default `:processing` status (so `RoutingJob`
