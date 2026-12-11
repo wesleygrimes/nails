@@ -226,6 +226,8 @@ pub(crate) fn filter_json(value: &mut serde_json::Value) {
 pub trait FromParam: Sized {
     /// The validation error when a value doesn't cast.
     const INVALID: &'static str = "is invalid";
+    /// The `errors.messages.<key>` I18n error key when a value doesn't cast.
+    const INVALID_KEY: &'static str = "invalid";
 
     fn from_param(value: &str) -> Option<Self>;
 }
@@ -240,6 +242,7 @@ macro_rules! from_param_parse {
     ($($t:ty),*) => {$(
         impl FromParam for $t {
             const INVALID: &'static str = "is not a number";
+            const INVALID_KEY: &'static str = "not_a_number";
 
             fn from_param(value: &str) -> Option<Self> { value.trim().parse().ok() }
         }
@@ -271,6 +274,7 @@ impl FromParam for Date {
 
 impl<T: FromParam> FromParam for Option<T> {
     const INVALID: &'static str = T::INVALID;
+    const INVALID_KEY: &'static str = T::INVALID_KEY;
 
     fn from_param(value: &str) -> Option<Self> {
         if value.trim().is_empty() { Some(None) } else { T::from_param(value).map(Some) }

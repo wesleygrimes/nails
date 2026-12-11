@@ -140,13 +140,24 @@ pub struct Application {
     seeds: Option<fn() -> crate::Result<()>>,
     jobs: Option<fn(&mut Jobs)>,
     cable: Option<fn(&mut Cable)>,
+    i18n: Option<fn(&mut crate::i18n::I18n)>,
     mailer_previews: Option<fn(&mut crate::mailer::MailerPreviews)>,
     api_only: bool,
 }
 
 impl Application {
     pub fn new(name: &str) -> Self {
-        Self { name: name.to_string(), routes: Routes::new(), migrations: vec![], seeds: None, jobs: None, cable: None, mailer_previews: None, api_only: false }
+        Self {
+            name: name.to_string(),
+            routes: Routes::new(),
+            migrations: vec![],
+            seeds: None,
+            jobs: None,
+            cable: None,
+            i18n: None,
+            mailer_previews: None,
+            api_only: false,
+        }
     }
 
     /// `Rails.application.routes.draw do ... end`
@@ -184,6 +195,12 @@ impl Application {
         self
     }
 
+    /// `config.i18n`: default locale, available locales, fallbacks, and load paths.
+    pub fn i18n(mut self, configure: fn(&mut crate::i18n::I18n)) -> Self {
+        self.i18n = Some(configure);
+        self
+    }
+
     /// `test/mailers/previews`: browsable at `/nails/mailers` in development.
     pub fn mailer_previews(mut self, register: fn(&mut crate::mailer::MailerPreviews)) -> Self {
         self.mailer_previews = Some(register);
@@ -191,6 +208,14 @@ impl Application {
     }
 
     fn install_registries(&self, root: &Path, env: &str, for_test: bool) {
+        let mut i18n = crate::i18n::I18n::default();
+        if let Some(configure) = self.i18n {
+            configure(&mut i18n);
+        }
+        if let Err(e) = crate::i18n::install(i18n, root, env) {
+            crate::log(format!("configuring I18n failed: {e}"));
+        }
+
         let mut jobs = Jobs::default();
         if let Some(register) = self.jobs {
             register(&mut jobs);
@@ -752,6 +777,8 @@ fn redirect_to_https(app: &AppState, request: &Request) -> Response {
 }
 
 fn process(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
+    crate::i18n::reload_if_stale();
+    let _locale_guard = crate::i18n::reset_guard();
     let started = Instant::now();
     crate::log(format!(
         "\nStarted {} \"{}{}\" for {} at {}",
@@ -866,6 +893,7 @@ fn process(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
         log_lines: vec![],
         current: HashMap::new(),
         validators: vec![],
+        default_url_options: BTreeMap::new(),
     };
 
     // protect_from_forgery with: :exception

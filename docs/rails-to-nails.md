@@ -23,7 +23,7 @@ there, not every option. Each gap links the one issue that tracks it.
 | Action Text | missing | [#171](https://github.com/wesleygrimes/nails/issues/171) |
 | Action Mailbox | missing | [#172](https://github.com/wesleygrimes/nails/issues/172) |
 | Caching and Solid Cache | missing | [#169](https://github.com/wesleygrimes/nails/issues/169) |
-| I18n | missing | [#170](https://github.com/wesleygrimes/nails/issues/170) |
+| I18n | done | |
 | Hotwire | partial | Stimulus ([#173](https://github.com/wesleygrimes/nails/issues/173)) |
 | Kamal | missing | [#12](https://github.com/wesleygrimes/nails/issues/12) |
 
@@ -177,6 +177,22 @@ When a gap closes, update its row in the same pull request.
 | `config/cable.yml` (`solid_cable`, `postgresql`, `redis`, `async`, `inline`, `test`) | Same `config/cable.yml` via `nails-cable` (`nails_cable::install(cable)` or `nails new --cable=solid_cable\|postgresql\|redis`): Solid Cable (SQLite/Postgres, batched writes, polling listener, autotrimming, optional AES-256-GCM encryption), native PostgreSQL `LISTEN`/`NOTIFY` (`features = ["postgres"]`, 8 KB `NOTIFY` payload limit), and Redis pub/sub (`features = ["redis"]`, TLS + Sentinel) |
 | `ActionCable::Connection::TestCase`, `ActionCable::Channel::TestCase` | `ConnectionTest<Conn>`, `ChannelTest<Ch>` (`stub_connection`, `subscribe`, `perform`, `advance_time`, `transmissions`, `assert_has_stream_for`) |
 | `assert_broadcasts`, `assert_no_broadcasts`, `assert_broadcast_on`, `capture_broadcasts` | same names in `nails::testing` (accepting `&str` or `String`), plus `ChatChannel::assert_broadcasts(&room, 1, \|\| ...)` via `ChannelTestAssertions` |
+
+## I18n
+
+| Rails | Nails |
+|---|---|
+| `config/locales/*.yml` | Same YAML files, auto-loaded at boot and reloaded on edit in development |
+| `config.i18n.default_locale`, `available_locales`, `fallbacks`, `raise_on_missing_translations` | `Application::new(...).i18n(\|c\| { c.default_locale("en").available_locales(["en", "es"]).fallbacks(Fallbacks::DefaultLocale); })` |
+| `I18n.t("key")`, `I18n.t!("key")`, `I18n.t("k", count: 2, name: "Ada")` | `nails::i18n::t("key")`, `nails::i18n::t_bang("key")?`, `nails::i18n::translate("k").count(2).var("name", "Ada").resolve()` |
+| `I18n.l(time, format: :short)` | `nails::i18n::l(&time)`, `nails::i18n::localize(&time).format("short").resolve()` |
+| `I18n.with_locale(:es) { ... }` | `nails::i18n::with_locale("es", \|\| ...)?` (thread-local locale is reset automatically after every HTTP request, job and test) |
+| `t(".success")` in controller, `default_url_options` | `c.t(".success")` (`<controller>.<action>.<key>` → `<controller>.<key>`), `c.set_locale("es")?`, `Controller::default_url_options` |
+| `<%= t(".title") %>`, `<%= t("welcome_html", name:) %>`, `<%= l(date) %>` | `{{ t(".title") }}`, `{{ t("welcome_html", name=...) }}`, `{{ l(date) }}`, `{{ relative_time_in_words(dt) }}` |
+| `index.es.html.erb` localized templates | `index.es.html.jinja` (checked across fallback locales before `index.html.jinja`; works for pages, layouts, partials and mailers) |
+| `User.model_name.human`, `User.human_attribute_name(:login)` | `User::human_model_name()`, `User::human_attribute_name("login")`, plus 5-level `activerecord.errors.*` validation cascade and `errors.format` |
+| `default_i18n_subject(user:)` in Action Mailer | `Mail::default_i18n_subject(&[("user", &name)])` (automatic `<mailer>.<action>.subject` lookup when no subject is set) |
+| `ActiveJob` locale preservation | `JobEnvelope::locale` captured on enqueue, restored via `with_locale` during `perform` (persisted by `nails-queue`) |
 
 ## Testing
 

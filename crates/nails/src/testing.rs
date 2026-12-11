@@ -71,6 +71,7 @@ impl Drop for TestTransaction {
                 let _ = testable.clear_for_test();
             }
             crate::mailer::clear_deliveries();
+            crate::i18n::clear_thread_locale();
             PERFORMED_LOG.with(|log| log.borrow_mut().clear());
         }
     }
@@ -693,6 +694,18 @@ impl IntegrationTest {
     }
 
     fn request(&mut self, method: &str, path: &str, body: Vec<u8>, content_type: Option<&str>, accept: Option<&str>) -> &Response {
+        self.request_with_headers(method, path, body, content_type, accept, &[])
+    }
+
+    fn request_with_headers(
+        &mut self,
+        method: &str,
+        path: &str,
+        body: Vec<u8>,
+        content_type: Option<&str>,
+        accept: Option<&str>,
+        extra: &[(&str, &str)],
+    ) -> &Response {
         let (path, query) = path.split_once('?').map(|(p, q)| (p.to_string(), q.to_string())).unwrap_or((path.to_string(), String::new()));
         let mut headers = vec![("host".to_string(), "www.example.com".to_string())];
         if let Some(ct) = content_type {
@@ -700,6 +713,9 @@ impl IntegrationTest {
         }
         if let Some(a) = accept {
             headers.push(("accept".into(), a.into()));
+        }
+        for (k, v) in extra {
+            headers.push((k.to_ascii_lowercase(), (*v).to_string()));
         }
         if !self.cookies.is_empty() {
             headers.push(("cookie".into(), self.cookie_header()));
@@ -755,6 +771,11 @@ impl IntegrationTest {
 
     pub fn get(&mut self, path: &str) -> &Response {
         self.request("GET", path, vec![], None, None)
+    }
+
+    /// `get path, headers: { "Accept-Language" => "es" }`
+    pub fn get_with_headers(&mut self, path: &str, headers: &[(&str, &str)]) -> &Response {
+        self.request_with_headers("GET", path, vec![], None, None, headers)
     }
 
     /// `post posts_url, params: { post: { title: "x" } }` is

@@ -45,6 +45,8 @@ pub enum Error {
     Job(crate::jobs::JobError),
     /// Action Cable failures (`ActionCable::*`).
     Cable(crate::cable::CableError),
+    /// I18n failures (`I18n::*`).
+    I18n(crate::i18n::I18nError),
     /// Typed application or upstream errors for `Controller::rescue_from` and `Job::on_error`.
     Custom {
         type_name: &'static str,
@@ -68,6 +70,7 @@ impl Error {
             Error::Custom { error, .. } => error.downcast_ref::<E>(),
             Error::Job(e) => (e as &dyn std::any::Any).downcast_ref::<E>(),
             Error::Cable(e) => (e as &dyn std::any::Any).downcast_ref::<E>(),
+            Error::I18n(e) => (e as &dyn std::any::Any).downcast_ref::<E>(),
             Error::Template(e) => (e as &dyn std::any::Any).downcast_ref::<E>(),
             _ => None,
         }
@@ -109,6 +112,7 @@ impl Error {
             Error::Template(_) => "ActionView::Template::Error",
             Error::Job(e) => e.class_name(),
             Error::Cable(e) => e.class_name(),
+            Error::I18n(e) => e.class_name(),
             Error::Custom { type_name, .. } => type_name,
             Error::Other(_) => "RuntimeError",
         }
@@ -127,13 +131,20 @@ impl fmt::Display for Error {
             | Error::IrreversibleOrder(m)
             | Error::DeleteRestriction(m)
             | Error::Other(m) => f.write_str(m),
-            Error::RecordInvalid(e) => write!(f, "Validation failed: {}", e.full_messages().join(", ")),
+            Error::RecordInvalid(e) => {
+                let msg = crate::i18n::translate("activerecord.errors.messages.record_invalid")
+                    .var("errors", e.full_messages().join(", "))
+                    .default_text("Validation failed: %{errors}")
+                    .resolve();
+                f.write_str(&msg)
+            }
             Error::InvalidAuthenticityToken => f.write_str("Can't verify CSRF token authenticity."),
             Error::UnsafeRedirect(to) => write!(f, "Unsafe redirect to {to:?}, use redirect_to_external to redirect anyway."),
             Error::RecordNotUnique(e) | Error::InvalidForeignKey(e) | Error::Database(e) => write!(f, "{e}"),
             Error::Template(e) => write!(f, "{e:#}"),
             Error::Job(e) => write!(f, "{e}"),
             Error::Cable(e) => write!(f, "{e}"),
+            Error::I18n(e) => write!(f, "{e}"),
             Error::Custom { error, .. } => write!(f, "{error}"),
         }
     }
@@ -145,6 +156,7 @@ impl std::error::Error for Error {
             Error::Template(e) => Some(e),
             Error::Job(e) => Some(e),
             Error::Cable(e) => Some(e),
+            Error::I18n(e) => Some(e),
             Error::Custom { error, .. } => Some(error.as_ref()),
             _ => None,
         }
@@ -160,6 +172,12 @@ impl From<crate::jobs::JobError> for Error {
 impl From<crate::cable::CableError> for Error {
     fn from(e: crate::cable::CableError) -> Self {
         Error::Cable(e)
+    }
+}
+
+impl From<crate::i18n::I18nError> for Error {
+    fn from(e: crate::i18n::I18nError) -> Self {
+        Error::I18n(e)
     }
 }
 

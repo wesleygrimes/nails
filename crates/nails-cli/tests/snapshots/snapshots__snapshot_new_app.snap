@@ -177,6 +177,28 @@ production:
   <<: *default
   database: storage/production.sqlite3
 
+=== config/locales/en.yml ===
+# Files in the config/locales directory are used for internationalization and
+# are automatically loaded by Nails. If you want to use locales other than
+# English, add the necessary files in this directory.
+#
+# To use the locales, use `nails::i18n::t`:
+#
+#     nails::i18n::t("hello")
+#
+# In views, use the `t` helper:
+#
+#     {{ t("hello") }}
+#
+# To use a different locale, switch it with `nails::i18n::with_locale` or `c.set_locale`:
+#
+#     c.set_locale("es")?;
+#
+# This would use the information in config/locales/es.yml.
+
+en:
+  hello: "Hello world"
+
 === config/master.key ===
 <MASTER_KEY>
 

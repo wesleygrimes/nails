@@ -556,9 +556,25 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks +
         !self.is_new_record()
     }
 
+    /// `Post.model_name.human`: translated singular model name (`activerecord.models.<model>`).
+    fn human_model_name() -> String {
+        crate::i18n::human_model_name(Self::PARAM_KEY, 1)
+    }
+
+    /// `Post.model_name.human(count: n)`.
+    fn human_model_name_count(count: i64) -> String {
+        crate::i18n::human_model_name(Self::PARAM_KEY, count)
+    }
+
+    /// `Post.human_attribute_name("title")`: translated attribute name
+    /// (`activerecord.attributes.<model>.<attr>` -> `attributes.<attr>` -> `humanize`).
+    fn human_attribute_name(attribute: &str) -> String {
+        crate::i18n::human_attribute_name(Some(Self::PARAM_KEY), attribute)
+    }
+
     /// Runs validations and returns the errors (empty when valid).
     fn errors(&self) -> Errors {
-        let mut errors = Errors::default();
+        let mut errors = Errors::for_model(Self::PARAM_KEY);
         self.validate_derived(&mut errors);
         self.validate(&mut errors);
         errors
@@ -1760,13 +1776,13 @@ impl RawAttributes {
             self.0.remove(name);
         } else {
             *attribute = T::default();
-            self.0.insert(name.to_string(), (value.to_string(), T::INVALID));
+            self.0.insert(name.to_string(), (value.to_string(), T::INVALID_KEY));
         }
     }
 
     pub fn validate(&self, errors: &mut Errors) {
-        for (name, (_, message)) in &self.0 {
-            errors.add(name, *message);
+        for (name, (_, key)) in &self.0 {
+            errors.add_key(name, key, &[]);
         }
     }
 
@@ -1821,16 +1837,55 @@ impl PartialEq for Dirty {
 /// and `messages` (a map of attribute -> list of messages).
 #[derive(Clone, Debug, Default)]
 pub struct Errors {
+    model_key: Option<&'static str>,
     entries: Vec<(String, String)>,
 }
 
 impl Errors {
+    /// Creates an error collection scoped to `model_key` (for example `"post"`),
+    /// enabling `activerecord.errors.models.<model>` and `activerecord.attributes.<model>` lookups.
+    pub fn for_model(model_key: &'static str) -> Self {
+        Self { model_key: Some(model_key), entries: Vec::new() }
+    }
+
     /// Adds a message, unless the attribute already has the same one.
     pub fn add(&mut self, attribute: &str, message: impl Into<String>) {
         let entry = (attribute.to_string(), message.into());
         if !self.entries.contains(&entry) {
             self.entries.push(entry);
         }
+    }
+
+    /// `ActiveModel::Errors#generate_message`: resolves `error_type` through
+    /// Rails' 5-level lookup chain:
+    /// 1. `activerecord.errors.models.<model>.attributes.<attr>.<type>`
+    /// 2. `activerecord.errors.models.<model>.<type>`
+    /// 3. `activerecord.errors.messages.<type>`
+    /// 4. `errors.attributes.<attr>.<type>`
+    /// 5. `errors.messages.<type>`
+    pub fn generate_message(&self, attribute: &str, error_type: &str, vars: &[(&str, crate::i18n::ArgValue)]) -> String {
+        let mut keys = Vec::with_capacity(5);
+        if let Some(model) = self.model_key {
+            keys.push(format!("activerecord.errors.models.{model}.attributes.{attribute}.{error_type}"));
+            keys.push(format!("activerecord.errors.models.{model}.{error_type}"));
+        }
+        keys.push(format!("activerecord.errors.messages.{error_type}"));
+        keys.push(format!("errors.attributes.{attribute}.{error_type}"));
+        keys.push(format!("errors.messages.{error_type}"));
+
+        let model_human = self.model_key.map_or_else(String::new, |m| crate::i18n::human_model_name(m, 1));
+        let attr_human = crate::i18n::human_attribute_name(self.model_key, attribute);
+        let mut builder = crate::i18n::translate(keys.remove(0)).default_keys(keys).var("model", model_human).var("attribute", attr_human);
+        for (k, v) in vars {
+            builder = builder.var(*k, v.clone());
+        }
+        builder.resolve()
+    }
+
+    /// Translates `error_type` via [`Errors::generate_message`] and adds it to `attribute`.
+    pub fn add_key(&mut self, attribute: &str, error_type: &str, vars: &[(&str, crate::i18n::ArgValue)]) {
+        let message = self.generate_message(attribute, error_type, vars);
+        self.add(attribute, message);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1860,13 +1915,34 @@ impl Errors {
     }
 
     pub fn full_messages(&self) -> Vec<String> {
-        self.entries.iter().map(|(attr, msg)| if attr == "base" { msg.clone() } else { format!("{} {msg}", humanize(attr)) }).collect()
+        let customize = crate::i18n::customize_full_message();
+        self.entries
+            .iter()
+            .map(|(attr, msg)| {
+                if attr == "base" {
+                    return msg.clone();
+                }
+                let attr_name = crate::i18n::human_attribute_name(self.model_key, attr);
+                let mut keys = Vec::new();
+                if customize && let Some(model) = self.model_key {
+                    keys.push(format!("activerecord.errors.models.{model}.attributes.{attr}.format"));
+                    keys.push(format!("activerecord.errors.models.{model}.format"));
+                }
+                keys.push("errors.format".into());
+                crate::i18n::translate(keys.remove(0))
+                    .default_keys(keys)
+                    .default_text("%{attribute} %{message}")
+                    .var("attribute", attr_name)
+                    .var("message", msg)
+                    .resolve()
+            })
+            .collect()
     }
 
     /// `validates :title, presence: true`
     pub fn validates_presence_of(&mut self, attribute: &str, value: &impl Blank) {
         if value.is_blank() {
-            self.add(attribute, "can't be blank");
+            self.add_key(attribute, "blank", &[]);
         }
     }
 
@@ -1874,17 +1950,17 @@ impl Errors {
     pub fn validates_length_of(&mut self, attribute: &str, value: &str, minimum: Option<usize>, maximum: Option<usize>) {
         let len = value.chars().count();
         if let Some(min) = minimum.filter(|min| len < *min) {
-            self.add(attribute, format!("is too short (minimum is {min} characters)"));
+            self.add_key(attribute, "too_short", &[("count", min.into())]);
         }
         if let Some(max) = maximum.filter(|max| len > *max) {
-            self.add(attribute, format!("is too long (maximum is {max} characters)"));
+            self.add_key(attribute, "too_long", &[("count", max.into())]);
         }
     }
 
     /// `validates :email, format: { with: ... }`, as a predicate.
     pub fn validates_format_of(&mut self, attribute: &str, valid: bool) {
         if !valid {
-            self.add(attribute, "is invalid");
+            self.add_key(attribute, "invalid", &[]);
         }
     }
 
@@ -1893,7 +1969,7 @@ impl Errors {
     pub fn validates_uniqueness_of<M: Model>(&mut self, record: &M, attribute: &str, value: impl ToValue) {
         match M::where_eq(attribute, value).where_("id != ?", &[&record.id()]).exists() {
             Ok(false) => {}
-            Ok(true) => self.add(attribute, "has already been taken"),
+            Ok(true) => self.add_key(attribute, "taken", &[]),
             Err(e) => {
                 crate::log(format!("Uniqueness check on {}.{attribute} failed: {e}", M::MODEL_NAME));
                 self.add(attribute, "could not be validated");
@@ -1904,11 +1980,11 @@ impl Errors {
     /// `validates :age, numericality: { only_integer: true, greater_than: 0 }`
     pub fn validates_numericality_of(&mut self, attribute: &str, value: &impl Numeric, options: Numericality) {
         let Some(number) = value.to_number() else {
-            self.add(attribute, "is not a number");
+            self.add_key(attribute, "not_a_number", &[]);
             return;
         };
         if options.only_integer && !value.is_integer() {
-            self.add(attribute, "must be an integer");
+            self.add_key(attribute, "not_an_integer", &[]);
             return;
         }
         let bounds = Comparison {
@@ -1925,36 +2001,36 @@ impl Errors {
     /// `validates :ends_at, comparison: { greater_than: starts_at }`
     pub fn validates_comparison_of<T: PartialOrd + Display>(&mut self, attribute: &str, value: &T, options: Comparison<T>) {
         if let Some(count) = options.greater_than.filter(|count| value <= count) {
-            self.add(attribute, format!("must be greater than {count}"));
+            self.add_key(attribute, "greater_than", &[("count", count.to_string().into())]);
         }
         if let Some(count) = options.greater_than_or_equal_to.filter(|count| value < count) {
-            self.add(attribute, format!("must be greater than or equal to {count}"));
+            self.add_key(attribute, "greater_than_or_equal_to", &[("count", count.to_string().into())]);
         }
         if let Some(count) = options.less_than.filter(|count| value >= count) {
-            self.add(attribute, format!("must be less than {count}"));
+            self.add_key(attribute, "less_than", &[("count", count.to_string().into())]);
         }
         if let Some(count) = options.less_than_or_equal_to.filter(|count| value > count) {
-            self.add(attribute, format!("must be less than or equal to {count}"));
+            self.add_key(attribute, "less_than_or_equal_to", &[("count", count.to_string().into())]);
         }
         if let Some(count) = options.equal_to.filter(|count| value != count) {
-            self.add(attribute, format!("must be equal to {count}"));
+            self.add_key(attribute, "equal_to", &[("count", count.to_string().into())]);
         }
         if let Some(count) = options.other_than.filter(|count| value == count) {
-            self.add(attribute, format!("must be other than {count}"));
+            self.add_key(attribute, "other_than", &[("count", count.to_string().into())]);
         }
     }
 
     /// `validates :status, inclusion: { in: %w[draft published] }`
     pub fn validates_inclusion_of<T: PartialEq<U> + ?Sized, U>(&mut self, attribute: &str, value: &T, list: &[U]) {
         if !list.iter().any(|item| value == item) {
-            self.add(attribute, "is not included in the list");
+            self.add_key(attribute, "inclusion", &[]);
         }
     }
 
     /// `validates :subdomain, exclusion: { in: %w[www admin] }`
     pub fn validates_exclusion_of<T: PartialEq<U> + ?Sized, U>(&mut self, attribute: &str, value: &T, list: &[U]) {
         if list.iter().any(|item| value == item) {
-            self.add(attribute, "is reserved");
+            self.add_key(attribute, "exclusion", &[]);
         }
     }
 
@@ -1962,14 +2038,15 @@ impl Errors {
     /// on `password_confirmation`, and a `None` confirmation is skipped.
     pub fn validates_confirmation_of(&mut self, attribute: &str, value: &str, confirmation: Option<&str>) {
         if confirmation.is_some_and(|c| c != value) {
-            self.add(&format!("{attribute}_confirmation"), format!("doesn't match {}", humanize(attribute)));
+            let attr_human = crate::i18n::human_attribute_name(self.model_key, attribute);
+            self.add_key(&format!("{attribute}_confirmation"), "confirmation", &[("attribute", attr_human.into())]);
         }
     }
 
     /// `validates :terms_of_service, acceptance: true`, as a predicate.
     pub fn validates_acceptance_of(&mut self, attribute: &str, accepted: bool) {
         if !accepted {
-            self.add(attribute, "must be accepted");
+            self.add_key(attribute, "accepted", &[]);
         }
     }
 }

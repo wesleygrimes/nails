@@ -138,17 +138,40 @@ impl Route {
     }
 
     fn generate(&self, args: &[String]) -> std::result::Result<String, String> {
-        let mut args = args.iter();
-        let path = self
-            .segments
-            .iter()
-            .map(|s| match s {
-                Segment::Literal(l) => Ok(l.clone()),
-                Segment::Param(p) => args.next().map(|a| utf8_percent_encode(a, SEGMENT).to_string()).ok_or_else(|| format!("missing argument :{p}")),
-                Segment::Glob(p) => args.next().map(|a| escape_path(a)).ok_or_else(|| format!("missing argument *{p}")),
-            })
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(format!("/{}", path.join("/")))
+        self.generate_with_options(args, &std::collections::BTreeMap::new())
+    }
+
+    fn generate_with_options(&self, args: &[String], options: &std::collections::BTreeMap<String, String>) -> std::result::Result<String, String> {
+        let mut remaining_opts = options.clone();
+        let mut positional = args.iter();
+        let mut positional_left = args.len();
+        let mut params_left = self.segments.iter().filter(|s| matches!(s, Segment::Param(_) | Segment::Glob(_))).count();
+        let mut next_arg = |name: &str, sigil: char| -> std::result::Result<String, String> {
+            params_left -= 1;
+            if positional_left <= params_left
+                && let Some(opt) = remaining_opts.remove(name)
+            {
+                return Ok(opt);
+            }
+            positional.next().inspect(|_| positional_left -= 1).cloned().ok_or_else(|| format!("missing argument {sigil}{name}"))
+        };
+
+        let mut parts = Vec::with_capacity(self.segments.len());
+        for seg in &self.segments {
+            match seg {
+                Segment::Literal(l) => parts.push(l.clone()),
+                Segment::Param(name) => parts.push(utf8_percent_encode(&next_arg(name, ':')?, SEGMENT).to_string()),
+                Segment::Glob(name) => parts.push(escape_path(&next_arg(name, '*')?)),
+            }
+        }
+
+        let mut url = format!("/{}", parts.join("/"));
+        if !remaining_opts.is_empty() {
+            let query = form_urlencoded::Serializer::new(String::new()).extend_pairs(remaining_opts.iter()).finish();
+            url.push('?');
+            url.push_str(&query);
+        }
+        Ok(url)
     }
 
     pub fn param_names(&self) -> Vec<&str> {
@@ -502,6 +525,13 @@ impl Routes {
     pub fn path(&self, name: &str, args: &[String]) -> std::result::Result<String, String> {
         let route = self.routes.iter().find(|r| r.name.as_deref() == Some(name)).ok_or_else(|| format!("undefined route helper `{name}_path`"))?;
         route.generate(args).map_err(|e| format!("{e} for `{name}_path`"))
+    }
+
+    /// Generates a named path with `default_url_options` (filling matching path
+    /// parameters such as `:locale` and appending remaining entries as query params).
+    pub fn path_with_options(&self, name: &str, args: &[String], options: &std::collections::BTreeMap<String, String>) -> std::result::Result<String, String> {
+        let route = self.routes.iter().find(|r| r.name.as_deref() == Some(name)).ok_or_else(|| format!("undefined route helper `{name}_path`"))?;
+        route.generate_with_options(args, options).map_err(|e| format!("{e} for `{name}_path`"))
     }
 
     pub fn names(&self) -> impl Iterator<Item = &str> {

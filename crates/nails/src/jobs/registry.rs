@@ -623,7 +623,12 @@ impl<'a> ExecContext<'a> {
             crate::log(format!("{} Resuming {name} (Job ID: {}) {}", self.tag, self.envelope.job_id, self.ctx.continuation.description()));
         }
 
-        let run = catch_unwind(AssertUnwindSafe(|| run_with_middleware(self.middleware, &mut self.ctx, |ctx| run_job_callbacks(&mut job, ctx))));
+        let job_locale =
+            self.envelope.locale.as_deref().filter(|l| crate::i18n::locale_available(l)).map_or_else(crate::i18n::default_locale, ToString::to_string);
+        let run = catch_unwind(AssertUnwindSafe(|| {
+            crate::i18n::with_locale(job_locale, || run_with_middleware(self.middleware, &mut self.ctx, |ctx| run_job_callbacks(&mut job, ctx)))
+                .and_then(|inner| inner)
+        }));
 
         match run {
             Ok(Ok(Callback::Continue)) => {

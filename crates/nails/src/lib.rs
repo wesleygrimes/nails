@@ -19,6 +19,7 @@ pub mod cookies;
 pub mod credentials;
 pub mod db;
 pub mod error;
+pub mod i18n;
 pub mod jobs;
 pub mod mailer;
 pub mod migration;
@@ -43,6 +44,7 @@ pub use cable::{
 pub use controller::{Controller, Ctx, Disposition, HasCurrent, Request, Response};
 pub use credentials::credentials;
 pub use error::{Error, Result};
+pub use i18n::{I18n, I18nError};
 pub use jobs::{Backoff, ConcurrencyLimit, EnqueueCtx, EnqueuedJob, Job, JobCtx, JobError, Jobs, OnConflict, OnError, RecordRef, RetryPolicy};
 pub use mailer::{Mail, MailerPreviews};
 pub use migration::Migration;
@@ -119,8 +121,8 @@ pub mod prelude {
     pub use crate::{
         ActionData, Association, Backoff, Broadcastable, Cable, CableError, Callbacks, Channel, ChannelCtx, CommandNext, Comparison, ConcurrencyLimit,
         Connection, ConnectionCtx, Controller, Ctx, Date, DateTime, Decimal, Disposition, EnqueueCtx, EnqueuedJob, Error, Errors, GeneratesTokenFor,
-        HasCurrent, Job, JobCtx, JobError, Json, Loaded, Mail, Model, Numericality, OnConflict, OnError, Params, PeriodicTimer, RecordRef, Relation, Response,
-        Result, RetryPolicy, Routes, ToParam, TurboBroadcast, TurboStreams, Validations, context, dom_id, dom_id_with, json, transaction,
+        HasCurrent, I18n, I18nError, Job, JobCtx, JobError, Json, Loaded, Mail, Model, Numericality, OnConflict, OnError, Params, PeriodicTimer, RecordRef,
+        Relation, Response, Result, RetryPolicy, Routes, ToParam, TurboBroadcast, TurboStreams, Validations, context, dom_id, dom_id_with, json, transaction,
     };
 }
 

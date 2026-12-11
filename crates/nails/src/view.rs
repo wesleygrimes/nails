@@ -115,6 +115,7 @@ struct ViewState {
 struct ViewRequest {
     host: String,
     token: String,
+    default_url_options: BTreeMap<String, String>,
     state: Mutex<ViewState>,
 }
 
@@ -124,7 +125,11 @@ const VIEW_REQUEST: &str = "__nails_view_request";
 
 impl ViewRequest {
     fn value(host: String, token: String) -> Value {
-        Value::from_object(Self { host, token, state: Mutex::default() })
+        Self::value_with_options(host, token, BTreeMap::new())
+    }
+
+    fn value_with_options(host: String, token: String, default_url_options: BTreeMap<String, String>) -> Value {
+        Value::from_object(Self { host, token, default_url_options, state: Mutex::default() })
     }
 
     fn from_state(state: &State) -> std::result::Result<Arc<Self>, TemplateError> {
@@ -218,12 +223,29 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
                 move |state: &State, args: Rest<Value>, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
                     let format: Option<String> = kwargs.get("format")?;
                     let args: Vec<String> = args.iter().map(arg_to_param).collect();
-                    let path = app.routes.path(&route, &args).map_err(route_error)?;
-                    let prefix = if absolute { ViewRequest::from_state(state)?.host.clone() } else { String::new() };
-                    let url = match format {
-                        Some(f) => format!("{prefix}{path}.{f}"),
-                        None => format!("{prefix}{path}"),
+                    let req = ViewRequest::from_state(state)?;
+                    let mut opts = req.default_url_options.clone();
+                    for key in kwargs.args() {
+                        if key == "format" {
+                            continue;
+                        }
+                        let v: Value = kwargs.get(key)?;
+                        if v.is_undefined() || v.is_none() {
+                            opts.remove(key);
+                        } else {
+                            opts.insert(key.to_string(), arg_to_param(&v));
+                        }
+                    }
+                    let path = app.routes.path_with_options(&route, &args, &opts).map_err(route_error)?;
+                    let path = match format {
+                        Some(f) => match path.split_once('?') {
+                            Some((base, query)) => format!("{base}.{f}?{query}"),
+                            None => format!("{path}.{f}"),
+                        },
+                        None => path,
                     };
+                    let prefix = if absolute { req.host.clone() } else { String::new() };
+                    let url = format!("{prefix}{path}");
                     // minijinja's HTML escaping turns `/` into `&#x2f;`; `h` leaves it readable.
                     Ok(if state.auto_escape() == AutoEscape::Html { safe(h(&url)) } else { Value::from(url) })
                 },
@@ -263,15 +285,19 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
         let attrs = html_attrs(&kwargs, &["model", "scope", "url", "method", "multipart"])?;
         let model = model.unwrap_or(Value::UNDEFINED);
         let persisted = model.get_attr("id").is_ok_and(|id| id.is_true());
+        let request = ViewRequest::from_state(state)?;
         let (url, method) = match (url, &scope) {
             (Some(u), _) => (h_value(&u), method.unwrap_or_else(|| "post".into())),
-            (None, Some(scope)) if persisted => {
-                (h(&a.routes.path(scope, &[arg_to_param(&model)]).map_err(route_error)?), method.unwrap_or_else(|| "patch".into()))
-            }
-            (None, Some(scope)) => (h(&a.routes.path(&cruet::to_plural(scope), &[]).map_err(route_error)?), method.unwrap_or_else(|| "post".into())),
+            (None, Some(scope)) if persisted => (
+                h(&a.routes.path_with_options(scope, &[arg_to_param(&model)], &request.default_url_options).map_err(route_error)?),
+                method.unwrap_or_else(|| "patch".into()),
+            ),
+            (None, Some(scope)) => (
+                h(&a.routes.path_with_options(&cruet::to_plural(scope), &[], &request.default_url_options).map_err(route_error)?),
+                method.unwrap_or_else(|| "post".into()),
+            ),
             (None, None) => return Err(TemplateError::new(ErrorKind::MissingArgument, "form_with needs `url` or `scope`")),
         };
-        let request = ViewRequest::from_state(state)?;
         request.state.lock().unwrap().form = Some((scope.unwrap_or_default(), model));
         let method = method.to_lowercase();
         let override_field = if method == "post" || method == "get" { String::new() } else { hidden("_method", &method) };
@@ -299,11 +325,12 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
 
     env.add_function("label", move |state: &State, name: String, text: Option<String>, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
         let (_, id, _) = field(state, &name)?;
+        let model_key = ViewRequest::from_state(state)?.state.lock().unwrap().form.as_ref().and_then(|(scope, _)| (!scope.is_empty()).then(|| scope.clone()));
         let value: Option<String> = kwargs.get("value")?;
         let attrs = html_attrs(&kwargs, &["value"])?;
         let (id, text) = match value {
             Some(v) => (format!("{id}_{}", sanitized_value(&v)), text.unwrap_or_else(|| crate::record::humanize(&v))),
-            None => (id, text.unwrap_or_else(|| crate::record::humanize(&name))),
+            None => (id, text.unwrap_or_else(|| crate::i18n::human_attribute_name(model_key.as_deref(), &name))),
         };
         Ok(safe(format!("<label for=\"{id}\"{attrs}>{}</label>", h(&text))))
     });
@@ -398,7 +425,11 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
             options.insert(0, blank);
         }
         if let Some(prompt) = prompt.filter(|p| p.is_true() && selected.iter().all(String::is_empty)) {
-            let text = if prompt.kind() == ValueKind::String { h_value(&prompt) } else { "Please select".into() };
+            let text = if prompt.kind() == ValueKind::String {
+                h_value(&prompt)
+            } else {
+                h(&crate::i18n::translate("helpers.select.prompt").default_text("Please select").resolve())
+            };
             options.insert(0, format!("<option value=\"\">{text}</option>"));
         }
         let (name, hidden_input, multiple) = if multiple {
@@ -451,11 +482,16 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
         let text = text.unwrap_or_else(|| {
             let guard = request.state.lock().unwrap();
             match &guard.form {
-                Some((scope, model)) => {
-                    let verb = if model.get_attr("id").is_ok_and(|v| v.is_true()) { "Update" } else { "Create" };
-                    format!("{verb} {}", cruet::to_sentence_case(scope))
+                Some((scope, model)) if !scope.is_empty() => {
+                    let action = if model.get_attr("id").is_ok_and(|v| v.is_true()) { "update" } else { "create" };
+                    let model_human = crate::i18n::human_model_name(scope, 1);
+                    crate::i18n::translate(format!("helpers.submit.{scope}.{action}"))
+                        .default_key(format!("helpers.submit.{action}"))
+                        .default_key("helpers.submit.submit")
+                        .var("model", model_human)
+                        .resolve()
                 }
-                None => "Save changes".into(),
+                _ => "Save changes".into(),
             }
         });
         Ok(safe(format!("<input type=\"submit\" name=\"commit\" value=\"{0}\" data-disable-with=\"{0}\"{attrs}>", h(&text))))
@@ -546,7 +582,163 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
         if s.chars().count() <= length { s } else { format!("{}...", s.chars().take(length.saturating_sub(3)).collect::<String>()) }
     });
 
+    env.add_function("t", view_translate);
+    env.add_function("translate", view_translate);
+    env.add_function("l", view_localize);
+    env.add_function("localize", view_localize);
+    env.add_function("current_locale", crate::i18n::locale);
+    env.add_function("distance_of_time_in_words", |from: String, to: String, kwargs: Kwargs| -> std::result::Result<String, TemplateError> {
+        let include_seconds = kwargs.get::<Option<bool>>("include_seconds")?.unwrap_or(false);
+        let from: crate::DateTime = from.parse().map_err(|e| TemplateError::new(ErrorKind::InvalidOperation, format!("invalid datetime: {e}")))?;
+        let to: crate::DateTime = to.parse().map_err(|e| TemplateError::new(ErrorKind::InvalidOperation, format!("invalid datetime: {e}")))?;
+        Ok(crate::i18n::distance_of_time_in_words(from, to, include_seconds))
+    });
+    env.add_function("relative_time_in_words", |target: String, kwargs: Kwargs| -> std::result::Result<String, TemplateError> {
+        let include_seconds = kwargs.get::<Option<bool>>("include_seconds")?.unwrap_or(false);
+        let target: crate::DateTime = target.parse().map_err(|e| TemplateError::new(ErrorKind::InvalidOperation, format!("invalid datetime: {e}")))?;
+        Ok(crate::i18n::relative_time_in_words(target, include_seconds))
+    });
+
     env
+}
+
+/// Converts a template path like `books/_book.es.html.jinja` into Rails'
+/// lazy-lookup scope `books.book`.
+fn template_virtual_scope(template_name: &str) -> String {
+    let without_ext = template_name.strip_suffix(".jinja").unwrap_or(template_name);
+    let without_format = without_ext
+        .rsplit_once('.')
+        .filter(|(_, ext)| matches!(*ext, "html" | "json" | "text" | "txt" | "xml" | "turbo_stream"))
+        .map_or(without_ext, |(base, _)| base);
+    let without_locale =
+        without_format.rsplit_once('.').filter(|(_, loc)| crate::i18n::locale_available(loc) || is_locale_tag(loc)).map_or(without_format, |(base, _)| base);
+    without_locale.split('/').filter(|s| !s.is_empty()).map(|seg| seg.strip_prefix('_').unwrap_or(seg)).collect::<Vec<_>>().join(".")
+}
+
+fn is_locale_tag(s: &str) -> bool {
+    let mut parts = s.split(['-', '_']);
+    let Some(lang) = parts.next() else {
+        return false;
+    };
+    if lang.len() != 2 || !lang.bytes().all(|b| b.is_ascii_lowercase()) {
+        return false;
+    }
+    match parts.next() {
+        None => true,
+        Some(region) => parts.next().is_none() && region.len() == 2 && region.bytes().all(|b| b.is_ascii_uppercase()),
+    }
+}
+
+fn view_translate(state: &State, raw_key: String, kwargs: Kwargs) -> std::result::Result<Value, TemplateError> {
+    let locale_opt: Option<String> = kwargs.get("locale")?;
+    let scope_opt: Option<String> = kwargs.get("scope")?;
+    let default_opt: Option<Value> = kwargs.get("default")?;
+    let raise_opt: Option<bool> = kwargs.get("raise")?;
+
+    let resolved_key = if raw_key.starts_with('.') { format!("{}{raw_key}", template_virtual_scope(state.name())) } else { raw_key.clone() };
+
+    let mut builder = crate::i18n::translate(resolved_key.clone());
+    if let Some(loc) = locale_opt {
+        builder = builder.locale(loc);
+    }
+    if let Some(scope) = scope_opt {
+        let expanded = if !raw_key.starts_with('.') && scope.starts_with('.') { format!("{}{scope}", template_virtual_scope(state.name())) } else { scope };
+        builder = builder.scope(expanded);
+    }
+    let is_html = crate::i18n::html_safe_key(&resolved_key);
+    if is_html {
+        builder = builder.html_escape_vars(true);
+    }
+
+    if let Some(def) = default_opt {
+        let escape_default = |v: &Value| -> Option<String> {
+            let s = v.as_str()?;
+            Some(if is_html && !v.is_safe() { h(s) } else { s.to_string() })
+        };
+        if def.kind() == ValueKind::Seq {
+            for item in def.try_iter()? {
+                if let Some(s) = escape_default(&item) {
+                    builder = builder.default_text(s);
+                }
+            }
+        } else if let Some(s) = escape_default(&def) {
+            builder = builder.default_text(s);
+        }
+    }
+
+    for arg in kwargs.args() {
+        if matches!(arg, "locale" | "scope" | "default" | "raise") {
+            continue;
+        }
+        let v: Value = kwargs.get(arg)?;
+        let converted = if v.kind() == ValueKind::Bool {
+            crate::i18n::ArgValue::Bool(v.is_true())
+        } else if let Some(n) = v.as_i64() {
+            crate::i18n::ArgValue::Int(n)
+        } else if let Ok(f) = f64::try_from(v.clone()) {
+            crate::i18n::ArgValue::Float(f)
+        } else if v.is_safe() {
+            crate::i18n::ArgValue::SafeHtml(v.to_string())
+        } else {
+            crate::i18n::ArgValue::Str(v.to_string())
+        };
+        builder = builder.var(arg, converted);
+    }
+
+    let should_raise = raise_opt.unwrap_or_else(crate::i18n::raise_on_missing_translations);
+    match builder.try_resolve() {
+        Ok(text) => Ok(if is_html { safe(text) } else { Value::from(text) }),
+        Err(crate::Error::I18n(crate::i18n::I18nError::MissingTranslation { locale, key })) if !should_raise => {
+            let title = format!("translation missing: {locale}.{key}");
+            if state.auto_escape() == AutoEscape::Html && crate::i18n::debug_missing_translation() {
+                let leaf = key.rsplit('.').next().unwrap_or(&key);
+                let label = cruet::to_title_case(leaf);
+                Ok(safe(format!("<span class=\"translation_missing\" title=\"{}\">{}</span>", h(&title), h(&label))))
+            } else {
+                Ok(Value::from(title))
+            }
+        }
+        Err(e) => Err(TemplateError::new(ErrorKind::InvalidOperation, e.to_string())),
+    }
+}
+
+fn view_localize(value: Value, kwargs: Kwargs) -> std::result::Result<Value, TemplateError> {
+    let format = kwargs.get::<Option<String>>("format")?.unwrap_or_else(|| "default".into());
+    let locale = kwargs.get::<Option<String>>("locale")?;
+    let s = value.to_string();
+    // Try `Date` before `DateTime` because `jiff::civil::DateTime::from_str`
+    // also accepts bare `YYYY-MM-DD` strings (filling midnight).
+    let formatted = if !s.contains(':')
+        && let Ok(d) = s.parse::<crate::Date>()
+    {
+        let mut b = crate::i18n::localize(&d).format(&format);
+        if let Some(loc) = locale {
+            b = b.locale(loc);
+        }
+        b.try_resolve()
+    } else if let Ok(dt) = s.parse::<crate::DateTime>() {
+        let mut b = crate::i18n::localize(&dt).format(&format);
+        if let Some(loc) = locale {
+            b = b.locale(loc);
+        }
+        b.try_resolve()
+    } else {
+        return Err(TemplateError::new(ErrorKind::InvalidOperation, format!("cannot localize {s:?}: expected Date or DateTime")));
+    };
+    formatted.map(Value::from).map_err(|e| TemplateError::new(ErrorKind::InvalidOperation, e.to_string()))
+}
+
+/// Resolves `{base}.{locale}.{format}.jinja` across `i18n::lookup_locales()`,
+/// falling back to `{base}.{format}.jinja`. Resolving before `env.get_template`
+/// keeps `MiniJinja`'s production template cache locale-safe.
+fn resolve_template(views_root: &std::path::Path, base: &str, format: &str) -> String {
+    for loc in crate::i18n::lookup_locales() {
+        let candidate = format!("{base}.{loc}.{format}.jinja");
+        if views_root.join(&candidate).exists() {
+            return candidate;
+        }
+    }
+    format!("{base}.{format}.jinja")
 }
 
 /// Renders a template inside the application layout.
@@ -556,7 +748,7 @@ pub(crate) fn render_page(ctx: &mut Ctx, template: &str, locals: Value) -> Resul
     let env = environment(&ctx.app);
 
     let mut vars: BTreeMap<String, Value> = BTreeMap::new();
-    vars.insert(VIEW_REQUEST.into(), ViewRequest::value(host, token));
+    vars.insert(VIEW_REQUEST.into(), ViewRequest::value_with_options(host, token, ctx.default_url_options.clone()));
     vars.insert("flash".into(), Value::from_serialize(&ctx.flash_now));
     for key in ["notice", "alert"] {
         if let Some(message) = ctx.flash_now.get(key) {
@@ -573,10 +765,12 @@ pub(crate) fn render_page(ctx: &mut Ctx, template: &str, locals: Value) -> Resul
         }
     }
 
+    let views_root = ctx.app.root.join("app/views");
     let format = ctx.format.clone();
-    let body = env.get_template(&format!("{template}.{format}.jinja"))?.render(&vars)?;
-    let layout = format!("layouts/application.{EXTENSION}");
-    if format == "html" && ctx.app.root.join("app/views").join(&layout).exists() {
+    let template_name = resolve_template(&views_root, template, &format);
+    let body = env.get_template(&template_name)?.render(&vars)?;
+    let layout = resolve_template(&views_root, "layouts/application", "html");
+    if format == "html" && views_root.join(&layout).exists() {
         vars.insert("yield".into(), safe(body));
         Ok(env.get_template(&layout)?.render(&vars)?)
     } else {
@@ -584,12 +778,13 @@ pub(crate) fn render_page(ctx: &mut Ctx, template: &str, locals: Value) -> Resul
     }
 }
 
-/// Renders `app/views/{template}.{format}.jinja` for a mailer, inside
-/// `layouts/mailer.{format}.jinja` when present. None if the template is missing.
+/// Renders `app/views/{template}.{format}.jinja` (or localized `{template}.{locale}.{format}.jinja`)
+/// for a mailer, inside `layouts/mailer.{format}.jinja` when present. None if the template is missing.
 pub(crate) fn render_mail(template: &str, format: &str, locals: &Value) -> Result<Option<String>> {
     let app = crate::app::current().ok_or_else(|| crate::Error::Other("Mailers need a booted Nails application".into()))?.clone();
-    let name = format!("{template}.{format}.jinja");
-    if !app.root.join("app/views").join(&name).exists() {
+    let views_root = app.root.join("app/views");
+    let name = resolve_template(&views_root, template, format);
+    if !views_root.join(&name).exists() {
         return Ok(None);
     }
     let host = format!("{}://{}", app.default_protocol, app.default_host);
@@ -602,8 +797,8 @@ pub(crate) fn render_mail(template: &str, format: &str, locals: &Value) -> Resul
         }
     }
     let body = env.get_template(&name)?.render(&vars)?;
-    let layout = format!("layouts/mailer.{format}.jinja");
-    if app.root.join("app/views").join(&layout).exists() {
+    let layout = resolve_template(&views_root, "layouts/mailer", format);
+    if views_root.join(&layout).exists() {
         vars.insert("yield".into(), if format == "html" { safe(body) } else { Value::from(body) });
         Ok(Some(env.get_template(&layout)?.render(&vars)?))
     } else {
@@ -613,21 +808,22 @@ pub(crate) fn render_mail(template: &str, format: &str, locals: &Value) -> Resul
 
 /// Renders a `MiniJinja` HTML partial without layout (for Turbo Stream broadcasts
 /// or programmatic rendering). Accepts `"posts/post"` (resolving to
-/// `app/views/posts/_post.html.jinja` if present, else `posts/post.html.jinja`)
-/// or an explicit template path.
+/// `app/views/posts/_post.{locale}.html.jinja` / `_post.html.jinja` if present,
+/// else `posts/post.{locale}.html.jinja` / `post.html.jinja`) or an explicit template path.
 pub fn render_partial(partial: &str, locals: Value) -> Result<String> {
     let app = crate::app::current().ok_or_else(|| crate::Error::Other("Rendering partials needs a booted Nails application".into()))?.clone();
     let views_root = app.root.join("app/views");
     let template_name = if partial.ends_with(".jinja") {
         partial.to_string()
     } else {
-        let underscored = match partial.rsplit_once('/') {
-            Some((dir, name)) if !name.starts_with('_') => format!("{dir}/_{name}.{EXTENSION}"),
-            Some(_) => format!("{partial}.{EXTENSION}"),
-            None if !partial.starts_with('_') => format!("_{partial}.{EXTENSION}"),
-            None => format!("{partial}.{EXTENSION}"),
+        let underscored_base = match partial.rsplit_once('/') {
+            Some((dir, name)) if !name.starts_with('_') => format!("{dir}/_{name}"),
+            Some(_) => partial.to_string(),
+            None if !partial.starts_with('_') => format!("_{partial}"),
+            None => partial.to_string(),
         };
-        if views_root.join(&underscored).exists() { underscored } else { format!("{partial}.{EXTENSION}") }
+        let underscored = resolve_template(&views_root, &underscored_base, "html");
+        if views_root.join(&underscored).exists() { underscored } else { resolve_template(&views_root, partial, "html") }
     };
     let host = format!("{}://{}", app.default_protocol, app.default_host);
     let env = environment(&app);
