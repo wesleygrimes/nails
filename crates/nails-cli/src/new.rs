@@ -268,7 +268,7 @@ mod tests {
     #[test]
     fn storage_yml_template_loads_test_and_local_services() {
         let root = std::path::Path::new("/app");
-        let parsed = nails_storage::config::parse_storage_yaml(t::STORAGE_YML, root).unwrap();
+        let parsed = nails_storage::parse_storage_yaml(t::STORAGE_YML, root).unwrap();
         assert_eq!(parsed["test"].service, "Disk");
         assert_eq!(parsed["local"].service, "Disk");
     }

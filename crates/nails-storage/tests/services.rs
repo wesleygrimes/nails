@@ -6,7 +6,7 @@ use nails::Application;
 use nails::Disposition;
 use nails::testing::{perform_enqueued_jobs, setup};
 use nails_storage::media::{DigestType, md5_base64};
-use nails_storage::{DirectUploadOptions, Filename, Service, StorageConfig, UploadOptions, UrlOptions, fetch_service};
+use nails_storage::{DirectUploadOptions, Filename, Service, UploadOptions, UrlOptions, fetch_service};
 
 fn mirror_dirs() -> &'static tempfile::TempDir {
     static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
@@ -21,14 +21,14 @@ fn mirror_dirs() -> &'static tempfile::TempDir {
 
 fn mirror_application() -> Application {
     Application::new("mirror_test").storage(|s| {
-        nails_storage::install_with(s, |cfg: &mut StorageConfig| {
+        nails_storage::install_with(s, |cfg| {
             let root = mirror_dirs().path();
-            let mut next = std::mem::take(cfg)
+            let mut cfg = cfg
                 .add_disk_service("primary", root.join("primary"), false)
                 .add_disk_service("mirror_1", root.join("m1"), false)
                 .add_disk_service("mirror_2", root.join("m2"), false)
                 .service("mirrored");
-            next.service_configurations.insert(
+            cfg.service_configurations.insert(
                 "mirrored".into(),
                 nails_storage::ServiceEntry {
                     service: "Mirror".into(),
@@ -38,7 +38,7 @@ fn mirror_application() -> Application {
                     ]),
                 },
             );
-            *cfg = next;
+            cfg
         });
     })
 }

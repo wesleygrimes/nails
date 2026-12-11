@@ -2,7 +2,6 @@
 //! URL options (`ActiveStorage::Current`), and instrumentation logging.
 
 use std::cell::RefCell;
-use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -96,14 +95,12 @@ impl MessageVerifier {
     }
 }
 
-static VERIFIER: RwLock<Option<MessageVerifier>> = RwLock::new(None);
-
 pub fn set_verifier(v: MessageVerifier) {
-    *VERIFIER.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(v);
+    crate::with_runtime_mut(|rt| rt.verifier = Some(v));
 }
 
 pub fn verifier() -> Result<MessageVerifier> {
-    if let Some(v) = VERIFIER.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
+    if let Some(v) = crate::with_runtime(|rt| rt.verifier.clone()) {
         return Ok(v);
     }
     let app = nails::app::current().ok_or_else(|| {

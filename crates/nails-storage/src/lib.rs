@@ -11,52 +11,49 @@
 
 extern crate self as nails_storage;
 
-pub mod attached;
-pub mod attachment;
-pub mod blob;
-pub mod config;
-pub mod controllers;
-pub mod disk;
+mod attached;
+mod attachment;
+mod blob;
+mod config;
+mod controllers;
+mod disk;
 #[cfg(feature = "gcs")]
-pub mod gcs;
+mod gcs;
 #[cfg(any(feature = "s3", feature = "gcs"))]
-pub mod http;
-pub mod jobs;
+mod http;
+mod jobs;
 pub mod media;
-pub mod mirror;
+mod mirror;
 pub mod processing;
-pub mod routes;
+mod routes;
 #[cfg(feature = "s3")]
-pub mod s3;
+mod s3;
 pub mod schema;
-pub mod service;
-pub mod variant;
-pub mod verifier;
+mod service;
+mod variant;
+mod verifier;
 
 use std::any::Any;
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use nails::controller::Request;
 use nails::error::Result;
 use nails::jobs::Jobs;
 use nails::record::Model;
 use nails::routing::Routes;
-use nails::storage::backend::StorageBackend;
+use nails::storage::backend::{StorageBackend, active_backend};
 use nails::storage::{Storage, StorageRouteMode};
 
 pub use attached::{
-    Attachable, AttachableInput, AttachedMany, AttachedManyRef, AttachedOne, AttachedOneRef, AttachmentChange, AttachmentChanges, AttachmentDependent,
-    AttachmentMacro, AttachmentReflection, HasAttachments, PreloadedAttachment, WithAttachedMany, WithAttachedOne, lookup_reflection, register_model,
-    register_model_reflections, register_named_variant,
+    Attachable, AttachableInput, AttachedMany, AttachedManyRef, AttachedOne, AttachedOneRef, AttachmentDependent, AttachmentMacro, AttachmentReflection,
+    HasAttachments, PreloadedAttachment, WithAttachedMany, WithAttachedOne, lookup_reflection, register_model, register_named_variant,
 };
 pub use attachment::{Attachment, VariantRecord};
 pub use blob::{Blob, CreateBlobOptions, DirectUploadBlobOptions, FixtureSet};
 pub use config::{
-    AnalyzeMode, DirectUploadAuthorizer, RouteResolution, ServiceEntry, StorageConfig, StorageQueues, VariantProcessor, config, configure, set_config,
-};
-pub use controllers::{
-    BlobsProxyController, BlobsRedirectController, DirectUploadsController, DiskController, RepresentationsProxyController, RepresentationsRedirectController,
+    AnalyzeMode, DirectUploadAuthorizer, RouteResolution, ServiceEntry, StorageConfig, StorageQueues, VariantProcessor, config, configure, parse_storage_yaml,
+    set_config,
 };
 pub use disk::DiskService;
 #[cfg(feature = "gcs")]
@@ -79,6 +76,15 @@ pub use service::{
 pub use variant::{NamedVariant, Preview, ProcessMode, Representation, Transformations, Variant, Variation, VariationInput};
 pub use verifier::{MessageVerifier, UrlHostOptions, current_base_url, current_url_options, set_current_url_options, set_verifier, verifier, with_url_options};
 
+/// Runtime hooks called by `#[nails::model]`'s `#[has_one_attached]` / `#[has_many_attached]` codegen.
+#[doc(hidden)]
+pub mod __private {
+    pub use crate::attached::{
+        AttachmentChanges, analyze_all, assign_from_params, destroy_all_attachments, into_optional_service_name, load_attachment, load_attachments, load_blob,
+        load_blobs, register_model_reflections, save_all, set_many, set_one, take_uploads, upload_pending,
+    };
+}
+
 /// Common imports for models and controllers (`use nails_storage::prelude::*;`).
 pub mod prelude {
     pub use crate::{
@@ -96,22 +102,64 @@ pub fn install(storage: &mut Storage) {
 }
 
 /// Like [`install`], with a closure to customize [`StorageConfig`].
-pub fn install_with(storage: &mut Storage, configure_fn: impl FnOnce(&mut StorageConfig)) {
-    let mut cfg = StorageConfig::default();
-    configure_fn(&mut cfg);
+pub fn install_with(storage: &mut Storage, configure_fn: impl FnOnce(StorageConfig) -> StorageConfig) {
+    let cfg = configure_fn(StorageConfig::default());
     storage.backend(Arc::new(ActiveStorageBackend::new(cfg)));
+}
+
+/// Unified runtime state owned by [`ActiveStorageBackend`] (or the standalone fallback
+/// when Active Storage APIs are used outside a booted [`nails::Application`]).
+pub(crate) struct StorageRuntime {
+    pub config: StorageConfig,
+    pub registry: Arc<ServiceRegistry>,
+    pub verifier: Option<MessageVerifier>,
+}
+
+impl StorageRuntime {
+    fn from_config(config: StorageConfig) -> Self {
+        let registry = Arc::new(ServiceRegistry::new(config.service_configurations.clone()));
+        Self { config, registry, verifier: None }
+    }
+}
+
+fn fallback_runtime() -> &'static RwLock<StorageRuntime> {
+    static FALLBACK: OnceLock<RwLock<StorageRuntime>> = OnceLock::new();
+    FALLBACK.get_or_init(|| RwLock::new(StorageRuntime::from_config(StorageConfig::default())))
+}
+
+pub(crate) fn with_runtime<R>(f: impl FnOnce(&StorageRuntime) -> R) -> R {
+    if let Some(backend) = active_backend()
+        && let Some(as_backend) = backend.as_any().downcast_ref::<ActiveStorageBackend>()
+    {
+        let guard = as_backend.runtime.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        return f(&guard);
+    }
+    let guard = fallback_runtime().read().unwrap_or_else(std::sync::PoisonError::into_inner);
+    f(&guard)
+}
+
+pub(crate) fn with_runtime_mut<R>(f: impl FnOnce(&mut StorageRuntime) -> R) -> R {
+    if let Some(backend) = active_backend()
+        && let Some(as_backend) = backend.as_any().downcast_ref::<ActiveStorageBackend>()
+    {
+        let mut guard = as_backend.runtime.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        return f(&mut guard);
+    }
+    let mut guard = fallback_runtime().write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    f(&mut guard)
 }
 
 /// [`StorageBackend`] connecting `config/storage.yml`, Active Storage tables,
 /// routes, background jobs, view helpers, and CLI commands into [`nails::Application`].
 pub struct ActiveStorageBackend {
     base_config: StorageConfig,
-    resolved: RwLock<StorageConfig>,
+    runtime: RwLock<StorageRuntime>,
 }
 
 impl ActiveStorageBackend {
     pub fn new(config: StorageConfig) -> Self {
-        Self { base_config: config.clone(), resolved: RwLock::new(config) }
+        let runtime = StorageRuntime::from_config(config.clone());
+        Self { base_config: config, runtime: RwLock::new(runtime) }
     }
 }
 
@@ -146,13 +194,11 @@ impl StorageBackend for ActiveStorageBackend {
         cfg.service.clone_from(&chosen);
 
         let reg = Arc::new(ServiceRegistry::new(cfg.service_configurations.clone()));
-        let default_svc = match chosen.as_deref() {
-            Some(name) => Some(reg.fetch(name)?),
-            None => None,
-        };
-        install_registry(reg, default_svc);
-        set_config(cfg.clone());
-        *self.resolved.write().unwrap_or_else(std::sync::PoisonError::into_inner) = cfg;
+        if let Some(name) = chosen.as_deref() {
+            // Eagerly validate and instantiate the selected default service on boot.
+            let _ = reg.fetch(name)?;
+        }
+        *self.runtime.write().unwrap_or_else(std::sync::PoisonError::into_inner) = StorageRuntime { config: cfg, registry: reg, verifier: None };
         Ok(())
     }
 

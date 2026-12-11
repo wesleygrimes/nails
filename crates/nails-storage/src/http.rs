@@ -116,15 +116,11 @@ pub fn send(method: &str, url: &str, headers: &[(String, String)], body: Vec<u8>
     let method = Method::from_bytes(method.as_bytes()).map_err(|e| Error::Storage(StorageError::Error(format!("invalid HTTP method {method}: {e}"))))?;
     let uri: Uri = url.parse().map_err(|e| Error::Storage(StorageError::Error(format!("invalid URL {url}: {e}"))))?;
     let headers = headers.to_vec();
-    let fut = send_async(method, uri, headers, body);
-    if tokio::runtime::Handle::try_current().is_ok() {
-        // Avoid nested `block_on` if called from within a tokio worker thread.
-        std::thread::scope(|s| {
-            s.spawn(move || runtime().block_on(fut)).join().map_err(|_| Error::Storage(StorageError::Error("HTTP request thread panicked".into())))?
-        })
-    } else {
-        runtime().block_on(fut)
-    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    runtime().spawn(async move {
+        let _ = tx.send(send_async(method, uri, headers, body).await);
+    });
+    rx.recv().map_err(|_| Error::Storage(StorageError::Error("HTTP request task cancelled".into())))?
 }
 
 fn build_request(
@@ -244,6 +240,14 @@ mod tests {
             assert_eq!(resp.status, 200);
             assert_eq!(resp.body, b"ok");
         }
-        assert_eq!(accepts.load(Ordering::SeqCst), 1, "expected 3 sequential requests to reuse 1 TCP connection");
+        // Calling from inside a separate Tokio runtime's spawn_blocking thread must not panic or fail
+        let caller_rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let base_bg = base.clone();
+        let resp = caller_rt
+            .block_on(async move { tokio::task::spawn_blocking(move || send("GET", &format!("{base_bg}/ping"), &[], vec![])).await.unwrap() })
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"ok");
+        assert_eq!(accepts.load(Ordering::SeqCst), 1, "expected 4 sequential requests to reuse 1 TCP connection");
     }
 }

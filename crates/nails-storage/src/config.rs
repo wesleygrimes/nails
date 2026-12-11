@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use nails::error::{Error, Result};
@@ -73,7 +73,7 @@ pub struct ServiceEntry {
     pub options: BTreeMap<String, Json>,
 }
 
-/// Authorization hook invoked before [`crate::DirectUploadsController::create`].
+/// Authorization hook invoked before `POST /rails/active_storage/direct_uploads`.
 /// Return `Ok(None)` to allow the request or `Ok(Some(response))` (e.g. `c.head(401)`) to reject it.
 pub type DirectUploadAuthorizer = Arc<dyn Fn(&mut nails::Ctx) -> Result<Option<nails::Response>> + Send + Sync>;
 
@@ -295,20 +295,16 @@ fn strings(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| (*s).to_string()).collect()
 }
 
-static CONFIG: RwLock<Option<StorageConfig>> = RwLock::new(None);
-
 pub fn config() -> StorageConfig {
-    CONFIG.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone().unwrap_or_default()
+    crate::with_runtime(|rt| rt.config.clone())
 }
 
 pub fn set_config(cfg: StorageConfig) {
-    *CONFIG.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cfg);
+    crate::with_runtime_mut(|rt| rt.config = cfg);
 }
 
 pub fn configure(f: impl FnOnce(&mut StorageConfig)) {
-    let mut guard = CONFIG.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let cfg = guard.get_or_insert_with(StorageConfig::default);
-    f(cfg);
+    crate::with_runtime_mut(|rt| f(&mut rt.config));
 }
 
 #[cfg(test)]

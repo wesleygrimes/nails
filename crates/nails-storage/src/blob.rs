@@ -1,5 +1,6 @@
 //! `ActiveStorage::Blob` model and `FixtureSet` test helper.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
@@ -26,6 +27,30 @@ const BLOB_SIGNED_ID_PURPOSE: &str = "blob_id";
 const BLOB_ATTACHABLE_PURPOSE: &str = "attachable";
 const ATTACHABLE_EXPIRES_IN: Duration = Duration::from_hours(1);
 const PROTECTED_METADATA_KEYS: &[&str] = &["identified", "analyzed", "composed"];
+
+thread_local! {
+    static STAGED_BYTES: RefCell<Vec<(String, Arc<[u8]>)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Temporarily serves in-memory bytes for `key` on the current thread so immediate analyzers
+/// and variants can inspect a blob before its post-commit storage upload completes.
+pub(crate) fn with_staged_bytes<T>(key: &str, bytes: Arc<[u8]>, f: impl FnOnce() -> T) -> T {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            STAGED_BYTES.with(|stack| {
+                let _ = stack.borrow_mut().pop();
+            });
+        }
+    }
+    STAGED_BYTES.with(|stack| stack.borrow_mut().push((key.to_string(), bytes)));
+    let _guard = Guard;
+    f()
+}
+
+fn staged_bytes_for(key: &str) -> Option<Arc<[u8]>> {
+    STAGED_BYTES.with(|stack| stack.borrow().iter().rev().find(|(k, _)| k == key).map(|(_, b)| Arc::clone(b)))
+}
 
 /// Options for [`Blob::create_and_upload`] and [`Blob::build_after_unfurling`].
 #[derive(Clone, Debug)]
@@ -118,9 +143,6 @@ pub struct Blob {
     pub byte_size: i64,
     pub checksum: Option<String>,
     pub created_at: DateTime,
-    #[nails(transient)]
-    #[doc(hidden)]
-    pub local_bytes: Option<Arc<[u8]>>,
 }
 
 impl Validations for Blob {
@@ -420,29 +442,19 @@ impl Blob {
     // -- Servable ----------------------------------------------------------
 
     pub fn content_type_for_serving(&self) -> String {
-        if self.forcibly_serve_as_binary() {
-            config().binary_content_type
-        } else {
-            self.content_type.as_deref().map(media::canonical_media_type).filter(|c| !c.is_empty()).unwrap_or_else(|| config().binary_content_type)
-        }
+        media::content_type_for_serving(self.content_type.as_deref(), &config())
     }
 
     pub fn forced_disposition_for_serving(&self) -> Option<Disposition> {
-        (self.forcibly_serve_as_binary() || !self.is_allowed_inline()).then_some(Disposition::Attachment)
+        media::forced_disposition_for_serving(self.content_type.as_deref(), &config())
     }
 
     pub fn forcibly_serve_as_binary(&self) -> bool {
-        self.content_type.as_deref().is_some_and(|ct| {
-            let norm = media::canonical_media_type(ct);
-            config().content_types_to_serve_as_binary.iter().any(|b| b == &norm)
-        })
+        media::forcibly_serve_as_binary(self.content_type.as_deref(), &config())
     }
 
     pub fn is_allowed_inline(&self) -> bool {
-        self.content_type.as_deref().is_some_and(|ct| {
-            let norm = media::canonical_media_type(ct);
-            config().content_types_allowed_inline.iter().any(|a| a == &norm)
-        })
+        media::is_allowed_inline(self.content_type.as_deref(), &config())
     }
 
     pub fn service_metadata(&self) -> ServiceMetadata {
@@ -489,14 +501,14 @@ impl Blob {
     }
 
     pub fn download(&self) -> Result<Vec<u8>> {
-        if let Some(local) = &self.local_bytes {
+        if let Some(local) = staged_bytes_for(&self.key) {
             return Ok(local.to_vec());
         }
         self.service()?.download(&self.key)
     }
 
     pub fn download_stream(&self, on_chunk: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
-        if let Some(local) = &self.local_bytes {
+        if let Some(local) = staged_bytes_for(&self.key) {
             for chunk in local.chunks(media::DEFAULT_CHUNK_SIZE) {
                 on_chunk(chunk)?;
             }
@@ -506,7 +518,7 @@ impl Blob {
     }
 
     pub fn download_chunk(&self, range: std::ops::Range<u64>) -> Result<Vec<u8>> {
-        if let Some(local) = &self.local_bytes {
+        if let Some(local) = staged_bytes_for(&self.key) {
             let start = usize::try_from(range.start).unwrap_or(usize::MAX).min(local.len());
             let end = usize::try_from(range.end).unwrap_or(usize::MAX).min(local.len());
             return Ok(local[start..end].to_vec());
@@ -516,7 +528,7 @@ impl Blob {
 
     pub fn open<T>(&self, tmpdir: Option<&Path>, mut f: impl FnMut(&Path) -> Result<T>) -> Result<T> {
         let suffix = self.tempfile_extension();
-        if let Some(local) = &self.local_bytes {
+        if let Some(local) = staged_bytes_for(&self.key) {
             let mut builder = TempFileBuilder::new();
             builder.prefix("ActiveStorage-");
             if !suffix.is_empty() {
@@ -526,7 +538,7 @@ impl Blob {
                 Some(dir) => builder.tempfile_in(dir)?,
                 None => builder.tempfile()?,
             };
-            file.write_all(local)?;
+            file.write_all(&local)?;
             file.flush()?;
             return f(file.path());
         }

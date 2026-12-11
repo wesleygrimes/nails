@@ -151,6 +151,15 @@ pub fn rails_preview_path(preview: &Preview, opts: &RouteUrlOptions) -> Result<S
     representation_path_with_mode(preview.blob(), &preview.variation().key()?, StorageRouteMode::Default, opts)
 }
 
+fn extract_blob_parts(value: &minijinja::Value) -> Option<(i64, String)> {
+    let id = value.get_attr("id").ok().and_then(|v| v.as_i64())?;
+    let filename = value.get_attr("filename").ok().and_then(|v| v.as_str().map(str::to_string))?;
+    value.get_attr("key").ok().and_then(|v| v.as_str().map(str::to_string))?;
+    value.get_attr("service_name").ok().and_then(|v| v.as_str().map(str::to_string))?;
+    value.get_attr("byte_size").ok().and_then(|v| v.as_i64())?;
+    Some((id, filename))
+}
+
 /// Resolves a `MiniJinja` template value (a serialized `Blob`, `Attachment`,
 /// `PreloadedAttachment`, `Variant`, `Preview`, or `Representation`) into a route path.
 pub(crate) fn resolve_view_path(
@@ -164,32 +173,41 @@ pub(crate) fn resolve_view_path(
     if value.get_attr("__nails_storage_kind").ok().and_then(|v| v.as_str().map(str::to_string)).as_deref() == Some("representation") {
         let blob_id = value.get_attr("blob_id").ok().and_then(|v| v.as_i64())?;
         let vkey = value.get_attr("variation_key").ok().and_then(|v| v.as_str().map(str::to_string))?;
-        if let Some(filename) = value.get_attr("filename").ok().and_then(|v| v.as_str().map(str::to_string)) {
-            return Some(representation_path_from_parts(blob_id, &filename, &vkey, mode, &opts).map_err(|e| e.to_string()));
-        }
-        return Some(Blob::find(blob_id).and_then(|b| representation_path_with_mode(&b, &vkey, mode, &opts)).map_err(|e| e.to_string()));
+        let filename = value.get_attr("filename").ok().and_then(|v| v.as_str().map(str::to_string));
+        return Some(match filename {
+            Some(fname) => representation_path_from_parts(blob_id, &fname, &vkey, mode, &opts).map_err(|e| e.to_string()),
+            None => Blob::find(blob_id).and_then(|b| representation_path_with_mode(&b, &vkey, mode, &opts)).map_err(|e| e.to_string()),
+        });
     }
     if let Ok(nested) = value.get_attr("blob")
-        && let Some(id) = nested.get_attr("id").ok().and_then(|v| v.as_i64())
+        && let Some((id, filename)) = extract_blob_parts(&nested)
     {
-        if let Some(filename) = nested.get_attr("filename").ok().and_then(|v| v.as_str().map(str::to_string)) {
-            return Some(blob_path_from_parts(id, &filename, mode, &opts).map_err(|e| e.to_string()));
-        }
-        return Some(Blob::find(id).and_then(|b| blob_path_with_mode(&b, mode, &opts)).map_err(|e| e.to_string()));
+        return Some(blob_path_from_parts(id, &filename, mode, &opts).map_err(|e| e.to_string()));
     }
     if let Some(blob_id) = value.get_attr("blob_id").ok().and_then(|v| v.as_i64())
         && value.get_attr("record_type").ok().and_then(|v| v.as_str().map(str::to_string)).is_some()
+        && value.get_attr("record_id").ok().and_then(|v| v.as_i64()).is_some()
+        && value.get_attr("name").ok().and_then(|v| v.as_str().map(str::to_string)).is_some()
     {
         return Some(Blob::find(blob_id).and_then(|b| blob_path_with_mode(&b, mode, &opts)).map_err(|e| e.to_string()));
     }
-    if let Some(id) = value.get_attr("id").ok().and_then(|v| v.as_i64())
-        && value.get_attr("key").ok().and_then(|v| v.as_str().map(str::to_string)).is_some()
-        && value.get_attr("service_name").ok().and_then(|v| v.as_str().map(str::to_string)).is_some()
-    {
-        if let Some(filename) = value.get_attr("filename").ok().and_then(|v| v.as_str().map(str::to_string)) {
-            return Some(blob_path_from_parts(id, &filename, mode, &opts).map_err(|e| e.to_string()));
-        }
-        return Some(Blob::find(id).and_then(|b| blob_path_with_mode(&b, mode, &opts)).map_err(|e| e.to_string()));
+    if let Some((id, filename)) = extract_blob_parts(value) {
+        return Some(blob_path_from_parts(id, &filename, mode, &opts).map_err(|e| e.to_string()));
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_view_path_ignores_unrelated_models_with_key_and_service_name() {
+        let unrelated = minijinja::Value::from_serialize(serde_json::json!({
+            "id": 7,
+            "key": "api_key_abc",
+            "service_name": "stripe"
+        }));
+        assert!(resolve_view_path(&unrelated, StorageRouteMode::Default, None, None).is_none());
+    }
 }

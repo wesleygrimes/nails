@@ -273,14 +273,12 @@ impl Variant {
 
     pub fn content_type_for_serving(&self) -> Result<String> {
         let ct = self.content_type()?;
-        if config().content_types_to_serve_as_binary.iter().any(|b| b == &ct) { Ok(config().binary_content_type) } else { Ok(ct) }
+        Ok(media::content_type_for_serving(Some(&ct), &config()))
     }
 
     pub fn forced_disposition_for_serving(&self) -> Result<Option<Disposition>> {
         let ct = self.content_type()?;
-        let binary = config().content_types_to_serve_as_binary.iter().any(|b| b == &ct);
-        let inline = config().content_types_allowed_inline.iter().any(|a| a == &ct);
-        Ok((binary || !inline).then_some(Disposition::Attachment))
+        Ok(media::forced_disposition_for_serving(Some(&ct), &config()))
     }
 
     pub fn record(&self) -> Result<Option<VariantRecord>> {

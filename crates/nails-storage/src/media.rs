@@ -218,6 +218,32 @@ pub fn canonical_media_type(ct: &str) -> String {
     ct.split(';').next().unwrap_or(ct).trim().to_ascii_lowercase()
 }
 
+pub(crate) fn forcibly_serve_as_binary(content_type: Option<&str>, cfg: &crate::config::StorageConfig) -> bool {
+    content_type.is_some_and(|ct| {
+        let norm = canonical_media_type(ct);
+        cfg.content_types_to_serve_as_binary.iter().any(|b| b == &norm)
+    })
+}
+
+pub(crate) fn is_allowed_inline(content_type: Option<&str>, cfg: &crate::config::StorageConfig) -> bool {
+    content_type.is_some_and(|ct| {
+        let norm = canonical_media_type(ct);
+        cfg.content_types_allowed_inline.iter().any(|a| a == &norm)
+    })
+}
+
+pub(crate) fn content_type_for_serving(content_type: Option<&str>, cfg: &crate::config::StorageConfig) -> String {
+    if forcibly_serve_as_binary(content_type, cfg) {
+        cfg.binary_content_type.clone()
+    } else {
+        content_type.map(canonical_media_type).filter(|c| !c.is_empty()).unwrap_or_else(|| cfg.binary_content_type.clone())
+    }
+}
+
+pub(crate) fn forced_disposition_for_serving(content_type: Option<&str>, cfg: &crate::config::StorageConfig) -> Option<nails::Disposition> {
+    (forcibly_serve_as_binary(content_type, cfg) || !is_allowed_inline(content_type, cfg)).then_some(nails::Disposition::Attachment)
+}
+
 pub fn mime_for_extension(ext: &str) -> Option<String> {
     let clean = ext.trim_start_matches('.').to_ascii_lowercase();
     match clean.as_str() {
@@ -452,5 +478,11 @@ mod tests {
         hasher.update(b"streamed ");
         hasher.update(b"payload");
         hasher.verify(&expected_sha).unwrap();
+
+        let cfg = crate::config::StorageConfig::default();
+        assert_eq!(content_type_for_serving(Some("TEXT/HTML; charset=utf-8"), &cfg), "application/octet-stream");
+        assert_eq!(forced_disposition_for_serving(Some("TEXT/HTML; charset=utf-8"), &cfg), Some(nails::Disposition::Attachment));
+        assert_eq!(content_type_for_serving(Some("IMAGE/PNG"), &cfg), "image/png");
+        assert_eq!(forced_disposition_for_serving(Some("IMAGE/PNG"), &cfg), None);
     }
 }

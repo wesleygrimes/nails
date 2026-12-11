@@ -237,10 +237,9 @@ impl DiskController {
             return c.head(404);
         }
         let cfg = config();
-        let norm_ct = payload.content_type.as_deref().map(crate::media::canonical_media_type);
-        let forced_binary = norm_ct.as_deref().is_some_and(|ct| cfg.content_types_to_serve_as_binary.iter().any(|b| b == ct));
-        let ct = if forced_binary { cfg.binary_content_type } else { norm_ct.filter(|s| !s.is_empty()).unwrap_or(cfg.binary_content_type) };
-        let disposition = if forced_binary && payload.disposition.starts_with("inline") {
+        let ct = crate::media::content_type_for_serving(payload.content_type.as_deref(), &cfg);
+        let force_attachment = crate::media::forced_disposition_for_serving(payload.content_type.as_deref(), &cfg).is_some();
+        let disposition = if force_attachment && payload.disposition.starts_with("inline") {
             payload.disposition.replacen("inline", "attachment", 1)
         } else {
             payload.disposition

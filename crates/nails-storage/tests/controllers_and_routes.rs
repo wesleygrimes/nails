@@ -6,7 +6,7 @@ use nails::migration::Migration;
 use nails::prelude::*;
 use nails::testing::{IntegrationTest, fixture_file_upload, json};
 use nails_storage::prelude::*;
-use nails_storage::{CreateBlobOptions, StorageConfig, Transformations};
+use nails_storage::{CreateBlobOptions, Transformations};
 
 #[nails::model]
 #[has_one_attached(avatar)]
@@ -72,10 +72,7 @@ fn application() -> Application {
             r.get("/profiles/:id/views", show_views);
         })
         .storage(|s| {
-            nails_storage::install_with(s, |cfg: &mut StorageConfig| {
-                let next = std::mem::take(cfg).add_disk_service("test", app_root().path().join("storage"), false).service("test");
-                *cfg = next;
-            });
+            nails_storage::install_with(s, |cfg| cfg.add_disk_service("test", app_root().path().join("storage"), false).service("test"));
         })
 }
 

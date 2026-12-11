@@ -286,35 +286,35 @@ impl ServiceRegistry {
     }
 }
 
-static REGISTRY: RwLock<Option<Arc<ServiceRegistry>>> = RwLock::new(None);
-static DEFAULT_SERVICE: RwLock<Option<Arc<dyn Service>>> = RwLock::new(None);
-
 pub fn install_registry(registry: Arc<ServiceRegistry>, default_service: Option<Arc<dyn Service>>) {
-    *REGISTRY.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(registry);
-    *DEFAULT_SERVICE.write().unwrap_or_else(std::sync::PoisonError::into_inner) = default_service;
+    crate::with_runtime_mut(|rt| {
+        if let Some(svc) = default_service {
+            let name = svc.name().to_string();
+            registry.register(name.clone(), svc);
+            rt.config.service = Some(name);
+        }
+        rt.registry = registry;
+    });
 }
 
 pub fn set_default_service(service: Arc<dyn Service>) {
-    let name = service.name().to_string();
-    let reg = registry();
-    reg.register(name, Arc::clone(&service));
-    *DEFAULT_SERVICE.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(service);
+    crate::with_runtime_mut(|rt| {
+        let name = service.name().to_string();
+        rt.registry.register(name.clone(), service);
+        rt.config.service = Some(name);
+    });
 }
 
 pub fn registry() -> Arc<ServiceRegistry> {
-    if let Some(r) = REGISTRY.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
-        return r;
-    }
-    let fresh = Arc::new(ServiceRegistry::new(BTreeMap::new()));
-    *REGISTRY.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&fresh));
-    fresh
+    crate::with_runtime(|rt| Arc::clone(&rt.registry))
 }
 
 pub fn default_service() -> Result<Arc<dyn Service>> {
-    if let Some(svc) = DEFAULT_SERVICE.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
-        return Ok(svc);
-    }
-    Err(Error::Storage(StorageError::Configuration("No Active Storage service configured. Call `.storage(nails_storage::install)`.".into())))
+    let (name, reg) = crate::with_runtime(|rt| (rt.config.service.clone(), Arc::clone(&rt.registry)));
+    let Some(name) = name.filter(|s| !s.is_empty()) else {
+        return Err(Error::Storage(StorageError::Configuration("No Active Storage service configured. Call `.storage(nails_storage::install)`.".into())));
+    };
+    reg.fetch(&name)
 }
 
 pub fn fetch_service(name: Option<&str>) -> Result<Arc<dyn Service>> {

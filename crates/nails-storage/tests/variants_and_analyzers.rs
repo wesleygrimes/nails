@@ -8,7 +8,7 @@ use nails::storage::StorageError;
 use nails::testing::{perform_enqueued_jobs, setup};
 use nails_storage::prelude::*;
 use nails_storage::processing::{Analyzer, ImageAnalyzer, Previewer};
-use nails_storage::{AttachableInput, CreateBlobOptions, ProcessMode, StorageConfig, Transformations, VariantProcessor, VariantRecord, configure};
+use nails_storage::{AttachableInput, CreateBlobOptions, ProcessMode, Transformations, VariantProcessor, VariantRecord, configure};
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -67,10 +67,10 @@ fn application() -> Application {
             });
         })])
         .storage(|s| {
-            nails_storage::install_with(s, |cfg: &mut StorageConfig| {
-                let mut next = std::mem::take(cfg).add_disk_service("test", app_root().path().join("storage"), false).service("test");
-                next.previewers.insert(0, Arc::new(StubPdfPreviewer));
-                *cfg = next;
+            nails_storage::install_with(s, |cfg| {
+                let mut cfg = cfg.add_disk_service("test", app_root().path().join("storage"), false).service("test");
+                cfg.previewers.insert(0, Arc::new(StubPdfPreviewer));
+                cfg
             });
         })
 }

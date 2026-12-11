@@ -207,7 +207,7 @@ pub fn model(args: TokenStream, input: TokenStream) -> TokenStream {
         ];
         if has_attachments {
             let attachments = format_ident!("{}", ATTACHMENTS_FIELD);
-            injected.push(quote! { #[nails(skip)] #[doc(hidden)] pub #attachments: ::nails_storage::AttachmentChanges });
+            injected.push(quote! { #[nails(skip)] #[doc(hidden)] pub #attachments: ::nails_storage::__private::AttachmentChanges });
         }
         for field in injected {
             match syn::Field::parse_named.parse2(field) {
@@ -970,27 +970,27 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             }
 
             fn analyze_attachments(&mut self) -> ::nails::Result<()> {
-                ::nails_storage::attached::analyze_all(self)
+                ::nails_storage::__private::analyze_all(self)
             }
 
             fn save_attachments(&mut self) -> ::nails::Result<()> {
-                ::nails_storage::attached::save_all(self)
+                ::nails_storage::__private::save_all(self)
             }
 
             fn take_pending_attachment_uploads(&mut self) -> Option<Box<dyn FnOnce() -> ::nails::Result<()>>> {
-                ::nails_storage::attached::take_uploads(self)
+                ::nails_storage::__private::take_uploads(self)
             }
 
             fn upload_pending_attachments(&mut self) -> ::nails::Result<()> {
-                ::nails_storage::attached::upload_pending(self)
+                ::nails_storage::__private::upload_pending(self)
             }
 
             fn assign_uploaded_files(&mut self, attributes: &::nails::Params) {
-                ::nails_storage::attached::assign_from_params(self, attributes);
+                ::nails_storage::__private::assign_from_params(self, attributes);
             }
         }
     });
-    let attached_destroy = has_attachments.then(|| quote! { ::nails_storage::attached::destroy_all_attachments(self)?; });
+    let attached_destroy = has_attachments.then(|| quote! { ::nails_storage::__private::destroy_all_attachments(self)?; });
     let attached_trait_and_methods = has_attachments.then(|| {
         let reflection_builders = has_attached.iter().map(|a| {
             let name_str = a.name.to_string();
@@ -1056,7 +1056,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             let name_str = a.name.to_string();
             if let Some(fn_ident) = &a.service_fn {
                 Some(quote! {
-                    #name_str => Ok(::nails_storage::attached::into_optional_service_name(self.#fn_ident())),
+                    #name_str => Ok(::nails_storage::__private::into_optional_service_name(self.#fn_ident())),
                 })
             } else {
                 a.service.as_ref().map(|svc| {
@@ -1098,15 +1098,15 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                         T: Into<::nails_storage::AttachableInput>,
                     {
                         let list: Vec<::nails_storage::AttachableInput> = attachables.into_iter().map(Into::into).collect();
-                        ::nails_storage::attached::set_many(self, #name_str, list);
+                        ::nails_storage::__private::set_many(self, #name_str, list);
                     }
 
                     pub fn #attachments_method(&self) -> ::nails::Result<Vec<::nails_storage::Attachment>> {
-                        ::nails_storage::attached::load_attachments(self, #name_str)
+                        ::nails_storage::__private::load_attachments(self, #name_str)
                     }
 
                     pub fn #blobs_method(&self) -> ::nails::Result<Vec<::nails_storage::Blob>> {
-                        ::nails_storage::attached::load_blobs(self, #name_str)
+                        ::nails_storage::__private::load_blobs(self, #name_str)
                     }
                 }
             } else {
@@ -1128,15 +1128,15 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                     }
 
                     pub fn #setter(&mut self, attachable: impl Into<::nails_storage::AttachableInput>) {
-                        ::nails_storage::attached::set_one(self, #name_str, attachable.into());
+                        ::nails_storage::__private::set_one(self, #name_str, attachable.into());
                     }
 
                     pub fn #attachment_method(&self) -> ::nails::Result<Option<::nails_storage::Attachment>> {
-                        ::nails_storage::attached::load_attachment(self, #name_str)
+                        ::nails_storage::__private::load_attachment(self, #name_str)
                     }
 
                     pub fn #blob_method(&self) -> ::nails::Result<Option<::nails_storage::Blob>> {
-                        ::nails_storage::attached::load_blob(self, #name_str)
+                        ::nails_storage::__private::load_blob(self, #name_str)
                     }
                 }
             }
@@ -1144,17 +1144,17 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
 
         quote! {
             impl ::nails_storage::HasAttachments for #ident {
-                fn attachment_changes(&self) -> &::nails_storage::AttachmentChanges {
+                fn attachment_changes(&self) -> &::nails_storage::__private::AttachmentChanges {
                     &self.__nails_attachments
                 }
 
-                fn attachment_changes_mut(&mut self) -> &mut ::nails_storage::AttachmentChanges {
+                fn attachment_changes_mut(&mut self) -> &mut ::nails_storage::__private::AttachmentChanges {
                     &mut self.__nails_attachments
                 }
 
                 fn attachment_reflections() -> Vec<::nails_storage::AttachmentReflection> {
                     let reflections = vec![ #( #reflection_builders ),* ];
-                    ::nails_storage::register_model_reflections(&reflections);
+                    ::nails_storage::__private::register_model_reflections(&reflections);
                     reflections
                 }
 

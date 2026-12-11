@@ -8,7 +8,7 @@ use nails::prelude::*;
 use nails::storage::StorageError;
 use nails::testing::{assert_enqueued_jobs, assert_queries_count, perform_enqueued_jobs, setup};
 use nails_storage::prelude::*;
-use nails_storage::{AnalyzeMode, AttachmentDependent, AttachmentMacro, CreateBlobOptions, DirectUploadBlobOptions, FixtureSet, StorageConfig};
+use nails_storage::{AnalyzeMode, AttachmentDependent, AttachmentMacro, CreateBlobOptions, DirectUploadBlobOptions, FixtureSet};
 
 #[nails::model]
 #[has_one_attached(avatar)]
@@ -60,12 +60,10 @@ fn application() -> Application {
             });
         })])
         .storage(|s| {
-            nails_storage::install_with(s, |cfg: &mut StorageConfig| {
-                let next = std::mem::take(cfg)
-                    .add_disk_service("test", app_root().path().join("primary"), false)
+            nails_storage::install_with(s, |cfg| {
+                cfg.add_disk_service("test", app_root().path().join("primary"), false)
                     .add_disk_service("secondary", app_root().path().join("secondary"), false)
-                    .service("test");
-                *cfg = next;
+                    .service("test")
             });
         })
 }
@@ -527,4 +525,14 @@ fn regression_strict_loading_pending_appends_key_reservation_shared_purge_and_di
 
     // 7. Schema migration runs idempotently after boot-time ensure_tables()
     nails::migration::apply_schema(nails_storage::schema::define_schema).unwrap();
+
+    // 8. detach() / purge() clears staged pending changes so save() does not re-attach them
+    let mut staged = User { name: "Staged".into(), region: "us".into(), ..User::default() };
+    staged.save().unwrap();
+    staged.set_avatar(Attachable::new(b"unsaved".to_vec(), "unsaved.txt"));
+    assert!(staged.avatar_ref().is_attached().unwrap());
+    staged.avatar().detach().unwrap();
+    assert!(!staged.avatar_ref().is_attached().unwrap(), "detach() must clear staged pending change");
+    staged.save().unwrap();
+    assert!(!staged.avatar_ref().is_attached().unwrap(), "save() after detach() must not persist cleared pending change");
 }

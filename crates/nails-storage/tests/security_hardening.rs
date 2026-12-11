@@ -3,8 +3,8 @@ use std::sync::OnceLock;
 use nails::Application;
 use nails::prelude::*;
 use nails::testing::IntegrationTest;
+use nails_storage::CreateBlobOptions;
 use nails_storage::prelude::*;
-use nails_storage::{CreateBlobOptions, StorageConfig};
 
 fn app_root() -> &'static tempfile::TempDir {
     static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
@@ -17,13 +17,11 @@ fn app_root() -> &'static tempfile::TempDir {
 
 fn application() -> Application {
     Application::new("storage_security_test").storage(|s| {
-        nails_storage::install_with(s, |cfg: &mut StorageConfig| {
-            let next = std::mem::take(cfg)
-                .add_disk_service("test", app_root().path().join("storage"), false)
+        nails_storage::install_with(s, |cfg| {
+            cfg.add_disk_service("test", app_root().path().join("storage"), false)
                 .service("test")
                 .allowed_hosts(["app.example.test"])
-                .authorize_direct_uploads(|c| if c.cookies.signed("user_id").as_deref() == Some("42") { Ok(None) } else { Ok(Some(c.head(401)?)) });
-            *cfg = next;
+                .authorize_direct_uploads(|c| if c.cookies.signed("user_id").as_deref() == Some("42") { Ok(None) } else { Ok(Some(c.head(401)?)) })
         });
     })
 }
