@@ -164,6 +164,14 @@ impl Table {
         self.indexes.push((vec![type_column, id_column], false));
     }
 
+    /// `t.references :blob, foreign_key: { to_table: :active_storage_blobs }`:
+    /// a `NOT NULL` bigint foreign key with a custom column name and target table, plus an index.
+    pub fn references_table(&mut self, column: &str, to_table: &str) -> &mut Column {
+        self.indexes.push((vec![column.to_string()], false));
+        self.columns.push(Column { references: Some(to_table.to_string()), null: false, ..Column::new(column, "bigint") });
+        self.columns.last_mut().unwrap()
+    }
+
     pub fn index(&mut self, columns: &[&str], unique: bool) {
         self.indexes.push((columns.iter().map(ToString::to_string).collect(), unique));
     }
@@ -171,12 +179,12 @@ impl Table {
 
 #[derive(Clone, Debug)]
 enum Op {
-    CreateTable { name: String, columns: Vec<Column>, indexes: Vec<(Vec<String>, bool)> },
+    CreateTable { name: String, columns: Vec<Column>, indexes: Vec<(Vec<String>, bool)>, if_not_exists: bool },
     DropTable { name: String },
     AddColumn { table: String, column: Column },
     RemoveColumn { table: String, column: String, definition: Option<Column> },
     RenameColumn { table: String, from: String, to: String },
-    AddIndex { table: String, columns: Vec<String>, unique: bool },
+    AddIndex { table: String, columns: Vec<String>, unique: bool, if_not_exists: bool },
     RemoveIndex { table: String, columns: Vec<String> },
     Execute { up: String, down: Option<String> },
 }
@@ -192,7 +200,14 @@ impl Schema {
     pub fn create_table(&mut self, name: &str, f: impl FnOnce(&mut Table)) {
         let mut t = Table::default();
         f(&mut t);
-        self.ops.push(Op::CreateTable { name: name.into(), columns: t.columns, indexes: t.indexes });
+        self.ops.push(Op::CreateTable { name: name.into(), columns: t.columns, indexes: t.indexes, if_not_exists: false });
+    }
+
+    /// Idempotent `create_table(..., if_not_exists: true)` (also applies `IF NOT EXISTS` to inline indexes).
+    pub fn create_table_if_not_exists(&mut self, name: &str, f: impl FnOnce(&mut Table)) {
+        let mut t = Table::default();
+        f(&mut t);
+        self.ops.push(Op::CreateTable { name: name.into(), columns: t.columns, indexes: t.indexes, if_not_exists: true });
     }
 
     pub fn drop_table(&mut self, name: &str) {
@@ -223,7 +238,11 @@ impl Schema {
     }
 
     pub fn add_index(&mut self, table: &str, columns: &[&str], unique: bool) {
-        self.ops.push(Op::AddIndex { table: table.into(), columns: columns.iter().map(ToString::to_string).collect(), unique });
+        self.ops.push(Op::AddIndex { table: table.into(), columns: columns.iter().map(ToString::to_string).collect(), unique, if_not_exists: false });
+    }
+
+    pub fn add_index_if_not_exists(&mut self, table: &str, columns: &[&str], unique: bool) {
+        self.ops.push(Op::AddIndex { table: table.into(), columns: columns.iter().map(ToString::to_string).collect(), unique, if_not_exists: true });
     }
 
     pub fn remove_index(&mut self, table: &str, columns: &[&str]) {
@@ -234,6 +253,22 @@ impl Schema {
     pub fn execute(&mut self, up: &str, down: Option<&str>) {
         self.ops.push(Op::Execute { up: up.into(), down: down.map(Into::into) });
     }
+}
+
+/// Applies a [`Schema`] builder directly to the current connection (used for
+/// boot-time schema preparation without recording a migration version).
+pub fn apply_schema(change: impl FnOnce(&mut Schema)) -> Result<()> {
+    let mut schema = Schema::default();
+    change(&mut schema);
+    with_connection(|c| {
+        let dialect = c.dialect();
+        for op in &schema.ops {
+            for sql in op.up_sql(dialect) {
+                c.execute(&sql, &[])?;
+            }
+        }
+        Ok(())
+    })
 }
 
 /// One column for `add_column` / `remove_column`.
@@ -286,16 +321,17 @@ impl Op {
 
     fn up_sql(&self, dialect: Dialect) -> Vec<String> {
         match self {
-            Op::CreateTable { name, columns, indexes } => {
+            Op::CreateTable { name, columns, indexes, if_not_exists } => {
                 let id = match dialect {
                     Dialect::Sqlite => "\"id\" integer PRIMARY KEY AUTOINCREMENT NOT NULL",
                     Dialect::Postgres => "\"id\" bigserial PRIMARY KEY",
                 };
                 let mut cols = vec![id.to_string()];
                 cols.extend(columns.iter().map(|c| c.to_sql(dialect)));
-                let mut sql = vec![format!("CREATE TABLE \"{name}\" ({})", cols.join(", "))];
+                let clause = if *if_not_exists { "IF NOT EXISTS " } else { "" };
+                let mut sql = vec![format!("CREATE TABLE {clause}\"{name}\" ({})", cols.join(", "))];
                 for (columns, unique) in indexes {
-                    sql.extend(Op::AddIndex { table: name.clone(), columns: columns.clone(), unique: *unique }.up_sql(dialect));
+                    sql.extend(Op::AddIndex { table: name.clone(), columns: columns.clone(), unique: *unique, if_not_exists: *if_not_exists }.up_sql(dialect));
                 }
                 sql
             }
@@ -303,16 +339,17 @@ impl Op {
             Op::AddColumn { table, column } => {
                 let mut sql = vec![format!("ALTER TABLE \"{table}\" ADD \"{}\" {}", column.name, column.to_sql(dialect).split_once(' ').unwrap().1)];
                 if column.references.is_some() {
-                    sql.extend(Op::AddIndex { table: table.clone(), columns: vec![column.name.clone()], unique: false }.up_sql(dialect));
+                    sql.extend(Op::AddIndex { table: table.clone(), columns: vec![column.name.clone()], unique: false, if_not_exists: false }.up_sql(dialect));
                 }
                 sql
             }
             Op::RemoveColumn { table, column, .. } => vec![format!("ALTER TABLE \"{table}\" DROP COLUMN \"{column}\"")],
             Op::RenameColumn { table, from, to } => vec![format!("ALTER TABLE \"{table}\" RENAME COLUMN \"{from}\" TO \"{to}\"")],
-            Op::AddIndex { table, columns, unique } => {
+            Op::AddIndex { table, columns, unique, if_not_exists } => {
                 let cols = columns.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", ");
                 let kind = if *unique { "UNIQUE INDEX" } else { "INDEX" };
-                vec![format!("CREATE {kind} \"{}\" ON \"{table}\" ({cols})", index_name(table, columns))]
+                let clause = if *if_not_exists { "IF NOT EXISTS " } else { "" };
+                vec![format!("CREATE {kind} {clause}\"{}\" ON \"{table}\" ({cols})", index_name(table, columns))]
             }
             Op::RemoveIndex { table, columns } => vec![format!("DROP INDEX \"{}\"", index_name(table, columns))],
             Op::Execute { up, .. } => vec![up.clone()],

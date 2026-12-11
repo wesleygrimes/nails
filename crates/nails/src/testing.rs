@@ -72,6 +72,7 @@ impl Drop for TestTransaction {
             }
             crate::mailer::clear_deliveries();
             crate::i18n::clear_thread_locale();
+            crate::cache::local_cache::clear_all_for_thread();
             PERFORMED_LOG.with(|log| log.borrow_mut().clear());
         }
     }
@@ -138,6 +139,46 @@ pub fn fixture_id(label: &str) -> i64 {
 /// `posts(:one)` is `fixture::<Post>("one")`.
 pub fn fixture<M: Model>(label: &str) -> M {
     M::find(fixture_id(label)).unwrap_or_else(|e| panic!("fixture {}({label:?}) not found: {e}", M::TABLE))
+}
+
+/// `fixture_file_upload("racecar.jpg", "image/jpeg")`: builds an [`crate::UploadedFile`]
+/// from `test/fixtures/files/<path>` (or `<path>` directly when absolute/present).
+pub fn fixture_file_upload(path: impl AsRef<Path>, content_type: Option<&str>) -> crate::UploadedFile {
+    let path = path.as_ref();
+    let resolved = if path.is_absolute() || path.exists() {
+        path.to_path_buf()
+    } else if let Some(app) = crate::app::current() {
+        let candidate = app.root.join("test/fixtures/files").join(path);
+        if candidate.exists() { candidate } else { Path::new("test/fixtures/files").join(path) }
+    } else {
+        Path::new("test/fixtures/files").join(path)
+    };
+    crate::UploadedFile::from_path(&resolved, content_type).unwrap_or_else(|e| panic!("fixture_file_upload({}): {e}", resolved.display()))
+}
+
+fn encode_multipart(params: &[(&str, String)], files: &[(&str, &crate::UploadedFile)]) -> (String, Vec<u8>) {
+    let boundary = format!("----NailsBoundary{}", crate::jobs::backend::uuid_v4().replace('-', ""));
+    let mut body = Vec::new();
+    for (name, value) in params {
+        body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"\r\n\r\n", name.replace('"', "\\\"")).as_bytes());
+        body.extend_from_slice(value.as_bytes());
+        body.extend_from_slice(b"\r\n");
+    }
+    for (name, file) in files {
+        let ct = file.content_type.as_deref().unwrap_or("application/octet-stream");
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\nContent-Type: {ct}\r\n\r\n",
+                name.replace('"', "\\\""),
+                file.original_filename.replace('"', "\\\"")
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(file.bytes());
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={boundary}"), body)
 }
 
 fn yaml_to_value(v: &serde_yaml::Value) -> Value {
@@ -704,7 +745,7 @@ impl IntegrationTest {
         body: Vec<u8>,
         content_type: Option<&str>,
         accept: Option<&str>,
-        extra: &[(&str, &str)],
+        extra_headers: &[(&str, &str)],
     ) -> &Response {
         let (path, query) = path.split_once('?').map(|(p, q)| (p.to_string(), q.to_string())).unwrap_or((path.to_string(), String::new()));
         let mut headers = vec![("host".to_string(), "www.example.com".to_string())];
@@ -714,14 +755,15 @@ impl IntegrationTest {
         if let Some(a) = accept {
             headers.push(("accept".into(), a.into()));
         }
-        for (k, v) in extra {
+        for (k, v) in extra_headers {
             headers.push((k.to_ascii_lowercase(), (*v).to_string()));
         }
         if !self.cookies.is_empty() {
             headers.push(("cookie".into(), self.cookie_header()));
         }
-        let request = Request { method: method.into(), path, query_string: query, headers, remote_ip: "127.0.0.1".into(), trusted_proxy: true };
-        let response = crate::app::dispatch(self.app.clone(), request, body);
+        let request = Request { method: method.into(), path, query_string: query, headers, body: vec![], remote_ip: "127.0.0.1".into(), trusted_proxy: true };
+        let mut response = crate::app::dispatch(self.app.clone(), request, body);
+        response.materialize_stream();
         for (k, v) in &response.headers {
             if k == "set-cookie" {
                 self.store_cookie(v);
@@ -778,18 +820,44 @@ impl IntegrationTest {
         self.request_with_headers("GET", path, vec![], None, None, headers)
     }
 
+    pub fn head(&mut self, path: &str) -> &Response {
+        self.request("HEAD", path, vec![], None, None)
+    }
     /// `post posts_url, params: { post: { title: "x" } }` is
     /// `t.post(&t.path("posts"), &[("post[title]", "x".into())])`.
     pub fn post(&mut self, path: &str, params: &[(&str, String)]) -> &Response {
         self.request("POST", path, Self::form(params), Some("application/x-www-form-urlencoded"), None)
     }
 
+    /// Submits a `multipart/form-data` POST with scalar fields and [`crate::UploadedFile`] parts.
+    pub fn post_multipart(&mut self, path: &str, params: &[(&str, String)], files: &[(&str, &crate::UploadedFile)]) -> &Response {
+        let (ct, body) = encode_multipart(params, files);
+        self.request("POST", path, body, Some(&ct), None)
+    }
+
     pub fn patch(&mut self, path: &str, params: &[(&str, String)]) -> &Response {
         self.request("PATCH", path, Self::form(params), Some("application/x-www-form-urlencoded"), None)
     }
 
+    /// Submits a `multipart/form-data` PATCH with scalar fields and [`crate::UploadedFile`] parts.
+    pub fn patch_multipart(&mut self, path: &str, params: &[(&str, String)], files: &[(&str, &crate::UploadedFile)]) -> &Response {
+        let (ct, body) = encode_multipart(params, files);
+        self.request("PATCH", path, body, Some(&ct), None)
+    }
+
     pub fn put(&mut self, path: &str, params: &[(&str, String)]) -> &Response {
         self.request("PUT", path, Self::form(params), Some("application/x-www-form-urlencoded"), None)
+    }
+
+    /// Submits a `multipart/form-data` PUT with scalar fields and [`crate::UploadedFile`] parts.
+    pub fn put_multipart(&mut self, path: &str, params: &[(&str, String)], files: &[(&str, &crate::UploadedFile)]) -> &Response {
+        let (ct, body) = encode_multipart(params, files);
+        self.request("PUT", path, body, Some(&ct), None)
+    }
+
+    /// Sends a raw binary PUT request with explicit headers (e.g. for direct uploads).
+    pub fn put_raw(&mut self, path: &str, body: Vec<u8>, headers: &[(&str, &str)]) -> &Response {
+        self.request_with_headers("PUT", path, body, None, None, headers)
     }
 
     pub fn delete(&mut self, path: &str) -> &Response {

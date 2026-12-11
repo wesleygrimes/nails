@@ -78,6 +78,7 @@ pub struct Route {
     pub action: String,
     segments: Vec<Segment>,
     name_prefix: String,
+    pub(crate) skip_csrf: bool,
     pub(crate) handler: Handler,
 }
 
@@ -85,6 +86,13 @@ impl Route {
     /// `as: :name`
     pub fn as_(&mut self, name: &str) -> &mut Self {
         self.name = Some(format!("{}{name}", self.name_prefix));
+        self
+    }
+
+    /// `skip_forgery_protection` for routes authenticated by a signed token (such
+    /// as Active Storage disk direct uploads).
+    pub fn skip_csrf(&mut self) -> &mut Self {
+        self.skip_csrf = true;
         self
     }
 
@@ -292,6 +300,7 @@ impl Routes {
             controller_class,
             action,
             name_prefix: self.scope.name.clone(),
+            skip_csrf: false,
             handler,
         });
         self.routes.last_mut().unwrap()

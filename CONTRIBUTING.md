@@ -46,7 +46,7 @@ Every issue template applies default labels (`bug`, `enhancement`, or
 `rails parity`). Maintainers triage issues using this label set:
 
 - **Kind:** `bug`, `enhancement`, `rails parity`, `documentation`, `tests`, `production`
-- **Area:** `area:nails`, `area:cli`, `area:macros`, `area:queue`, `area:cable`
+- **Area:** `area:nails`, `area:cli`, `area:macros`, `area:queue`, `area:cable`, `area:storage`
 - **Entry points:** `good first issue` (self-contained, clear "Done when", no
   cross-crate API design needed) and `help wanted`
 - **CI:** `ci-failure` (opened automatically when `main` breaks; takes priority
@@ -164,7 +164,9 @@ Stop the disposable container afterward with `docker stop nails-dev-postgres`.
 | [nails-cli](crates/nails-cli/src) | The `nails` executable, commands, generators and templates |
 | [nails-macros](crates/nails-macros/src) | The `#[nails::model]` and `#[nails::channel]` procedural macros |
 | [nails-cable](crates/nails-cable/src) | Solid Cable, PostgreSQL, and Redis Action Cable adapters |
+| [nails-cache](crates/nails-cache/src) | Solid Cache (SQLite/PostgreSQL), Redis, and Memcached cache stores |
 | [nails-queue](crates/nails-queue/src) | Database-backed jobs, workers and scheduling |
+| [nails-storage](crates/nails-storage/src) | Active Storage attachments, Disk/Mirror/S3/GCS services, variants, previews, analyzers and direct uploads |
 
 ## Style
 

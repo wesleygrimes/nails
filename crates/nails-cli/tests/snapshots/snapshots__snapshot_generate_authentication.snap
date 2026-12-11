@@ -561,6 +561,8 @@ pub fn application() -> nails::Application {
         .mailer_previews(app::mailers::previews::register)
         .jobs(app::jobs::register)
         .cable(app::channels::register)
+        .cache(nails_cache::install)
+        .storage(nails_storage::install)
         .migrations(migrate::all())
         .seeds(seeds::run)
 }

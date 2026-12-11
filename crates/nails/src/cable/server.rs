@@ -851,7 +851,15 @@ mod tests {
         if let Some(fp) = forwarded_proto {
             headers.push(("x-forwarded-proto".into(), fp.into()));
         }
-        Request { method: "GET".into(), path: "/cable".into(), query_string: String::new(), headers, remote_ip: "127.0.0.1".into(), trusted_proxy }
+        Request {
+            method: "GET".into(),
+            path: "/cable".into(),
+            query_string: String::new(),
+            headers,
+            body: vec![],
+            remote_ip: "127.0.0.1".into(),
+            trusted_proxy,
+        }
     }
 
     #[test]

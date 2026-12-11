@@ -10,8 +10,12 @@ use syn::{Data, DeriveInput, Fields, Ident, LitStr, Path, parse_macro_input};
 const RAW_FIELD: &str = "__nails_raw";
 const MODEL_FIELD: &str = "__nails_model";
 const MODEL_NAME_FIELD: &str = "__nails_model_name";
+const CACHE_KEY_FIELD: &str = "__nails_cache_key";
+const CACHE_VERSION_FIELD: &str = "__nails_cache_version";
 /// The field `#[nails::model]` adds to hold column values as last loaded or saved.
 const DIRTY_FIELD: &str = "__nails_dirty";
+/// The field `#[nails::model]` adds when a model declares `has_one_attached` / `has_many_attached`.
+const ATTACHMENTS_FIELD: &str = "__nails_attachments";
 
 /// Methods of `Model`, `Validations`, `Callbacks`, `ToParam` and `Serialize`,
 /// which an enum's generated methods must not shadow.
@@ -195,12 +199,18 @@ pub fn model(args: TokenStream, input: TokenStream) -> TokenStream {
     if let Data::Struct(data) = &mut input.data
         && let Fields::Named(fields) = &mut data.fields
     {
+        let has_attachments = input.attrs.iter().any(|a| a.path().is_ident("has_one_attached") || a.path().is_ident("has_many_attached"));
         let raw = format_ident!("{}", RAW_FIELD);
         let dirty = format_ident!("{}", DIRTY_FIELD);
-        for field in [
+        let mut injected = vec![
             quote! { #[nails(skip)] #[doc(hidden)] pub #raw: ::nails::record::RawAttributes },
             quote! { #[nails(skip)] #[doc(hidden)] pub #dirty: ::nails::record::Dirty },
-        ] {
+        ];
+        if has_attachments {
+            let attachments = format_ident!("{}", ATTACHMENTS_FIELD);
+            injected.push(quote! { #[nails(skip)] #[doc(hidden)] pub #attachments: ::nails_storage::__private::AttachmentChanges });
+        }
+        for field in injected {
             match syn::Field::parse_named.parse2(field) {
                 Ok(field) => fields.named.push(field),
                 Err(err) => return err.to_compile_error().into(),
@@ -212,7 +222,7 @@ pub fn model(args: TokenStream, input: TokenStream) -> TokenStream {
 }
 
 #[doc(hidden)]
-#[proc_macro_derive(Model, attributes(nails, has_many, has_one, belongs_to))]
+#[proc_macro_derive(Model, attributes(nails, has_many, has_one, belongs_to, has_one_attached, has_many_attached))]
 pub fn derive_model(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     match expand(input) {
@@ -241,6 +251,49 @@ struct BelongsTo {
     touch: bool,
 }
 
+struct VariantSpec {
+    name: String,
+    process: Option<String>,
+    entries: Vec<(String, proc_macro2::TokenStream)>,
+}
+
+struct HasAttached {
+    name: Ident,
+    many: bool,
+    dependent: String,
+    service: Option<String>,
+    service_fn: Option<Ident>,
+    analyze: Option<String>,
+    strict_loading: bool,
+    variants: Vec<VariantSpec>,
+}
+
+fn parse_json_expr(input: syn::parse::ParseStream<'_>) -> syn::Result<proc_macro2::TokenStream> {
+    if input.peek(syn::token::Bracket) {
+        let content;
+        syn::bracketed!(content in input);
+        let mut items = Vec::new();
+        while !content.is_empty() {
+            items.push(parse_json_expr(&content)?);
+            if content.peek(syn::Token![,]) {
+                let _ = content.parse::<syn::Token![,]>()?;
+            }
+        }
+        return Ok(quote! { ::nails::__private::serde_json::json!([ #(#items),* ]) });
+    }
+    if input.peek(syn::Token![-]) {
+        let _: syn::Token![-] = input.parse()?;
+        let lit: syn::Lit = input.parse()?;
+        return match lit {
+            syn::Lit::Int(i) => Ok(quote! { ::nails::__private::serde_json::json!(-#i) }),
+            syn::Lit::Float(f) => Ok(quote! { ::nails::__private::serde_json::json!(-#f) }),
+            other => Err(syn::Error::new_spanned(other, "expected integer or float after `-`")),
+        };
+    }
+    let lit: syn::Lit = input.parse()?;
+    Ok(quote! { ::nails::__private::serde_json::json!(#lit) })
+}
+
 fn last_ident(path: &Path) -> String {
     path.segments.last().map_or_default(|s| s.ident.to_string())
 }
@@ -254,6 +307,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let mut has_secure_password = false;
     let mut default_order: Option<LitStr> = None;
     let mut has_many = vec![];
+    let mut has_attached: Vec<HasAttached> = vec![];
     let mut enums: Vec<(Ident, Vec<LitStr>)> = vec![];
     for attr in &input.attrs {
         if attr.path().is_ident("nails") {
@@ -328,6 +382,81 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 return Err(syn::Error::new_spanned(attr, message));
             }
             has_many.push(assoc);
+        } else if attr.path().is_ident("has_one_attached") || attr.path().is_ident("has_many_attached") {
+            let many = attr.path().is_ident("has_many_attached");
+            let mut spec: Option<HasAttached> = None;
+            attr.parse_nested_meta(|meta| {
+                if meta.path.is_ident("dependent") {
+                    let v = meta.value()?.parse::<Ident>()?.to_string();
+                    if !["purge_later", "purge", "none"].contains(&v.as_str()) {
+                        return Err(meta.error("expected `dependent = purge_later`, `purge` or `none`"));
+                    }
+                    spec.as_mut().ok_or_else(|| meta.error("name the attachment first"))?.dependent = v;
+                } else if meta.path.is_ident("service") {
+                    let v = meta.value()?.parse::<LitStr>()?.value();
+                    spec.as_mut().ok_or_else(|| meta.error("name the attachment first"))?.service = Some(v);
+                } else if meta.path.is_ident("service_fn") {
+                    let v = meta.value()?.parse::<Ident>()?;
+                    spec.as_mut().ok_or_else(|| meta.error("name the attachment first"))?.service_fn = Some(v);
+                } else if meta.path.is_ident("analyze") {
+                    let v = meta.value()?.parse::<Ident>()?.to_string();
+                    if !["later", "immediately", "lazily"].contains(&v.as_str()) {
+                        return Err(meta.error("expected `analyze = later`, `immediately` or `lazily`"));
+                    }
+                    spec.as_mut().ok_or_else(|| meta.error("name the attachment first"))?.analyze = Some(v);
+                } else if meta.path.is_ident("strict_loading") {
+                    let val = if meta.input.peek(syn::Token![=]) { meta.value()?.parse::<syn::LitBool>()?.value() } else { true };
+                    spec.as_mut().ok_or_else(|| meta.error("name the attachment first"))?.strict_loading = val;
+                } else if meta.path.is_ident("variant") {
+                    let mut variant_name: Option<String> = None;
+                    let mut process: Option<String> = None;
+                    let mut entries: Vec<(String, proc_macro2::TokenStream)> = Vec::new();
+                    meta.parse_nested_meta(|vmeta| {
+                        if variant_name.is_none() && !vmeta.input.peek(syn::Token![=]) {
+                            let ident = vmeta.path.get_ident().ok_or_else(|| vmeta.error("expected variant name"))?;
+                            variant_name = Some(ident.to_string());
+                            return Ok(());
+                        }
+                        let key = vmeta.path.get_ident().ok_or_else(|| vmeta.error("expected transformation option name"))?.to_string();
+                        if key == "process" {
+                            let v = vmeta.value()?.parse::<Ident>()?.to_string();
+                            if !["lazily", "later", "immediately"].contains(&v.as_str()) {
+                                return Err(vmeta.error("expected `process = lazily`, `later` or `immediately`"));
+                            }
+                            process = Some(v);
+                        } else if key == "preprocessed" {
+                            let b = vmeta.value()?.parse::<syn::LitBool>()?.value();
+                            process = Some(if b { "later".into() } else { "lazily".into() });
+                        } else {
+                            let expr = parse_json_expr(vmeta.value()?)?;
+                            entries.push((key, expr));
+                        }
+                        Ok(())
+                    })?;
+                    let vname = variant_name.ok_or_else(|| meta.error("expected `variant(name, ...)`"))?;
+                    spec.as_mut().ok_or_else(|| meta.error("name the attachment first"))?.variants.push(VariantSpec { name: vname, process, entries });
+                } else if spec.is_none() {
+                    let name = meta.path.get_ident().cloned().ok_or_else(|| meta.error("expected an attachment name"))?;
+                    spec = Some(HasAttached {
+                        name,
+                        many,
+                        dependent: "purge_later".into(),
+                        service: None,
+                        service_fn: None,
+                        analyze: None,
+                        strict_loading: false,
+                        variants: Vec::new(),
+                    });
+                } else {
+                    return Err(meta.error("expected `dependent`, `service`, `service_fn`, `analyze`, `strict_loading` or `variant(...)`"));
+                }
+                Ok(())
+            })?;
+            let spec = spec.ok_or_else(|| syn::Error::new_spanned(attr, "expected #[has_one_attached(name)] or #[has_many_attached(name)]"))?;
+            if spec.service.is_some() && spec.service_fn.is_some() {
+                return Err(syn::Error::new_spanned(attr, "specify either `service` or `service_fn`, not both"));
+            }
+            has_attached.push(spec);
         }
     }
     let param_key = cruet::to_snake_case(&model_name);
@@ -341,14 +470,21 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
 
     let mut belongs_to = vec![];
     let mut skipped = vec![];
+    let mut transient = vec![];
     for f in &fields.named {
         for attr in f.attrs.iter().filter(|a| a.path().is_ident("nails")) {
             attr.parse_nested_meta(|meta| {
-                if !meta.path.is_ident("skip") {
-                    return Err(meta.error("expected `skip`"));
+                if meta.path.is_ident("skip") {
+                    skipped.push(f.ident.clone().unwrap());
+                    Ok(())
+                } else if meta.path.is_ident("transient") {
+                    let ident = f.ident.clone().unwrap();
+                    skipped.push(ident.clone());
+                    transient.push(ident);
+                    Ok(())
+                } else {
+                    Err(meta.error("expected `skip` or `transient`"))
                 }
-                skipped.push(f.ident.clone().unwrap());
-                Ok(())
             })?;
         }
         for attr in f.attrs.iter().filter(|a| a.path().is_ident("belongs_to")) {
@@ -411,7 +547,10 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let columns: Vec<_> = stored.iter().copied().filter(|f| *f != "id").collect();
     let column_names: Vec<String> = columns.iter().map(ToString::to_string).collect();
     // With has_secure_password, `password` is assigned through `set_password`.
-    let assignable: Vec<_> = skipped.iter().filter(|f| *f != RAW_FIELD && *f != DIRTY_FIELD && !(has_secure_password && *f == "password")).collect();
+    let assignable: Vec<_> = skipped
+        .iter()
+        .filter(|f| *f != RAW_FIELD && *f != DIRTY_FIELD && *f != ATTACHMENTS_FIELD && !transient.contains(f) && !(has_secure_password && *f == "password"))
+        .collect();
     let assignable_names: Vec<String> = assignable.iter().map(ToString::to_string).collect();
     let serialized: Vec<_> = stored.iter().copied().filter(|f| !(has_secure_password && *f == "password_digest")).collect();
     let serialized_names: Vec<String> = serialized.iter().map(ToString::to_string).collect();
@@ -823,6 +962,234 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         quote! { None }
     };
 
+    let cache_version_body = if has_updated {
+        quote! { ::nails::record::model_cache_version_from(self, &::nails::record::to_value(&self.updated_at)) }
+    } else {
+        quote! { ::std::option::Option::None }
+    };
+
+    let has_attachments = !has_attached.is_empty();
+    let attached_model_hooks = has_attachments.then(|| {
+        quote! {
+            fn has_pending_attachment_changes(&self) -> bool {
+                !self.__nails_attachments.is_empty()
+            }
+
+            fn analyze_attachments(&mut self) -> ::nails::Result<()> {
+                ::nails_storage::__private::analyze_all(self)
+            }
+
+            fn save_attachments(&mut self) -> ::nails::Result<()> {
+                ::nails_storage::__private::save_all(self)
+            }
+
+            fn take_pending_attachment_uploads(&mut self) -> Option<Box<dyn FnOnce() -> ::nails::Result<()>>> {
+                ::nails_storage::__private::take_uploads(self)
+            }
+
+            fn upload_pending_attachments(&mut self) -> ::nails::Result<()> {
+                ::nails_storage::__private::upload_pending(self)
+            }
+
+            fn assign_uploaded_files(&mut self, attributes: &::nails::Params) {
+                ::nails_storage::__private::assign_from_params(self, attributes);
+            }
+        }
+    });
+    let attached_destroy = has_attachments.then(|| quote! { ::nails_storage::__private::destroy_all_attachments(self)?; });
+    let attached_trait_and_methods = has_attachments.then(|| {
+        let reflection_builders = has_attached.iter().map(|a| {
+            let name_str = a.name.to_string();
+            let macro_kind = if a.many {
+                quote! { ::nails_storage::AttachmentMacro::HasManyAttached }
+            } else {
+                quote! { ::nails_storage::AttachmentMacro::HasOneAttached }
+            };
+            let dependent = match a.dependent.as_str() {
+                "purge" => quote! { ::nails_storage::AttachmentDependent::Purge },
+                "none" => quote! { ::nails_storage::AttachmentDependent::None },
+                _ => quote! { ::nails_storage::AttachmentDependent::PurgeLater },
+            };
+            let service = if let Some(s) = &a.service {
+                quote! { Some(#s.to_string()) }
+            } else {
+                quote! { None }
+            };
+            let analyze = match a.analyze.as_deref() {
+                Some("immediately") => quote! { Some(::nails_storage::AnalyzeMode::Immediately) },
+                Some("later") => quote! { Some(::nails_storage::AnalyzeMode::Later) },
+                Some("lazily") => quote! { Some(::nails_storage::AnalyzeMode::Lazily) },
+                _ => quote! { None },
+            };
+            let strict_loading = a.strict_loading;
+            let variant_adds = a.variants.iter().map(|v| {
+                let vname = &v.name;
+                let process = match v.process.as_deref() {
+                    Some("immediately") => quote! { ::nails_storage::ProcessMode::Immediately },
+                    Some("later") => quote! { ::nails_storage::ProcessMode::Later },
+                    _ => quote! { ::nails_storage::ProcessMode::Lazily },
+                };
+                let sets = v.entries.iter().map(|(k, val)| {
+                    quote! { t.set(#k, #val); }
+                });
+                quote! {
+                    {
+                        let mut t = ::nails_storage::Transformations::new();
+                        #( #sets )*
+                        r.add_variant(#vname, ::nails_storage::NamedVariant::new(t, #process));
+                    }
+                }
+            });
+            quote! {
+                {
+                    let mut r = ::nails_storage::AttachmentReflection::new(
+                        #model_name,
+                        #name_str,
+                        #macro_kind,
+                        #dependent,
+                        #service,
+                        #analyze,
+                        #strict_loading,
+                    );
+                    r.set_table(<Self as ::nails::Model>::TABLE);
+                    #( #variant_adds )*
+                    r
+                }
+            }
+        });
+
+        let service_arms = has_attached.iter().filter_map(|a| {
+            let name_str = a.name.to_string();
+            if let Some(fn_ident) = &a.service_fn {
+                Some(quote! {
+                    #name_str => Ok(::nails_storage::__private::into_optional_service_name(self.#fn_ident())),
+                })
+            } else {
+                a.service.as_ref().map(|svc| {
+                    quote! {
+                        #name_str => Ok(Some(#svc.to_string())),
+                    }
+                })
+            }
+        });
+
+        let methods = has_attached.iter().map(|a| {
+            let name = &a.name;
+            let name_str = name.to_string();
+            let ref_method = format_ident!("{}_ref", name);
+            let setter = format_ident!("set_{}", name);
+            let with_attached = format_ident!("with_attached_{}", name);
+            let preload_const = format_ident!("WITH_ATTACHED_{}", name_str.to_uppercase());
+            if a.many {
+                let attachments_method = format_ident!("{}_attachments", name);
+                let blobs_method = format_ident!("{}_blobs", name);
+                quote! {
+                    pub const #preload_const: ::nails_storage::WithAttachedMany<Self> = ::nails_storage::WithAttachedMany::new(#name_str);
+
+                    pub fn #with_attached() -> ::nails::Relation<Self> {
+                        <Self as ::nails::Model>::query().includes(Self::#preload_const)
+                    }
+
+                    pub fn #name(&mut self) -> ::nails_storage::AttachedMany<'_, Self> {
+                        ::nails_storage::AttachedMany::new(#name_str, self)
+                    }
+
+                    pub fn #ref_method(&self) -> ::nails_storage::AttachedManyRef<'_, Self> {
+                        ::nails_storage::AttachedManyRef::new(#name_str, self)
+                    }
+
+                    pub fn #setter<I, T>(&mut self, attachables: I)
+                    where
+                        I: IntoIterator<Item = T>,
+                        T: Into<::nails_storage::AttachableInput>,
+                    {
+                        let list: Vec<::nails_storage::AttachableInput> = attachables.into_iter().map(Into::into).collect();
+                        ::nails_storage::__private::set_many(self, #name_str, list);
+                    }
+
+                    pub fn #attachments_method(&self) -> ::nails::Result<Vec<::nails_storage::Attachment>> {
+                        ::nails_storage::__private::load_attachments(self, #name_str)
+                    }
+
+                    pub fn #blobs_method(&self) -> ::nails::Result<Vec<::nails_storage::Blob>> {
+                        ::nails_storage::__private::load_blobs(self, #name_str)
+                    }
+                }
+            } else {
+                let attachment_method = format_ident!("{}_attachment", name);
+                let blob_method = format_ident!("{}_blob", name);
+                quote! {
+                    pub const #preload_const: ::nails_storage::WithAttachedOne<Self> = ::nails_storage::WithAttachedOne::new(#name_str);
+
+                    pub fn #with_attached() -> ::nails::Relation<Self> {
+                        <Self as ::nails::Model>::query().includes(Self::#preload_const)
+                    }
+
+                    pub fn #name(&mut self) -> ::nails_storage::AttachedOne<'_, Self> {
+                        ::nails_storage::AttachedOne::new(#name_str, self)
+                    }
+
+                    pub fn #ref_method(&self) -> ::nails_storage::AttachedOneRef<'_, Self> {
+                        ::nails_storage::AttachedOneRef::new(#name_str, self)
+                    }
+
+                    pub fn #setter(&mut self, attachable: impl Into<::nails_storage::AttachableInput>) {
+                        ::nails_storage::__private::set_one(self, #name_str, attachable.into());
+                    }
+
+                    pub fn #attachment_method(&self) -> ::nails::Result<Option<::nails_storage::Attachment>> {
+                        ::nails_storage::__private::load_attachment(self, #name_str)
+                    }
+
+                    pub fn #blob_method(&self) -> ::nails::Result<Option<::nails_storage::Blob>> {
+                        ::nails_storage::__private::load_blob(self, #name_str)
+                    }
+                }
+            }
+        });
+
+        quote! {
+            impl ::nails_storage::HasAttachments for #ident {
+                fn attachment_changes(&self) -> &::nails_storage::__private::AttachmentChanges {
+                    &self.__nails_attachments
+                }
+
+                fn attachment_changes_mut(&mut self) -> &mut ::nails_storage::__private::AttachmentChanges {
+                    &mut self.__nails_attachments
+                }
+
+                fn attachment_reflections() -> Vec<::nails_storage::AttachmentReflection> {
+                    vec![ #( #reflection_builders ),* ]
+                }
+
+                fn resolve_service_name(&self, name: &str) -> ::nails::Result<Option<String>> {
+                    match name {
+                        #( #service_arms )*
+                        _ => Ok(None),
+                    }
+                }
+            }
+
+            ::nails_storage::__private::inventory::submit! {
+                ::nails_storage::__private::ModelReflectionRegistration {
+                    build: <#ident as ::nails_storage::HasAttachments>::attachment_reflections,
+                }
+            }
+
+            impl #ident {
+                pub fn reflect_on_all_attachments() -> Vec<::nails_storage::AttachmentReflection> {
+                    <Self as ::nails_storage::HasAttachments>::attachment_reflections()
+                }
+
+                pub fn reflect_on_attachment(name: &str) -> Option<::nails_storage::AttachmentReflection> {
+                    Self::reflect_on_all_attachments().into_iter().find(|r| r.name == name)
+                }
+
+                #( #methods )*
+            }
+        }
+    });
+
     let callbacks_impl = (!has_callbacks).then(|| quote! { impl ::nails::Callbacks for #ident {} });
 
     Ok(quote! {
@@ -893,6 +1260,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
 
             fn destroy_dependents(&self) -> ::nails::Result<()> {
                 #( #dependents )*
+                #attached_destroy
                 Ok(())
             }
 
@@ -901,6 +1269,8 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 #( #belongs_to_syncs )*
                 Ok(())
             }
+
+            #attached_model_hooks
         }
 
         impl #ident {
@@ -909,6 +1279,8 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             #( #enum_methods )*
             #secure_password_methods
         }
+
+        #attached_trait_and_methods
 
         #callbacks_impl
 
@@ -922,12 +1294,24 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             }
         }
 
+        impl ::nails::CacheKey for #ident {
+            fn cache_key(&self) -> String {
+                ::nails::record::model_cache_key(self)
+            }
+
+            fn cache_version(&self) -> Option<String> {
+                #cache_version_body
+            }
+        }
+
         impl ::nails::__private::serde::Serialize for #ident {
             fn serialize<S: ::nails::__private::serde::Serializer>(&self, serializer: S) -> ::std::result::Result<S::Ok, S::Error> {
                 use ::nails::__private::serde::ser::SerializeStruct;
                 let raw = self.__nails_raw.for_forms();
                 let view = ::nails::record::serializing_for_view();
-                let mut state = serializer.serialize_struct(#model_name, #field_count + raw.is_some() as usize + (view as usize) * 2)?;
+                let cache_version = if view { <Self as ::nails::CacheKey>::cache_version(self) } else { ::std::option::Option::None };
+                let view_fields = if view { 3 + usize::from(cache_version.is_some()) } else { 0 };
+                let mut state = serializer.serialize_struct(#model_name, #field_count + usize::from(raw.is_some()) + view_fields)?;
                 #( state.serialize_field(#serialized_names, &self.#serialized)?; )*
                 if let Some(raw) = raw {
                     state.serialize_field(#RAW_FIELD, raw)?;
@@ -935,6 +1319,10 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 if view {
                     state.serialize_field(#MODEL_FIELD, #param_key)?;
                     state.serialize_field(#MODEL_NAME_FIELD, #model_name)?;
+                    state.serialize_field(#CACHE_KEY_FIELD, &::nails::record::model_cache_key(self))?;
+                    if let Some(ref version) = cache_version {
+                        state.serialize_field(#CACHE_VERSION_FIELD, version)?;
+                    }
                 }
                 state.end()
             }

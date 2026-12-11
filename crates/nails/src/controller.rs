@@ -91,16 +91,65 @@ fn missing(c: &Ctx) -> Result<Response> {
     Err(Error::ActionNotFound(format!("The action '{}' could not be found for {}", c.action_name, c.controller_class)))
 }
 
-#[derive(Clone, Debug)]
+/// Streaming body producer for [`Response::stream`], invoked on a blocking
+/// worker thread with a chunk sink so large responses stream with backpressure
+/// instead of buffering into memory.
+pub type BodyStream = Box<dyn FnOnce(&mut dyn FnMut(Vec<u8>) -> Result<()>) -> Result<()> + Send>;
+
+#[derive(Clone)]
 pub struct Response {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    stream: Option<std::sync::Arc<std::sync::Mutex<Option<BodyStream>>>>,
+}
+
+impl std::fmt::Debug for Response {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Response")
+            .field("status", &self.status)
+            .field("headers", &self.headers)
+            .field("body", &self.body)
+            .field("stream", &self.is_streaming())
+            .finish()
+    }
 }
 
 impl Response {
     pub fn new(status: u16, content_type: &str, body: impl Into<Vec<u8>>) -> Self {
-        Self { status, headers: vec![("content-type".into(), content_type.into())], body: body.into() }
+        Self { status, headers: vec![("content-type".into(), content_type.into())], body: body.into(), stream: None }
+    }
+
+    /// Creates a streaming response whose body is emitted chunk-by-chunk from `producer`.
+    pub fn stream(status: u16, content_type: &str, producer: impl FnOnce(&mut dyn FnMut(Vec<u8>) -> Result<()>) -> Result<()> + Send + 'static) -> Self {
+        Self {
+            status,
+            headers: vec![("content-type".into(), content_type.into())],
+            body: Vec::new(),
+            stream: Some(std::sync::Arc::new(std::sync::Mutex::new(Some(Box::new(producer))))),
+        }
+    }
+
+    pub fn is_streaming(&self) -> bool {
+        self.stream.as_ref().is_some_and(|s| s.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some())
+    }
+
+    pub(crate) fn take_stream(&mut self) -> Option<BodyStream> {
+        self.stream.take().and_then(|s| s.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take())
+    }
+
+    /// Collects a streaming response into `self.body` (used by `IntegrationTest`).
+    pub fn materialize_stream(&mut self) {
+        if let Some(stream) = self.take_stream() {
+            let mut out = Vec::new();
+            if let Err(e) = stream(&mut |chunk| {
+                out.extend_from_slice(&chunk);
+                Ok(())
+            }) {
+                crate::log(format!("Response stream failed: {e}"));
+            }
+            self.body = out;
+        }
     }
 
     pub fn html(status: u16, body: impl Into<Vec<u8>>) -> Self {
@@ -138,7 +187,7 @@ impl Response {
 }
 
 fn head(status: u16) -> Response {
-    if matches!(status, 100..=199 | 204 | 304) { Response { status, headers: vec![], body: vec![] } } else { Response::text(status, "") }
+    if matches!(status, 100..=199 | 204 | 304) { Response { status, headers: vec![], body: vec![], stream: None } } else { Response::text(status, "") }
 }
 
 /// `disposition:` for `send_data` and `send_file`.
@@ -166,7 +215,7 @@ const RFC_5987_ESCAPED: &AsciiSet = &TRADITIONAL_ESCAPED.add(b' ').remove(b'&');
 
 /// `ActionDispatch::Http::ContentDisposition.format`: an ASCII `filename=`
 /// for old clients and an RFC 6266 `filename*=` with the UTF-8 name.
-fn content_disposition(disposition: Disposition, filename: Option<&str>) -> String {
+pub fn content_disposition_header(disposition: Disposition, filename: Option<&str>) -> String {
     let kind = match disposition {
         Disposition::Attachment => "attachment",
         Disposition::Inline => "inline",
@@ -176,6 +225,10 @@ fn content_disposition(disposition: Disposition, filename: Option<&str>) -> Stri
     };
     let ascii: String = name.chars().map(|ch| if ch.is_ascii() { ch } else { '?' }).collect();
     format!("{kind}; filename=\"{}\"; filename*=UTF-8''{}", utf8_percent_encode(&ascii, TRADITIONAL_ESCAPED), utf8_percent_encode(name, RFC_5987_ESCAPED))
+}
+
+fn content_disposition(disposition: Disposition, filename: Option<&str>) -> String {
+    content_disposition_header(disposition, filename)
 }
 
 /// `ActiveSupport::Digest.hexdigest`: SHA-256, cut to 32 hex characters.
@@ -191,6 +244,8 @@ pub struct Request {
     pub path: String,
     pub query_string: String,
     pub headers: Vec<(String, String)>,
+    /// Raw request body bytes (`request.body`).
+    pub body: Vec<u8>,
     /// `request.remote_ip`: the client's address, read through trusted proxies.
     pub remote_ip: String,
     /// Whether the TCP peer is a trusted proxy, so `X-Forwarded-*` headers can be trusted.
@@ -267,7 +322,7 @@ impl Request {
 
     /// `request.base_url`: protocol, host and port, as the client saw them through the proxy.
     pub fn base_url(&self) -> String {
-        let protocol = if self.is_ssl() { "https" } else { "http" };
+        let protocol = self.protocol();
         format!("{protocol}://{}", self.host_with_port().unwrap_or("localhost"))
     }
 
@@ -309,6 +364,27 @@ impl Request {
             }
         }
         None
+    }
+
+    /// `request.protocol` without the `://` suffix (`"http"` or `"https"`).
+    pub fn protocol(&self) -> &'static str {
+        if self.is_ssl() { "https" } else { "http" }
+    }
+
+    /// `request.port`: explicit port from `Host`/`X-Forwarded-Host`, if present.
+    pub fn port(&self) -> Option<u16> {
+        let host = self.host_with_port()?;
+        host.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok())
+    }
+
+    /// `request.content_mime_type`: media type before any `; charset=...` parameter.
+    pub fn content_mime_type(&self) -> Option<&str> {
+        self.header("content-type").map(|ct| ct.split(';').next().unwrap_or(ct).trim()).filter(|s| !s.is_empty())
+    }
+
+    /// `request.content_length`: `Content-Length` header if present, else `self.body.len()`.
+    pub fn content_length(&self) -> usize {
+        self.header("content-length").and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(self.body.len())
     }
 }
 
@@ -360,6 +436,145 @@ pub struct Ctx {
     pub(crate) validators: Vec<(String, String)>,
     /// Per-request `default_url_options` merged into route helpers.
     pub(crate) default_url_options: BTreeMap<String, String>,
+    /// `Cache-Control` directive set by `expires_in`, `expires_now`, or `http_cache_forever`.
+    pub(crate) cache_control: Option<String>,
+    /// Controller-wide fragment cache key prefixes (`AbstractController::Caching::Fragments.fragment_cache_key`).
+    pub(crate) fragment_cache_keys: Vec<String>,
+    /// `request.session_options[:skip] = true` (prevents emitting a session `Set-Cookie`).
+    pub(crate) skip_session: bool,
+}
+
+/// Cache visibility directive for [`CacheControl`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CacheVisibility {
+    #[default]
+    Private,
+    Public,
+}
+
+/// Options for [`Ctx::expires_in`] (`ActionController::ConditionalGet#expires_in`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CacheControl {
+    /// Emits `Cache-Control: no-store` (mutually exclusive with `max-age` caching).
+    NoStore,
+    /// Emits `max-age=<duration>` with explicit visibility and revalidation directives.
+    Cacheable {
+        visibility: CacheVisibility,
+        must_revalidate: bool,
+        immutable: bool,
+        stale_while_revalidate: Option<Duration>,
+        stale_if_error: Option<Duration>,
+        s_maxage: Option<Duration>,
+    },
+}
+
+impl Default for CacheControl {
+    fn default() -> Self {
+        Self::private()
+    }
+}
+
+impl CacheControl {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn public() -> Self {
+        Self::Cacheable {
+            visibility: CacheVisibility::Public,
+            must_revalidate: false,
+            immutable: false,
+            stale_while_revalidate: None,
+            stale_if_error: None,
+            s_maxage: None,
+        }
+    }
+
+    pub fn private() -> Self {
+        Self::Cacheable {
+            visibility: CacheVisibility::Private,
+            must_revalidate: false,
+            immutable: false,
+            stale_while_revalidate: None,
+            stale_if_error: None,
+            s_maxage: None,
+        }
+    }
+
+    pub fn no_store(self, enabled: bool) -> Self {
+        if enabled {
+            Self::NoStore
+        } else {
+            match self {
+                Self::NoStore => Self::private(),
+                other @ Self::Cacheable { .. } => other,
+            }
+        }
+    }
+
+    pub fn must_revalidate(mut self, enabled: bool) -> Self {
+        if let Self::Cacheable { must_revalidate, .. } = &mut self {
+            *must_revalidate = enabled;
+        }
+        self
+    }
+
+    pub fn immutable(mut self, enabled: bool) -> Self {
+        if let Self::Cacheable { immutable, .. } = &mut self {
+            *immutable = enabled;
+        }
+        self
+    }
+
+    pub fn stale_while_revalidate(mut self, duration: Duration) -> Self {
+        if let Self::Cacheable { stale_while_revalidate, .. } = &mut self {
+            *stale_while_revalidate = Some(duration);
+        }
+        self
+    }
+
+    pub fn stale_if_error(mut self, duration: Duration) -> Self {
+        if let Self::Cacheable { stale_if_error, .. } = &mut self {
+            *stale_if_error = Some(duration);
+        }
+        self
+    }
+
+    pub fn s_maxage(mut self, duration: Duration) -> Self {
+        if let Self::Cacheable { s_maxage, .. } = &mut self {
+            *s_maxage = Some(duration);
+        }
+        self
+    }
+
+    fn header_value(&self, max_age: Duration) -> String {
+        match self {
+            Self::NoStore => "no-store".to_string(),
+            Self::Cacheable { visibility, must_revalidate, immutable, stale_while_revalidate, stale_if_error, s_maxage } => {
+                let vis = match visibility {
+                    CacheVisibility::Public => "public",
+                    CacheVisibility::Private => "private",
+                };
+                let mut parts = vec![format!("max-age={}", max_age.as_secs()), vis.to_string()];
+                if let Some(s_maxage) = s_maxage {
+                    parts.push(format!("s-maxage={}", s_maxage.as_secs()));
+                }
+                if *must_revalidate {
+                    parts.push("must-revalidate".to_string());
+                }
+                if let Some(swr) = stale_while_revalidate {
+                    parts.push(format!("stale-while-revalidate={}", swr.as_secs()));
+                }
+                if let Some(sie) = stale_if_error {
+                    parts.push(format!("stale-if-error={}", sie.as_secs()));
+                }
+                if *immutable {
+                    parts.push("immutable".to_string());
+                }
+                parts.join(", ")
+            }
+        }
+    }
 }
 
 /// Shared read access to per-request / per-connection typed `Current` values
@@ -429,6 +644,17 @@ impl Ctx {
 
     pub fn env(&self) -> &str {
         &self.app.env
+    }
+
+    /// Returns the booted [`AppState`].
+    pub fn app_state(&self) -> &Arc<AppState> {
+        &self.app
+    }
+
+    /// `request.session_options[:skip] = true`: omits `Set-Cookie` for the session
+    /// so CDNs and browsers can cache the response.
+    pub fn skip_session(&mut self) {
+        self.skip_session = true;
     }
 
     /// Rails' `Current` attributes: a value kept for the rest of this
@@ -556,6 +782,91 @@ impl Ctx {
         self.fresh_when(etag, last_modified).is_none()
     }
 
+    /// `expires_in 5.minutes, public: true`: sets the `Cache-Control` response header
+    /// for HTTP caching (applied to 2xx and 304 responses).
+    pub fn expires_in(&mut self, duration: Duration, options: CacheControl) {
+        self.cache_control = Some(options.header_value(duration));
+    }
+
+    /// Shorthand for `c.expires_in(duration, CacheControl::public())`.
+    pub fn expires_in_public(&mut self, duration: Duration) {
+        self.expires_in(duration, CacheControl::public());
+    }
+
+    /// `expires_now`: sets `Cache-Control: no-cache` so proxies and browsers revalidate.
+    pub fn expires_now(&mut self) {
+        self.cache_control = Some("no-cache".to_string());
+    }
+
+    /// `http_cache_forever(public: ...)`: marks the response immutable for 100 years.
+    pub fn http_cache_forever(&mut self, public: bool) {
+        // 100.years in Rails (`100 * 365.2425 * 24` hours = `3_155_695_200` seconds).
+        let hundred_years = Duration::from_hours(876_582);
+        let opts = if public { CacheControl::public() } else { CacheControl::private() }.immutable(true);
+        self.expires_in(hundred_years, opts);
+    }
+
+    /// Appends a controller-wide fragment cache key prefix (`fragment_cache_key "v1"`).
+    /// Included in all `read_fragment` / `write_fragment` / `expire_fragment` and
+    /// template `{% call cache(...) %}` keys for this request.
+    pub fn fragment_cache_key(&mut self, key: impl Into<String>) {
+        let key = key.into();
+        if !key.is_empty() {
+            self.fragment_cache_keys.push(key);
+        }
+    }
+
+    /// Computes the full fragment cache key (`combined_fragment_cache_key`):
+    /// `views[/RAILS_CACHE_ID|RAILS_APP_VERSION][/fragment_cache_keys...]/<key>`.
+    pub fn combined_fragment_cache_key(&self, key: &(impl crate::cache::CacheKey + ?Sized)) -> String {
+        crate::view::combined_fragment_cache_key(&self.fragment_cache_keys, &key.cache_key())
+    }
+
+    fn fragment_key(&self, key: &(impl crate::cache::CacheKey + ?Sized)) -> crate::view::FragmentKey {
+        crate::view::FragmentKey { key: self.combined_fragment_cache_key(key), version: key.cache_version() }
+    }
+
+    /// `read_fragment(key)` (`AbstractController::Caching::Fragments#read_fragment`).
+    pub fn read_fragment(&self, key: &(impl crate::cache::CacheKey + ?Sized)) -> Result<Option<String>> {
+        self.read_fragment_with(key, &crate::cache::CacheOptions::default())
+    }
+
+    pub fn read_fragment_with(&self, key: &(impl crate::cache::CacheKey + ?Sized), options: &crate::cache::CacheOptions) -> Result<Option<String>> {
+        crate::cache::store().read_with(&self.fragment_key(key), options)
+    }
+
+    /// `write_fragment(key, content)` (`AbstractController::Caching::Fragments#write_fragment`).
+    pub fn write_fragment(&self, key: &(impl crate::cache::CacheKey + ?Sized), content: &str) -> Result<bool> {
+        self.write_fragment_with(key, content, &crate::cache::CacheOptions::default())
+    }
+
+    pub fn write_fragment_with(&self, key: &(impl crate::cache::CacheKey + ?Sized), content: &str, options: &crate::cache::CacheOptions) -> Result<bool> {
+        crate::cache::store().write_with(&self.fragment_key(key), &content, options)
+    }
+
+    /// `fragment_exist?(key)` (`AbstractController::Caching::Fragments#fragment_exist?`).
+    pub fn fragment_exist(&self, key: &(impl crate::cache::CacheKey + ?Sized)) -> Result<bool> {
+        self.fragment_exist_with(key, &crate::cache::CacheOptions::default())
+    }
+
+    pub fn fragment_exist_with(&self, key: &(impl crate::cache::CacheKey + ?Sized), options: &crate::cache::CacheOptions) -> Result<bool> {
+        crate::cache::store().exist_with(&self.fragment_key(key), options)
+    }
+
+    /// `expire_fragment(key)` (`AbstractController::Caching::Fragments#expire_fragment`).
+    pub fn expire_fragment(&self, key: &(impl crate::cache::CacheKey + ?Sized)) -> Result<bool> {
+        self.expire_fragment_with(key, &crate::cache::CacheOptions::default())
+    }
+
+    pub fn expire_fragment_with(&self, key: &(impl crate::cache::CacheKey + ?Sized), options: &crate::cache::CacheOptions) -> Result<bool> {
+        crate::cache::store().delete_with(&self.fragment_key(key), options)
+    }
+
+    /// `expire_fragment(/pattern/)` (`AbstractController::Caching::Fragments#expire_fragment`).
+    pub fn expire_fragment_matched(&self, matcher: &regex::Regex) -> Result<()> {
+        crate::cache::store().delete_matched(matcher)
+    }
+
     /// `redirect_to posts_path` (302 Found).
     pub fn redirect_to(&mut self, location: impl AsRef<str>) -> Result<Response> {
         self.redirect_to_status(location, 302)
@@ -644,6 +955,7 @@ impl Ctx {
         crate::i18n::l(value)
     }
 
+    #[cfg(test)]
     pub(crate) fn csrf_token(&mut self) -> String {
         self.session.csrf_token()
     }
@@ -728,6 +1040,9 @@ mod tests {
             current: HashMap::new(),
             validators: Vec::new(),
             default_url_options: BTreeMap::new(),
+            cache_control: None,
+            fragment_cache_keys: Vec::new(),
+            skip_session: false,
         };
         assert_eq!(ctx.fresh_when(Some("v1"), None).map(|r| r.status), Some(304));
         assert!(ctx.fresh_when(Some("v2"), None).is_none());

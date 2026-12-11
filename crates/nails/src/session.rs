@@ -43,13 +43,18 @@ impl Session {
         self.changed
     }
 
+    pub(crate) fn generate_csrf_token() -> String {
+        let mut bytes = [0u8; 32];
+        rand::fill(&mut bytes);
+        B64.encode(bytes)
+    }
+
+    #[cfg(test)]
     pub(crate) fn csrf_token(&mut self) -> String {
         if let Some(t) = self.get("_csrf_token") {
             return t.to_string();
         }
-        let mut bytes = [0u8; 32];
-        rand::fill(&mut bytes);
-        let token = B64.encode(bytes);
+        let token = Self::generate_csrf_token();
         self.insert("_csrf_token", token.clone());
         token
     }

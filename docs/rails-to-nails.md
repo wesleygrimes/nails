@@ -16,13 +16,13 @@ there, not every option. Each gap links the one issue that tracks it.
 | Action View | done | |
 | Active Job and Solid Queue | done | |
 | Action Mailer | done | |
-| Testing | partial | `fixture_file_upload` and multipart posts ([#166](https://github.com/wesleygrimes/nails/issues/166), after Active Storage) |
+| Testing | done | |
 | Command line and generators | done | |
-| Active Storage | missing | [#7](https://github.com/wesleygrimes/nails/issues/7) |
+| Active Storage | done | |
 | Action Cable and Solid Cable | done | |
 | Action Text | missing | [#171](https://github.com/wesleygrimes/nails/issues/171) |
 | Action Mailbox | missing | [#172](https://github.com/wesleygrimes/nails/issues/172) |
-| Caching and Solid Cache | missing | [#169](https://github.com/wesleygrimes/nails/issues/169) |
+| Caching and Solid Cache | done | |
 | I18n | done | |
 | Hotwire | partial | Stimulus ([#173](https://github.com/wesleygrimes/nails/issues/173)) |
 | Kamal | missing | [#12](https://github.com/wesleygrimes/nails/issues/12) |
@@ -124,6 +124,7 @@ When a gap closes, update its row in the same pull request.
 | `render json: @post.errors, status: 422` | `c.render_json(422, &errors.as_json())` |
 | `send_data csv, filename: "posts.csv"`, `send_file path, disposition: :inline` | `c.send_data(csv, Some("posts.csv"), None, Disposition::Attachment)`, `c.send_file(path, None, Disposition::Inline)` (type guessed from the extension; the file is read into memory, not streamed) |
 | `fresh_when etag: @post, last_modified: @post.updated_at`, `stale?` | `if let Some(r) = c.fresh_when(Some(&key), Some(post.updated_at)) { return Ok(r); }` (304 for GET/HEAD; weak ETag), `c.is_stale(...)` |
+| `expires_in 5.minutes, public: true`, `expires_now`, `http_cache_forever` | `c.expires_in(Duration::from_secs(300), CacheControl::public())` (`s_maxage`, `must_revalidate`, `stale_while_revalidate`, `stale_if_error`, `immutable`), `c.expires_in_public(...)`, `c.expires_now()`, `c.http_cache_forever(true)` |
 | `rescue_from ActiveRecord::RecordNotFound, with: :not_found` | `fn rescue_from(c, error)` on the controller: match the error and return a response, or `Err(error)` for the default page |
 | `cookies.signed[:user_id]`, `cookies.encrypted[:token]` | `c.cookies.signed("user_id")`, `c.cookies.encrypted("token")` |
 | `config.filter_parameters += [:pin]` | `NAILS_FILTER_PARAMETERS=pin` (comma-separated, added to Rails' default list) |
@@ -194,6 +195,42 @@ When a gap closes, update its row in the same pull request.
 | `default_i18n_subject(user:)` in Action Mailer | `Mail::default_i18n_subject(&[("user", &name)])` (automatic `<mailer>.<action>.subject` lookup when no subject is set) |
 | `ActiveJob` locale preservation | `JobEnvelope::locale` captured on enqueue, restored via `with_locale` during `perform` (persisted by `nails-queue`) |
 
+## Caching and Solid Cache
+
+| Rails | Nails |
+|---|---|
+| `Rails.cache.read` / `write` / `fetch` / `delete` / `exist?` | `nails::cache::read`, `write`, `fetch`, `delete`, `exist` (or on a `Store`, plus `*_with` for `CacheOptions`: `expires_in`, `expires_at`, `version`, `race_condition_ttl`, `skip_nil`, `force`, `unless_exist`, `compress`, `compress_threshold`, `namespace`, `raw`) |
+| `fetch(key) { \|k, opts\| opts.expires_at = ... }` | `cache.fetch_with("key", &opts, \|k, write_opts\| { write_opts.set_expires_at(...); Ok(val) })` |
+| `read_multi`, `write_multi`, `fetch_multi`, `delete_multi` | same names on `Store` and `nails::cache` |
+| `increment`, `decrement`, `read_counter`, `write_counter` | same names on `Store` and `nails::cache` |
+| `delete_matched(/pattern/)`, `cleanup`, `clear` | `cache.delete_matched(&regex)`, `cache.cleanup()`, `cache.clear()` |
+| `post.cache_key`, `cache_version`, `cache_key_with_version` | same methods on every `#[nails::model]` (implements `CacheKey`, supporting recyclable cache keys) |
+| `Post.where(...).cache_key`, `cache_version`, `cache_key_with_version` | same methods on `Relation<M>`, plus `to_cache_key()` returning a recyclable `CollectionCacheKey` |
+| `<% cache @post do %>`, `cache_if`, `cache_unless`, `render partial:, collection:, cached: true` | `{% call cache(post) %}...{% endcall %}` (Russian doll nesting + template digest auto-invalidation), `cache_if`, `cache_unless`, `{{ render_collection("posts/post", posts, cached=true) }}` |
+| `ActiveRecord::Base.cache` / `uncached` (SQL query cache) | `nails::record::cache(\|\| ...)`, `nails::record::uncached(\|\| ...)`, `clear_query_cache()` (enabled automatically per HTTP request, cleared on writes/rollbacks) |
+| `bin/rails dev:cache` | `nails dev:cache` (toggles `tmp/caching-dev.txt` for `dev_cache: true` in `config/cache.yml`) |
+| `ActiveSupport::Cache::MemoryStore`, `FileStore`, `NullStore` | `MemoryStore` (LRU, 32 MiB default), `FileStore` (Adler-32 sharded atomic files with per-key sidecar lock), `NullStore` |
+| `ActiveSupport::Cache::MemCacheStore` | `nails_cache::MemCacheStore` (Memcached binary protocol, connection pool, Maglev clustering & failover, SASL PLAIN auth, multi-key `gets`, batched multi writes/deletes, `stats`, `nails new --cache=memcache`) |
+| `ActiveSupport::Cache::RedisCacheStore` | `nails_cache::RedisCacheStore` (`features = ["redis"]`, single-node, multi-node ring, Redis Cluster `MOVED`/`ASK`, TLS + Sentinel, `GETDEL`, `MGET`, pipelined `SET`, `UNLINK`, `SCAN` `delete_matched_glob`, `INCRBY` + `EXPIRE NX`, `stats`, `nails new --cache=redis`) |
+| `ActiveSupport::Cache::Strategy::LocalCache` | `store.with_local_cache(\|\| ...)` (also wraps every HTTP request automatically) |
+| `SolidCache::Store` / `config/cache.yml` | `nails-cache` crate (`nails_cache::install` + `config/cache.yml` / `nails new --cache=solid_cache\|redis\|memcache`: SQLite/PostgreSQL `solid_cache_entries`, Maglev consistent-hash sharding, FIFO expiry by `max_age` / `max_entries` / `max_size` with moving-average size estimation, background thread or `ExpiryJob`, failsafe with optional re-raise, optional AES-256-GCM encryption, `nails cache:status\|cache:clear\|cache:expire`) |
+
+## Active Storage
+
+| Rails | Nails |
+|---|---|
+| `has_one_attached :avatar` / `has_many_attached :photos` | `#[has_one_attached(avatar)]` / `#[has_many_attached(photos)]` on `#[nails::model]` (options: `dependent = purge_later \| purge \| none`, `service = "..."`, `service_fn = method`, `analyze = later \| immediately \| lazily`, `strict_loading`, `variant(name, ..., process = lazily \| later \| immediately)`) |
+| `user.avatar.attach(io: ..., filename: ...)` / `purge` / `purge_later` / `detach` | `user.avatar().attach(Attachable::new(bytes, "a.png"))?`, `.purge()?`, `.purge_later()?`, `.detach()?`, `user.set_avatar(...)`, `user.avatar_ref().is_attached()?`, `.download()?`, `user.avatar_blob()?` |
+| `User.with_attached_avatar` | `User::with_attached_avatar().load_included()?` (2 queries for attachments + blobs, no N+1) |
+| `ActiveStorage::Blob.create_and_upload!`, `create_before_direct_upload!`, `compose`, `signed_id`, `find_signed!`, `unattached` | `Blob::create_and_upload(&bytes, CreateBlobOptions::new("a.png"))?`, `Blob::create_before_direct_upload(...)`, `Blob::compose(...)`, `blob.signed_id(...)`, `Blob::find_signed(...)?.or_not_found()?`, `Blob::unattached()` |
+| `blob.variant(resize_to_limit: [100, 100]).processed` / `user.avatar.variant(:thumb)` | `blob.variant(Transformations::new().resize_to_limit(100, 100))?.processed()?`, `user.avatar_ref().variant("thumb")?.processed()?` (pure-Rust `image` default, `Disabled`, or custom `TransformerFactory`) |
+| `blob.preview(resize_to_limit: [200, 200]).processed` / `blob.representation(...)` | `blob.preview(...)?.processed()?`, `blob.representation(...)?.processed()?` (pluggable `Previewer` trait) |
+| `ActiveStorage::Analyzer` | Pure-Rust `ImageAnalyzer` (dimensions + EXIF orientation), `NullAnalyzer`, or custom `Analyzer` |
+| `config/storage.yml` (`Disk`, `Mirror`, `S3`, `GCS`) | Same `config/storage.yml` via `nails_storage::install`: `Disk` and `Mirror` built in; `S3` (`features = ["s3"]`, SigV4 + multipart + presigned URLs) and `GCS` (`features = ["gcs"]`, JSON API + V2 signed URLs) |
+| `/rails/active_storage/blobs/(redirect\|proxy)/...`, `representations/...`, `disk/...`, `direct_uploads` | Mounted automatically by `.storage(nails_storage::install)` with RFC 9110 byte ranges (`206`/`416`), `If-Modified-Since` (`304`), `skip_session`, XSS `application/octet-stream` + `attachment` enforcement, and `public/assets/activestorage.js` |
+| `rails_blob_path`, `rails_representation_path`, `rails_storage_proxy_path`, `url_for`, `image_tag`, `file_field(..., direct_upload: true)` | Same names in Jinja views and Rust (`nails_storage::prelude::*`) |
+| `bin/rails active_storage:install` | `nails active_storage:install` (and `nails storage:status`) |
+
 ## Testing
 
 | Rails | Nails |
@@ -212,7 +249,7 @@ When a gap closes, update its row in the same pull request.
 | `travel_to(time) { }`, `travel 1.day { }`, `freeze_time { }` | `travel_to(time, \|\| ...)`, `travel(Duration::from_secs(86_400), \|\| ...)`, `freeze_time(\|\| ...)` (moves `nails::now()` on the test's thread) |
 | `sign_in_as(user)` (from `g authentication`) | `sign_in_as(&mut t, &user)`, `sign_out(&mut t)` in test/test_helpers/session_test_helper.rs |
 | fixtures: `<%= 2.days.ago %>`, `<%= Time.current %>`, `<%= Date.current %>` | `{{ 2.days.ago }}`, `{{ 3.hours.from_now }}`, `{{ now }}`, `{{ today }}` (seconds to weeks; no other Ruby) |
-| `fixture_file_upload`, multipart posts | not yet ([#166](https://github.com/wesleygrimes/nails/issues/166), after Active Storage) |
+| `fixture_file_upload`, multipart posts | `fixture_file_upload(path, content_type)`, `t.post_multipart(path, params, files)` (`patch_multipart`, `put_multipart`, `put_raw`) |
 | `bin/rails test:system` | `nails test:system` (headless Chrome; fixtures reloaded per test, one test at a time) |
 | `bin/rails g system_test posts` | `nails g system_test posts` (the first adds test/system and the `system-tests` feature) |
 | `visit posts_url; click_on "New post"` | `t.visit(&t.path("posts")); t.click_on("New post")` |

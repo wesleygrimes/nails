@@ -19,6 +19,8 @@ fn run_nails(cwd: &Path, args: &[&str]) {
         .env("NAILS_PATH", "/workspace/crates/nails")
         .env("NAILS_QUEUE_PATH", "/workspace/crates/nails-queue")
         .env("NAILS_CABLE_PATH", "/workspace/crates/nails-cable")
+        .env("NAILS_CACHE_PATH", "/workspace/crates/nails-cache")
+        .env("NAILS_STORAGE_PATH", "/workspace/crates/nails-storage")
         .output()
         .expect("run nails binary");
     assert!(
@@ -253,4 +255,147 @@ fn snapshot_generate_system_test() {
 #[test]
 fn snapshot_generate_authentication() {
     insta::assert_snapshot!(diff_generator(&[], &["authentication"]));
+}
+
+#[test]
+fn activestorage_js_md5_and_direct_upload_retry_guards() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = TempDir::new().expect("tempdir");
+    run_nails(dir.path(), &["new", "js_check", "--no-git"]);
+    let js_path = dir.path().join("js_check/public/assets/activestorage.js");
+    let script = r#"
+import fs from "node:fs";
+import crypto from "node:crypto";
+import assert from "node:assert/strict";
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+// Evaluate md5Base64 against Node's native crypto MD5 on RFC 1321 + multi-block inputs
+const modSrc = src.replace("export function start()", "export { md5Base64, handleFormSubmit }; export function start()");
+const tmpFile = process.argv[1] + ".mjs";
+fs.writeFileSync(tmpFile, modSrc);
+const mod = await import("file://" + tmpFile);
+
+for (const input of ["", "a", "abc", "message digest", "abcdefghijklmnopqrstuvwxyz", "x".repeat(200)]) {
+  const bytes = new TextEncoder().encode(input);
+  const expected = crypto.createHash("md5").update(bytes).digest("base64");
+  assert.equal(mod.md5Base64(bytes), expected, `MD5 mismatch for len=${input.length}`);
+}
+
+// Verify handleFormSubmit blocks double-submit while in flight and cleans up hidden inputs on partial failure
+class FakeElement {
+  constructor(tag) {
+    this.tagName = tag;
+    this.attributes = new Map();
+    this.dataset = {};
+    this.disabled = false;
+    this.children = [];
+    this.parent = null;
+    this.name = "";
+    this.value = "";
+    this.type = "";
+  }
+  setAttribute(k, v) { this.attributes.set(k, v); }
+  hasAttribute(k) { return this.attributes.has(k); }
+  removeAttribute(k) { this.attributes.delete(k); }
+  dispatchEvent() {}
+  insertAdjacentElement(_pos, el) {
+    el.parent = this.parent;
+    this.parent.children.push(el);
+  }
+  remove() {
+    if (this.parent) this.parent.children = this.parent.children.filter((c) => c !== this);
+  }
+}
+class FakeForm extends FakeElement {
+  constructor() { super("FORM"); this.submitted = 0; this.requestedSubmits = []; this.submitEvents = []; }
+  querySelectorAll() { return this.fileInputs.filter((i) => !i.disabled); }
+  submit() { this.submitted += 1; }
+  requestSubmit(submitter) {
+    this.requestedSubmits.push(submitter ?? null);
+    let prevented = false;
+    const ev = { target: this, submitter: submitter ?? null, preventDefault: () => { prevented = true; } };
+    mod.handleFormSubmit(ev);
+    this.submitEvents.push({ submitter: submitter ?? null, prevented });
+  }
+}
+globalThis.HTMLFormElement = FakeForm;
+globalThis.CustomEvent = class { constructor(type, opts) { this.type = type; this.detail = opts?.detail; } };
+globalThis.document = {
+  createElement: (tag) => new FakeElement(tag),
+  querySelector: () => null,
+  addEventListener: () => {},
+};
+let attempt = 0;
+let createdIds = 0;
+globalThis.XMLHttpRequest = class {
+  constructor() { this.listeners = {}; this.upload = { addEventListener: () => {} }; }
+  open(method, url) { this.method = method; this.url = url; }
+  setRequestHeader() {}
+  addEventListener(ev, fn) { this.listeners[ev] = fn; }
+  send() {
+    if (this.method === "POST") {
+      createdIds += 1;
+      // Fail the 2nd file on the first attempt, succeed all files on retry
+      if (attempt === 1 && createdIds === 2) {
+        this.status = 500;
+      } else {
+        this.status = 200;
+        this.response = { signed_id: `blob-${createdIds}`, direct_upload: { url: "/put", headers: {} } };
+      }
+      queueMicrotask(() => this.listeners.load());
+    } else {
+      this.status = 204;
+      queueMicrotask(() => this.listeners.load());
+    }
+  }
+};
+
+const form = new FakeForm();
+const input = new FakeElement("INPUT");
+input.parent = form;
+input.name = "post[docs][]";
+input.dataset.directUploadUrl = "/direct_uploads";
+input.files = [
+  { name: "a.txt", type: "text/plain", size: 1, arrayBuffer: async () => new Uint8Array([65]).buffer, slice: () => new Uint8Array([65]) },
+  { name: "b.txt", type: "text/plain", size: 1, arrayBuffer: async () => new Uint8Array([66]).buffer, slice: () => new Uint8Array([66]) },
+];
+form.fileInputs = [input];
+
+// Attempt 1: file 1 succeeds, file 2 fails; double-submit mid-flight must be prevented
+attempt = 1;
+let prevented = false;
+mod.handleFormSubmit({ target: form, preventDefault: () => { prevented = true; } });
+assert.equal(prevented, true);
+assert.equal(form.hasAttribute("data-direct-uploads-processing"), true);
+let doubleSubmitPrevented = false;
+mod.handleFormSubmit({ target: form, preventDefault: () => { doubleSubmitPrevented = true; } });
+assert.equal(doubleSubmitPrevented, true, "second submit while in flight must be blocked");
+
+await new Promise((r) => setTimeout(r, 30));
+assert.equal(form.hasAttribute("data-direct-uploads-processing"), false);
+assert.equal(form.children.length, 0, "hidden input from partial failure must be removed before retry");
+assert.equal(input.disabled, false);
+
+// Attempt 2: retry succeeds with exactly 2 hidden inputs and calls requestSubmit with original submitter
+attempt = 2;
+const publishButton = { form, name: "commit", value: "Publish", disabled: false };
+mod.handleFormSubmit({ target: form, submitter: publishButton, preventDefault: () => {} });
+await new Promise((r) => setTimeout(r, 30));
+assert.equal(form.submitted, 0, "should use requestSubmit rather than submit() so submitter and Turbo listeners run");
+assert.equal(form.requestedSubmits.length, 1);
+assert.equal(form.requestedSubmits[0], publishButton, "requestSubmit must receive the original submitter button");
+assert.equal(form.submitEvents.length, 1);
+assert.equal(form.submitEvents[0].prevented, false, "second submit event after uploads finish must not be prevented");
+assert.equal(form.children.length, 2, "retry must submit exactly 2 hidden inputs");
+fs.unlinkSync(tmpFile);
+"#;
+    let output = Command::new("node").args(["--input-type=module", "-e", script, js_path.to_str().unwrap()]).output().expect("run node");
+    assert!(
+        output.status.success(),
+        "activestorage.js node check failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

@@ -5,7 +5,7 @@
 //! `Integer` bound to an `int4` column goes out as an `i32`, and so on).
 
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use hashlink::LruCache;
 use jiff::Timestamp;
@@ -179,7 +179,7 @@ impl Postgres {
         let params: Vec<Param> = params.iter().map(Param).collect();
         let refs: Vec<&(dyn ToSql + Sync)> = params.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
         let rows = self.client().query(&statement, &refs).map_err(error)?;
-        let columns: Rc<[String]> = statement.columns().iter().map(|c| c.name().to_string()).collect();
+        let columns: Arc<[String]> = statement.columns().iter().map(|c| c.name().to_string()).collect();
         rows.iter()
             .map(|row| {
                 let values = (0..columns.len()).map(|i| read(row, i)).collect::<Result<Vec<_>>>()?;
