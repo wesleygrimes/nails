@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/nails", "crates/nails-queue", "crates/nails-cable", "crates/nails-cache", "crates/nails-macros", "crates/nails-cli"]
+members = ["crates/nails", "crates/nails-queue", "crates/nails-cable", "crates/nails-cache", "crates/nails-storage", "crates/nails-macros", "crates/nails-cli"]
 
 [workspace.package]
 version = "0.1.0"

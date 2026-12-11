@@ -13,6 +13,7 @@ nails = { package = "nails-framework", path = "/workspace/crates/nails" }
 nails-cable = { package = "nails-framework-cable", path = "/workspace/crates/nails-cable" }
 nails-cache = { package = "nails-framework-cache", path = "/workspace/crates/nails-cache" }
 nails-queue = { package = "nails-framework-queue", path = "/workspace/crates/nails-queue" }
+nails-storage = { package = "nails-framework-storage", path = "/workspace/crates/nails-storage" }
 serde = { version = "1", features = ["derive"] }
 
 # `nails test` runs the suite in test/, like Rails' test directory.

@@ -75,6 +75,7 @@ pub fn application() -> nails::Application {
         .jobs(app::jobs::register)
         .cable(app::channels::register)
         .cache(nails_cache::install)
+        .storage(nails_storage::install)
         .migrations(migrate::all())
         .seeds(seeds::run)
 }

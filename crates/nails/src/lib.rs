@@ -29,6 +29,7 @@ pub mod record;
 pub mod routing;
 pub mod secure_password;
 pub mod session;
+pub mod storage;
 #[cfg(feature = "system-tests")]
 pub mod system_testing;
 pub mod testing;
@@ -52,12 +53,13 @@ pub use minijinja::context;
 #[doc(hidden)]
 pub use nails_macros::Model;
 pub use nails_macros::{channel, model};
-pub use params::Params;
+pub use params::{Params, UploadedFile};
 pub use record::{
     Callbacks, CollectionCacheKey, Comparison, Errors, Grouped, Model, Numericality, OptionalRecord, Relation, ToParam, Validations, transaction,
 };
 pub use routing::{Resources, Routes};
 pub use serde_json::json;
+pub use storage::{Storage, StorageError};
 pub use token::GeneratesTokenFor;
 pub use view::{dom_id, dom_id_with};
 
@@ -125,8 +127,8 @@ pub mod prelude {
         Callbacks, Channel, ChannelCtx, CollectionCacheKey, CommandNext, Comparison, ConcurrencyLimit, Connection, ConnectionCtx, Controller, Ctx, Date,
         DateTime, Decimal, Disposition, EnqueueCtx, EnqueuedJob, Error, Errors, FileStore, GeneratesTokenFor, HasCurrent, Job, JobCtx, JobError, Json, Loaded,
         Mail, MemoryStore, Model, NullStore, Numericality, OnConflict, OnError, OptionalRecord, Params, PeriodicTimer, RecordRef, Relation, Response, Result,
-        RetryPolicy, Routes, Store, StoreOptions, ToParam, TurboBroadcast, TurboStreams, Validations, WriteOptions, context, dom_id, dom_id_with, json,
-        transaction,
+        RetryPolicy, Routes, Storage, StorageError, Store, StoreOptions, ToParam, TurboBroadcast, TurboStreams, UploadedFile, Validations, WriteOptions,
+        context, dom_id, dom_id_with, json, transaction,
     };
 }
 

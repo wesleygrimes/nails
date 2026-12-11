@@ -47,6 +47,8 @@ pub enum Error {
     Cable(crate::cable::CableError),
     /// Active Support Cache failures (`ActiveSupport::Cache::*`).
     Cache(crate::cache::CacheError),
+    /// Active Storage failures (`ActiveStorage::*`).
+    Storage(crate::storage::StorageError),
     /// Typed application or upstream errors for `Controller::rescue_from` and `Job::on_error`.
     Custom {
         type_name: &'static str,
@@ -71,6 +73,7 @@ impl Error {
             Error::Job(e) => (e as &dyn std::any::Any).downcast_ref::<E>(),
             Error::Cable(e) => (e as &dyn std::any::Any).downcast_ref::<E>(),
             Error::Cache(e) => (e as &dyn std::any::Any).downcast_ref::<E>(),
+            Error::Storage(e) => (e as &dyn std::any::Any).downcast_ref::<E>(),
             Error::Template(e) => (e as &dyn std::any::Any).downcast_ref::<E>(),
             _ => None,
         }
@@ -88,6 +91,7 @@ impl Error {
             Error::ParameterMissing(_) => 400,
             Error::RecordInvalid(_) | Error::InvalidAuthenticityToken => 422,
             Error::StaleObject(_) => 409,
+            Error::Storage(e) => e.status(),
             _ => 500,
         }
     }
@@ -113,6 +117,7 @@ impl Error {
             Error::Job(e) => e.class_name(),
             Error::Cable(e) => e.class_name(),
             Error::Cache(e) => e.class_name(),
+            Error::Storage(e) => e.class_name(),
             Error::Custom { type_name, .. } => type_name,
             Error::Other(_) => "RuntimeError",
         }
@@ -139,6 +144,7 @@ impl fmt::Display for Error {
             Error::Job(e) => write!(f, "{e}"),
             Error::Cable(e) => write!(f, "{e}"),
             Error::Cache(e) => write!(f, "{e}"),
+            Error::Storage(e) => write!(f, "{e}"),
             Error::Custom { error, .. } => write!(f, "{error}"),
         }
     }
@@ -151,6 +157,7 @@ impl std::error::Error for Error {
             Error::Job(e) => Some(e),
             Error::Cable(e) => Some(e),
             Error::Cache(e) => Some(e),
+            Error::Storage(e) => Some(e),
             Error::Custom { error, .. } => Some(error.as_ref()),
             _ => None,
         }
@@ -175,6 +182,11 @@ impl From<crate::cache::CacheError> for Error {
     }
 }
 
+impl From<crate::storage::StorageError> for Error {
+    fn from(e: crate::storage::StorageError) -> Self {
+        Error::Storage(e)
+    }
+}
 impl From<minijinja::Error> for Error {
     fn from(e: minijinja::Error) -> Self {
         Error::Template(e)
