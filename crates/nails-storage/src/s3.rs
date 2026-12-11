@@ -243,6 +243,23 @@ impl S3Service {
         format!("{base}/{encoded_key}?{canonical_query}&X-Amz-Signature={signature}")
     }
 
+    fn upload_policy_headers(&self) -> Vec<(String, String)> {
+        self.cfg
+            .upload_options
+            .iter()
+            .map(|(k, v)| {
+                let header_name = match k.as_str() {
+                    "acl" => "x-amz-acl".into(),
+                    "cache_control" => "cache-control".into(),
+                    "server_side_encryption" => "x-amz-server-side-encryption".into(),
+                    "storage_class" => "x-amz-storage-class".into(),
+                    other => other.replace('_', "-"),
+                };
+                (header_name, v.clone())
+            })
+            .collect()
+    }
+
     fn upload_headers(&self, metadata: &ServiceMetadata, checksum: Option<&str>) -> Vec<(String, String)> {
         let mut headers = Vec::new();
         if let Some(ct) = &metadata.content_type {
@@ -259,16 +276,7 @@ impl S3Service {
         for (k, v) in &metadata.custom_metadata {
             headers.push((format!("x-amz-meta-{}", k.to_ascii_lowercase()), v.clone()));
         }
-        for (k, v) in &self.cfg.upload_options {
-            let header_name = match k.as_str() {
-                "acl" => "x-amz-acl".into(),
-                "cache_control" => "cache-control".into(),
-                "server_side_encryption" => "x-amz-server-side-encryption".into(),
-                "storage_class" => "x-amz-storage-class".into(),
-                other => other.replace('_', "-"),
-            };
-            headers.push((header_name, v.clone()));
-        }
+        headers.extend(self.upload_policy_headers());
         headers
     }
 
@@ -496,9 +504,14 @@ impl Service for S3Service {
             for (k, v) in s3_checksum_headers(&opts.checksum) {
                 signed_headers.push((k.to_ascii_lowercase(), v));
             }
+            if let Some(fname) = &opts.filename {
+                let disp = opts.disposition.unwrap_or(nails::Disposition::Inline);
+                signed_headers.push(("content-disposition".into(), content_disposition_with(disp, fname)));
+            }
             for (k, v) in &opts.custom_metadata {
                 signed_headers.push((format!("x-amz-meta-{}", k.to_ascii_lowercase()), v.clone()));
             }
+            signed_headers.extend(self.upload_policy_headers());
             Ok(self.presigned_url("PUT", key, opts.expires_in, &[], &signed_headers))
         })
     }
@@ -516,7 +529,10 @@ impl Service for S3Service {
             headers.insert("Content-Disposition".into(), content_disposition_with(disp, fname));
         }
         for (k, v) in &opts.custom_metadata {
-            headers.insert(format!("x-amz-meta-{k}"), v.clone());
+            headers.insert(format!("x-amz-meta-{}", k.to_ascii_lowercase()), v.clone());
+        }
+        for (k, v) in self.upload_policy_headers() {
+            headers.insert(k, v);
         }
         headers
     }
@@ -581,7 +597,7 @@ fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
     let close = format!("</{tag}>");
     let start = xml.find(&open)? + open.len();
     let end = xml[start..].find(&close)? + start;
-    Some(xml[start..end].to_string())
+    Some(xml_unescape(&xml[start..end]))
 }
 
 fn extract_all_xml_tags(xml: &str, tag: &str) -> Vec<String> {
@@ -592,7 +608,7 @@ fn extract_all_xml_tags(xml: &str, tag: &str) -> Vec<String> {
     while let Some(start) = rest.find(&open) {
         let after = &rest[start + open.len()..];
         let Some(end) = after.find(&close) else { break };
-        out.push(after[..end].to_string());
+        out.push(xml_unescape(&after[..end]));
         rest = &after[end + close.len()..];
     }
     out
@@ -600,4 +616,45 @@ fn extract_all_xml_tags(xml: &str, tag: &str) -> Vec<String> {
 
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
+}
+
+fn xml_unescape(s: &str) -> String {
+    s.replace("&apos;", "'").replace("&quot;", "\"").replace("&gt;", ">").replace("&lt;", "<").replace("&amp;", "&")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Official AWS SigV4 GetObject known-answer vector from AWS Signature Version 4 documentation.
+    // https://docs.aws.amazon.com/AmazonS3/latest/API/sig-v4-header-based-auth.html
+    #[test]
+    fn sigv4_matches_aws_known_answer_vector() {
+        let canonical_request = concat!(
+            "GET\n",
+            "/test.txt\n",
+            "\n",
+            "host:examplebucket.s3.amazonaws.com\n",
+            "range:bytes=0-9\n",
+            "x-amz-content-sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n",
+            "x-amz-date:20130524T000000Z\n",
+            "\n",
+            "host;range;x-amz-content-sha256;x-amz-date\n",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        let hashed_req = hex::encode(Sha256::digest(canonical_request.as_bytes()));
+        assert_eq!(hashed_req, "7344ae5b7ee6c3e7e6b0fe0640412a37625d1fbfff95c48bbb2dc43964946972");
+
+        let string_to_sign = format!("AWS4-HMAC-SHA256\n20130524T000000Z\n20130524/us-east-1/s3/aws4_request\n{hashed_req}");
+        let sig = sigv4_sign("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "20130524", "us-east-1", "s3", &string_to_sign);
+        assert_eq!(sig, "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41");
+    }
+
+    #[test]
+    fn xml_tag_extraction_unescapes_entities_without_double_escaping() {
+        let xml = "<ListBucketResult><Contents><Key>files/a&amp;b&lt;1&gt;.txt</Key></Contents></ListBucketResult>";
+        let keys = extract_all_xml_tags(xml, "Key");
+        assert_eq!(keys, vec!["files/a&b<1>.txt"]);
+        assert_eq!(xml_escape(&keys[0]), "files/a&amp;b&lt;1&gt;.txt");
+    }
 }

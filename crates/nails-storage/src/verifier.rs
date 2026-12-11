@@ -62,7 +62,7 @@ impl MessageVerifier {
     }
 
     pub fn verified<T: DeserializeOwned>(&self, message: &str, purpose: Option<&str>) -> Option<T> {
-        let (encoded, sig) = message.split_once("--")?;
+        let (encoded, sig) = message.rsplit_once("--")?;
         if encoded.is_empty() || sig.is_empty() {
             return None;
         }
@@ -102,14 +102,16 @@ pub fn set_verifier(v: MessageVerifier) {
     *VERIFIER.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(v);
 }
 
-pub fn verifier() -> MessageVerifier {
+pub fn verifier() -> Result<MessageVerifier> {
     if let Some(v) = VERIFIER.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
-        return v;
+        return Ok(v);
     }
-    let derived = nails::app::current()
-        .map_or_else(|| MessageVerifier::new(b"nails-active-storage-default-key".to_vec()), |app| MessageVerifier::new(app.derive_key(VERIFIER_SALT)));
+    let app = nails::app::current().ok_or_else(|| {
+        Error::Storage(StorageError::Configuration("Active Storage verifier requires a booted Nails application (or explicit set_verifier)".into()))
+    })?;
+    let derived = MessageVerifier::new(app.derive_key(VERIFIER_SALT));
     set_verifier(derived.clone());
-    derived
+    Ok(derived)
 }
 
 // -- Current request URL options (`ActiveStorage::Current`) ----------------
@@ -223,5 +225,12 @@ mod tests {
         let past = nails::now() - jiff::SignedDuration::from_secs(10);
         let expired = v.generate(&42_i64, Some("blob_id"), None, Some(past)).unwrap();
         assert!(v.verified::<i64>(&expired, Some("blob_id")).is_none());
+
+        // URL-safe base64 can contain `--` in the payload (e.g. non-ASCII custom key `Ͼ`);
+        // splitting from the right must verify the generated token cleanly.
+        let payload = serde_json::json!({ "key": "Ͼ" });
+        let tok_with_dashes = v.generate(&payload, Some("blob_key"), None, None).unwrap();
+        assert!(tok_with_dashes.matches("--").count() >= 2, "expected payload containing `--`: {tok_with_dashes}");
+        assert_eq!(v.verified::<serde_json::Value>(&tok_with_dashes, Some("blob_key")), Some(payload));
     }
 }

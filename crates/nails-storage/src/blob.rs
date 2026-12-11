@@ -124,6 +124,9 @@ pub struct Blob {
 impl Validations for Blob {
     fn validate(&self, errors: &mut Errors) {
         errors.validates_presence_of("service_name", &self.service_name);
+        if self.byte_size < 0 {
+            errors.add("byte_size", "must be greater than or equal to 0");
+        }
         if !self.is_composed() && self.checksum.as_deref().is_none_or(|c| c.trim().is_empty()) {
             errors.add("checksum", "can't be blank");
         }
@@ -198,12 +201,22 @@ impl Blob {
 
     pub fn create_and_upload(bytes: &[u8], opts: CreateBlobOptions) -> Result<Self> {
         let mut blob = Self::build_after_unfurling(bytes, opts)?;
-        blob.upload_without_unfurling(bytes)?;
+        // Reserve the unique key in the database before touching storage so a duplicate custom key cannot clobber an existing object.
         blob.save()?;
+        if let Err(err) = blob.upload_without_unfurling(bytes) {
+            let _ = blob.destroy();
+            return Err(err);
+        }
         Ok(blob)
     }
 
     pub fn create_before_direct_upload(opts: DirectUploadBlobOptions) -> Result<Self> {
+        let max_size = config().max_direct_upload_size;
+        if opts.byte_size < 0 || opts.byte_size > max_size {
+            let mut errors = Errors::default();
+            errors.add("byte_size", format!("must be between 0 and {max_size}"));
+            return Err(Error::RecordInvalid(errors));
+        }
         let svc = fetch_service(opts.service_name.as_deref())?;
         let mut meta = opts.metadata.unwrap_or_default();
         for key in PROTECTED_METADATA_KEYS {
@@ -253,20 +266,24 @@ impl Blob {
 
     // -- Signed IDs --------------------------------------------------------
 
-    pub fn signed_id(&self, purpose: Option<&str>, expires_in: Option<Duration>, expires_at: Option<DateTime>) -> Result<String> {
+    pub(crate) fn signed_id_for_id(id: i64, purpose: Option<&str>, expires_in: Option<Duration>, expires_at: Option<DateTime>) -> Result<String> {
         let effective_exp = expires_in.or_else(|| config().urls_expire_in);
-        verifier().generate(&self.id, Some(purpose.unwrap_or(BLOB_SIGNED_ID_PURPOSE)), effective_exp, expires_at)
+        verifier()?.generate(&id, Some(purpose.unwrap_or(BLOB_SIGNED_ID_PURPOSE)), effective_exp, expires_at)
+    }
+
+    pub fn signed_id(&self, purpose: Option<&str>, expires_in: Option<Duration>, expires_at: Option<DateTime>) -> Result<String> {
+        Self::signed_id_for_id(self.id, purpose, expires_in, expires_at)
     }
 
     pub fn find_signed(id: &str, purpose: Option<&str>) -> Result<Option<Self>> {
-        let Some(blob_id) = verifier().verified::<i64>(id, Some(purpose.unwrap_or(BLOB_SIGNED_ID_PURPOSE))) else {
+        let Some(blob_id) = verifier()?.verified::<i64>(id, Some(purpose.unwrap_or(BLOB_SIGNED_ID_PURPOSE))) else {
             return Ok(None);
         };
         Self::find_by("id", blob_id)
     }
 
     pub fn find_signed_bang(id: &str, purpose: Option<&str>) -> Result<Self> {
-        let blob_id: i64 = verifier().verify(id, Some(purpose.unwrap_or(BLOB_SIGNED_ID_PURPOSE)))?;
+        let blob_id: i64 = verifier()?.verify(id, Some(purpose.unwrap_or(BLOB_SIGNED_ID_PURPOSE)))?;
         Self::find(blob_id)
     }
 
@@ -603,19 +620,33 @@ impl Blob {
 
     pub fn delete_from_service(&self) -> Result<()> {
         let svc = self.service()?;
-        svc.delete(&self.key)?;
-        svc.delete_prefixed(&format!("variants/{}/", self.key))
+        svc.delete(&self.key)
     }
 
     pub fn purge(&self) -> Result<()> {
-        for rec in VariantRecord::where_eq("blob_id", self.id).load()? {
-            rec.destroy()?;
+        if Attachment::where_eq("blob_id", self.id).exists()? {
+            return Ok(());
         }
-        if let Some(preview_att) = self.preview_image_attachment()? {
-            preview_att.purge()?;
+        let mut purged = false;
+        let tx = nails::transaction(|| {
+            if Attachment::where_eq("blob_id", self.id).exists()? {
+                return Ok(());
+            }
+            for rec in VariantRecord::where_eq("blob_id", self.id).load()? {
+                rec.destroy()?;
+            }
+            if let Some(preview_att) = self.preview_image_attachment()? {
+                preview_att.purge()?;
+            }
+            self.destroy()?;
+            purged = true;
+            Ok(())
+        });
+        match tx {
+            Ok(()) if purged => self.delete_from_service(),
+            Ok(()) | Err(Error::InvalidForeignKey(_)) => Ok(()),
+            Err(e) => Err(e),
         }
-        self.destroy()?;
-        self.delete_from_service()
     }
 
     pub fn purge_later(&self) -> Result<()> {

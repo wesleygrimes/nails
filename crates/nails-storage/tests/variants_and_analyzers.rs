@@ -249,3 +249,32 @@ fn preview_pipeline_handles_unprocessed_error_and_transforms_preview_image() {
     let img = image::load_from_memory(&bytes).unwrap();
     assert_eq!((img.width(), img.height()), (20, 10));
 }
+
+#[test]
+fn variants_handle_extensionless_images_exif_orientation_and_operation_order() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _db = setup(application);
+
+    // 1. Extensionless and mismatched-extension PNGs still decode and produce variants
+    let png = make_png(200, 100);
+    for fname in ["photo", "photo.jpg", "photo.bin"] {
+        let blob = Blob::create_and_upload(&png, CreateBlobOptions::new(fname)).unwrap();
+        assert_eq!(blob.content_type.as_deref(), Some("image/png"));
+        let v = blob.variant(Transformations::new().resize_to_fit(50, 50)).unwrap().processed().unwrap();
+        let img = image::load_from_memory(&v.download().unwrap()).unwrap();
+        assert_eq!((img.width(), img.height()), (50, 25));
+    }
+
+    // 2. EXIF orientation 6 (90° CW): raw 100x40 becomes upright 40x100 before resizing to 50x50 -> 20x50
+    let jpeg = make_jpeg_with_exif_orientation(100, 40, 6);
+    let rotated_blob = Blob::create_and_upload(&jpeg, CreateBlobOptions::new("phone.jpg").content_type("image/jpeg")).unwrap();
+    let upright = rotated_blob.variant(Transformations::new().resize_to_fit(50, 50)).unwrap().processed().unwrap();
+    let upright_img = image::load_from_memory(&upright.download().unwrap()).unwrap();
+    assert_eq!((upright_img.width(), upright_img.height()), (20, 50));
+
+    // 3. Transformation declaration order is preserved: resize_to_fit(100, 100) -> 100x50, then crop(0, 0, 40, 30) -> 40x30
+    let src = Blob::create_and_upload(&png, CreateBlobOptions::new("wide.png").content_type("image/png")).unwrap();
+    let ordered = src.variant(Transformations::new().resize_to_fit(100, 100).crop(0, 0, 40, 30)).unwrap().processed().unwrap();
+    let ordered_img = image::load_from_memory(&ordered.download().unwrap()).unwrap();
+    assert_eq!((ordered_img.width(), ordered_img.height()), (40, 30));
+}

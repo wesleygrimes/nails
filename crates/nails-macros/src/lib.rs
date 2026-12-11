@@ -981,12 +981,12 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 ::nails_storage::attached::take_uploads(self)
             }
 
-            fn assign_uploaded_files(&mut self, attributes: &::nails::Params) {
-                ::nails_storage::attached::assign_from_params(self, attributes);
+            fn upload_pending_attachments(&mut self) -> ::nails::Result<()> {
+                ::nails_storage::attached::upload_pending(self)
             }
 
-            fn clear_attachment_changes(&mut self) {
-                self.__nails_attachments.clear();
+            fn assign_uploaded_files(&mut self, attributes: &::nails::Params) {
+                ::nails_storage::attached::assign_from_params(self, attributes);
             }
         }
     });

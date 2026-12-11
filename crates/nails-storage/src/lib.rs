@@ -208,14 +208,19 @@ impl StorageBackend for ActiveStorageBackend {
 
 fn run_status() -> Result<()> {
     let cfg = config();
-    let blobs = Blob::count().unwrap_or(0);
-    let attachments = Attachment::count().unwrap_or(0);
-    let variants = VariantRecord::count().unwrap_or(0);
-    let unattached = Blob::unattached().count().unwrap_or(0);
+    let tables_exist = nails::record::with_connection(|c| c.table_exists("active_storage_blobs"))?;
     println!("Active Storage status:");
     println!("  service:           {}", cfg.service.as_deref().unwrap_or("(none)"));
     println!("  services:          {}", registry().names().join(", "));
     println!("  variant_processor: {:?}", cfg.variant_processor);
+    if !tables_exist {
+        println!("  tables:            not created (run `nails active_storage:install` and `nails db:migrate`)");
+        return Ok(());
+    }
+    let blobs = Blob::count()?;
+    let attachments = Attachment::count()?;
+    let variants = VariantRecord::count()?;
+    let unattached = Blob::unattached().count()?;
     println!("  blobs:             {blobs} ({unattached} unattached)");
     println!("  attachments:       {attachments}");
     println!("  variant_records:   {variants}");

@@ -139,8 +139,12 @@ impl Attachment {
     fn run_upload_callbacks_for(&self, blob: &mut Blob) -> Result<()> {
         blob.mirror_later()?;
         let mode = lookup_reflection(&self.record_type, &self.name).and_then(|r| r.analyze).unwrap_or_else(|| config().analyze);
-        if !blob.is_analyzed() && mode != AnalyzeMode::Lazily {
-            blob.analyze_later()?;
+        if !blob.is_analyzed() {
+            match mode {
+                AnalyzeMode::Immediately => blob.analyze()?,
+                AnalyzeMode::Later => blob.analyze_later()?,
+                AnalyzeMode::Lazily => {}
+            }
         }
         self.create_variants(blob)
     }
@@ -187,7 +191,8 @@ impl Attachment {
     }
 
     fn purge_dependent_blob(&self) -> Result<()> {
-        let dependent = lookup_reflection(&self.record_type, &self.name).map_or(AttachmentDependent::PurgeLater, |r| r.dependent);
+        // Never purge if no reflection is registered (matches Rails; avoids accidental deletion of `dependent = none` blobs).
+        let dependent = lookup_reflection(&self.record_type, &self.name).map_or(AttachmentDependent::None, |r| r.dependent);
         let Some(blob) = Blob::find_by("id", self.blob_id)? else {
             return Ok(());
         };

@@ -104,6 +104,7 @@ type AfterCommit = Box<dyn FnOnce() -> Result<()>>;
 thread_local! {
     static OPEN_TRANSACTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static AFTER_COMMIT: RefCell<Vec<AfterCommit>> = const { RefCell::new(Vec::new()) };
+    static AFTER_COMMIT_FALLIBLE: RefCell<Vec<AfterCommit>> = const { RefCell::new(Vec::new()) };
 }
 
 /// `ActiveRecord::Base.transaction { ... }`. Nests via savepoints, so a
@@ -135,10 +136,12 @@ fn transaction_inner<T>(immediate: bool, f: impl FnOnce() -> Result<T>) -> Resul
         log_sql("TRANSACTION", "BEGIN", &[], started);
     }
     let queued = AFTER_COMMIT.with_borrow(Vec::len);
+    let queued_fallible = AFTER_COMMIT_FALLIBLE.with_borrow(Vec::len);
     OPEN_TRANSACTIONS.set(OPEN_TRANSACTIONS.get() + 1);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|panic| {
         OPEN_TRANSACTIONS.set(OPEN_TRANSACTIONS.get() - 1);
         AFTER_COMMIT.with_borrow_mut(|q| q.truncate(queued));
+        AFTER_COMMIT_FALLIBLE.with_borrow_mut(|q| q.truncate(queued_fallible));
         let started = Instant::now();
         let _ = with_connection(super::db::Connection::rollback);
         if outermost {
@@ -154,17 +157,29 @@ fn transaction_inner<T>(immediate: bool, f: impl FnOnce() -> Result<T>) -> Resul
     };
     if result.is_err() || ended.is_err() {
         AFTER_COMMIT.with_borrow_mut(|q| q.truncate(queued));
+        AFTER_COMMIT_FALLIBLE.with_borrow_mut(|q| q.truncate(queued_fallible));
     }
     ended?;
     if outermost {
         log_sql("TRANSACTION", if result.is_ok() { "COMMIT" } else { "ROLLBACK" }, &[], started);
     }
+    let mut fallible_err: Option<Error> = None;
     if OPEN_TRANSACTIONS.get() == 0 {
+        for callback in AFTER_COMMIT_FALLIBLE.take() {
+            if let Err(e) = callback()
+                && fallible_err.is_none()
+            {
+                fallible_err = Some(e);
+            }
+        }
         for callback in AFTER_COMMIT.take() {
             if let Err(e) = callback() {
                 crate::log(format!("after_commit failed: {e}"));
             }
         }
+    }
+    if let Some(err) = fallible_err {
+        return Err(err);
     }
     result
 }
@@ -184,6 +199,16 @@ pub fn after_commit(f: impl FnOnce() -> Result<()> + 'static) -> Result<()> {
         return f();
     }
     AFTER_COMMIT.with_borrow_mut(|q| q.push(Box::new(f)));
+    Ok(())
+}
+
+/// Like [`after_commit`], but propagates the first error from the outermost
+/// transaction once committed (used for post-commit storage uploads).
+pub fn after_commit_fallible(f: impl FnOnce() -> Result<()> + 'static) -> Result<()> {
+    if OPEN_TRANSACTIONS.get() == 0 {
+        return f();
+    }
+    AFTER_COMMIT_FALLIBLE.with_borrow_mut(|q| q.push(Box::new(f)));
     Ok(())
 }
 
@@ -386,19 +411,22 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks +
         Ok(())
     }
 
-    /// Extracts pending attachment upload work to run in `after_commit` on create/update.
+    /// Extracts pending attachment upload work to run in `after_commit_fallible` when inside an outer transaction.
     #[doc(hidden)]
     fn take_pending_attachment_uploads(&mut self) -> Option<Box<dyn FnOnce() -> Result<()>>> {
         None
     }
 
+    /// Uploads pending attachment bytes after the top-level save transaction commits,
+    /// keeping failed uploads on the record so a subsequent `save()` can retry them.
+    #[doc(hidden)]
+    fn upload_pending_attachments(&mut self) -> Result<()> {
+        Ok(())
+    }
+
     /// Assigns uploaded files or signed blob IDs from `Params` onto attachment attributes.
     #[doc(hidden)]
     fn assign_uploaded_files(&mut self, _attributes: &Params) {}
-
-    /// Clears queued attachment changes (e.g. after `reload`).
-    #[doc(hidden)]
-    fn clear_attachment_changes(&mut self) {}
 
     // -- Querying ----------------------------------------------------------
 
@@ -656,6 +684,7 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks +
     #[doc(hidden)]
     fn create_or_update(&mut self) -> Result<()> {
         let before = self.clone();
+        let nested = OPEN_TRANSACTIONS.get() > 0;
         let result = transaction(|| {
             let creating = self.is_new_record();
             self.before_save()?;
@@ -673,8 +702,8 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks +
             }
             self.after_save()?;
             self.save_attachments()?;
-            if let Some(upload) = self.take_pending_attachment_uploads() {
-                after_commit(upload)?;
+            if nested && let Some(upload) = self.take_pending_attachment_uploads() {
+                after_commit_fallible(upload)?;
             }
             if Self::HAS_CALLBACKS {
                 let record = self.clone();
@@ -690,8 +719,12 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks +
         });
         if result.is_err() {
             *self = before;
+            return result;
         }
-        result
+        if !nested {
+            self.upload_pending_attachments()?;
+        }
+        Ok(())
     }
 
     /// The INSERT/UPDATE behind `save`, without validations or callbacks.

@@ -49,7 +49,6 @@ pub struct GcsConfig {
     pub endpoint: Option<String>,
     pub public: bool,
     pub cache_control: Option<String>,
-    pub iam: bool,
     pub gsa_email: Option<String>,
 }
 
@@ -70,7 +69,6 @@ impl GcsConfig {
             endpoint: str_opt("endpoint"),
             public: options.get("public").and_then(Json::as_bool).unwrap_or(false),
             cache_control: str_opt("cache_control"),
-            iam: options.get("iam").and_then(Json::as_bool).unwrap_or(false),
             gsa_email: str_opt("gsa_email"),
         })
     }
@@ -217,7 +215,9 @@ impl Service for GcsService {
 
     fn upload(&self, key: &str, bytes: &[u8], opts: &UploadOptions) -> Result<()> {
         log::instrument_upload("GCS", key, opts.checksum.as_deref(), || {
-            let boundary = "nails_gcs_multipart_boundary";
+            let mut rand_bytes = [0u8; 16];
+            rand::fill(&mut rand_bytes);
+            let boundary = format!("nails_gcs_{}", hex::encode(rand_bytes));
             let mut meta_obj = serde_json::Map::new();
             meta_obj.insert("name".into(), Json::String(key.to_string()));
             if let Some(ct) = &opts.metadata.content_type {
@@ -492,4 +492,72 @@ fn encode_gcs_path(key: &str) -> String {
 
 fn now_unix() -> i64 {
     jiff::tz::Offset::UTC.to_timestamp(nails::now()).expect("UTC datetime").as_second()
+}
+
+#[cfg(test)]
+mod tests {
+    use aws_lc_rs::signature::{KeyPair, RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
+    use percent_encoding::percent_decode_str;
+
+    use super::*;
+
+    // Throwaway RSA-2048 PKCS#8 key generated solely for unit-testing GCS V2 URL signing.
+    const TEST_PKCS8_B64: &str = concat!(
+        "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCoqeWkvkZbSw093WB/CNqfUtOrWsjtxAmpMcnLU3WrtxFvxENKPEuERXcQRzAyHTnHfli0HkOPtB/",
+        "em47cbLbODYjKpLMmIkmbnLmfCpZKvPjbVjz5Rezk17l+9niB/fuyUJs1gYK3kkvF56aXsRSbRLd84KyUer6IK1qazmh8wQ7/XE7bPwGStITZqyIH3eph8p56TH/Fts",
+        "VUlG6qeIB1H4T/ZhiIzV+1hBLNaw1FrpjBxKptUfdNUxwP+9YzZ/566QKCXHhoOiv3KcU19lsDjE96v4YOlcxU1yqituVjxIZHQ8DvUoo6KuFUfqsANf6zu1OzADmBf",
+        "pAmb6ulHv5VAgMBAAECggEACdDzjNpHIX6Ve3WELXiQMsghCh7LRW1Mq6R6bGND3LXXpbPcP7iRI5ZgZtnhz/Tb/USY+IivYXB4D15p2uHX5NesT7D0vUIvGwes1PkK",
+        "hLiJWkijXVWowyvb/6vsGRK1YKwo0F0khLcWwmKoUzlK6/t8m1+/I5geOTIewJZFRgdlBW42byWC1JH2UBgtQiFaAFq9P3301YkGtKEihSx5ew2YsKlipX/zFYVQq/ic",
+        "x7RqcaYVNXejMvEgfiGmXJrWBHGVnkuK2SlEgpUIU+7rjDuf2MtwIcX6hwjMmYI8Jb1mZ61lZcCC2cdedIVXSMdUSQDYGz1HxMvlCHXPiDc12QKBgQDt72chAPT6cS5k",
+        "Gq1HxG4fVBQKSbMqU+DV0jvDTPJ/T1cndUFLCqyZEwE4wTjJbfLLdtKib2ygHeb+mR/qyYmUUuTUw5KfZUBJ3hIVv5zzxtA5ddd1KX4cOQG9HeMYITxdj3jLNm2PoXzk",
+        "BeUhSEosPFowfx31xdWrYiRYciTyLQKBgQC1eBtx2fUPQ26LUtm4WU8y/MWnp6rHbR0DSAhaq5jrySxWEoUYM4nB9JW7cKJd3NrZp5kpVCJn13Xzu+EJpjofGd1Y9bIp",
+        "o4L1Jwh9T8Ymgnlmcn0wAY8z3/GTBDWQSTk8oTAVPYo/OHhHx8ruox/IcZCurrLDHY4otyZcaLzdyQKBgQDtJbf8RR/mnfhG/e/HoBjCUOLIfjx8660kcK3wMjlgeou7",
+        "YDr7uF/fEfodvzgCS/u6n2vBSp1R2XvqNmSBdu4RT62UAnmZNSmmdhhAZQLiVj4jhziAJiLzrj31aFx4KGgqOF2E7XK1vZblDpsZWRvUizK5M3mBBPW6I89l+B6q4QKB",
+        "gDfeh4yQzwro9tK8Kj3AeUq4Wd4ZF9IYPNNyzOelZwpIwHarcwCVdXcaZzLzJXoCcfqKx/PabFFOG4lzsX/4BnLm0qf91OFO7xWs88co1Ver2dZ5ryMlh8Iv0z8xD5Ch",
+        "ipapBZW0gaifKSDoWQkJfdKHbETrkivSIJ9Wa+ANewBJAoGAP0YH7ua9vyPrsxex12F46Bm5wu6PMyDyR7JmAln7nJOUhF9hQrKeoHACoLa4Hv+lbQLKf2uDr0DK2ny4",
+        "ctqsocLGEOI/PnK2OOw9YimUan2qZOU/eTEmrnK9VMr++WbFzPqk8O20mXeX7PQkinjKyqdI4D0jCUNUtdyd0QPJbwA="
+    );
+
+    #[test]
+    fn signed_url_v2_produces_cryptographically_valid_rsa_sha256_signature() {
+        let pem = format!("-----BEGIN {h}-----\n{TEST_PKCS8_B64}\n-----END {h}-----\n", h = "PRIVATE KEY");
+        let creds = serde_json::json!({
+            "client_email": "storage@example.iam.gserviceaccount.com",
+            "private_key": pem,
+        });
+        let svc = GcsService::new(
+            "gcs",
+            GcsConfig {
+                bucket: "my-bucket".into(),
+                project: None,
+                credentials: Some(creds.to_string()),
+                access_token: None,
+                endpoint: Some("https://storage.googleapis.com".into()),
+                public: false,
+                cache_control: None,
+                gsa_email: None,
+            },
+        )
+        .unwrap();
+
+        let mut ext = BTreeMap::new();
+        ext.insert("x-goog-meta-author".into(), "matt".into());
+        let url = svc.signed_url_v2("PUT", "dir/file.txt", Duration::from_secs(300), "1B2M2Y8AsgTpgAmY7PhCfg==", "text/plain", &ext, &[]).unwrap();
+
+        let query = url.split_once('?').unwrap().1;
+        let params: BTreeMap<String, String> = query
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .map(|(k, v)| (percent_decode_str(k).decode_utf8_lossy().into_owned(), percent_decode_str(v).decode_utf8_lossy().into_owned()))
+            .collect();
+        assert_eq!(params.get("GoogleAccessId").map(String::as_str), Some("storage@example.iam.gserviceaccount.com"));
+        let expires = params.get("Expires").unwrap();
+        let sig_bytes = STANDARD.decode(params.get("Signature").unwrap()).unwrap();
+
+        let expected_sts = format!("PUT\n1B2M2Y8AsgTpgAmY7PhCfg==\ntext/plain\n{expires}\nx-goog-meta-author:matt\n/my-bucket/dir/file.txt");
+        let der = STANDARD.decode(TEST_PKCS8_B64).unwrap();
+        let kp = RsaKeyPair::from_pkcs8(&der).unwrap();
+        let pub_key = UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, kp.public_key().as_ref());
+        pub_key.verify(expected_sts.as_bytes(), &sig_bytes).expect("GCS V2 RSA-SHA256 signature must verify");
+    }
 }

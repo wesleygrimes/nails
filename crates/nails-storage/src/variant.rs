@@ -1,7 +1,6 @@
 //! Variants, variations, previews, and representations:
 //! [`Transformations`], [`Variation`], [`NamedVariant`], [`Variant`], [`Preview`], and [`Representation`].
 
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -26,11 +25,13 @@ const VARIATION_PURPOSE: &str = "variation";
 
 // -- Transformations & Variation -------------------------------------------
 
-/// Canonical map of image transformation operations (`resize_to_limit`, `format`, etc.).
+/// Ordered list of image transformation operations (`resize_to_limit`, `crop`, `format`, etc.).
+///
+/// Operations execute and digest in declaration order (matching Rails' insertion-ordered Hash).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Transformations {
-    map: BTreeMap<String, Json>,
+    entries: Vec<(String, Json)>,
 }
 
 impl Transformations {
@@ -39,12 +40,17 @@ impl Transformations {
     }
 
     pub fn set(&mut self, key: impl Into<String>, value: Json) -> &mut Self {
-        self.map.insert(key.into(), value);
+        let key = key.into();
+        if let Some((_, existing)) = self.entries.iter_mut().find(|(k, _)| k == &key) {
+            *existing = value;
+        } else {
+            self.entries.push((key, value));
+        }
         self
     }
 
     pub fn with(mut self, key: impl Into<String>, value: Json) -> Self {
-        self.map.insert(key.into(), value);
+        self.set(key, value);
         self
     }
 
@@ -97,28 +103,28 @@ impl Transformations {
     }
 
     pub fn get(&self, key: &str) -> Option<&Json> {
-        self.map.get(key)
+        self.entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.entries.is_empty()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&String, &Json)> {
-        self.map.iter()
+        self.entries.iter().map(|(k, v)| (k, v))
     }
 
     pub fn without_format(&self) -> Self {
-        let map = self.map.iter().filter(|(k, _)| k.as_str() != "format").map(|(k, v)| (k.clone(), v.clone())).collect();
-        Self { map }
+        let entries = self.entries.iter().filter(|(k, _)| k.as_str() != "format").cloned().collect();
+        Self { entries }
     }
 
     pub fn reverse_merge(&self, defaults: &Transformations) -> Self {
-        let mut map = defaults.map.clone();
-        for (k, v) in &self.map {
-            map.insert(k.clone(), v.clone());
+        let mut merged = defaults.clone();
+        for (k, v) in &self.entries {
+            merged.set(k.clone(), v.clone());
         }
-        Self { map }
+        merged
     }
 }
 
@@ -134,11 +140,11 @@ impl Variation {
     }
 
     pub fn encode(transformations: &Transformations) -> Result<String> {
-        verifier().generate(transformations, Some(VARIATION_PURPOSE), None, None)
+        verifier()?.generate(transformations, Some(VARIATION_PURPOSE), None, None)
     }
 
     pub fn decode(key: &str) -> Result<Self> {
-        let transformations: Transformations = verifier().verify(key, Some(VARIATION_PURPOSE))?;
+        let transformations: Transformations = verifier()?.verify(key, Some(VARIATION_PURPOSE))?;
         Ok(Self { transformations })
     }
 
@@ -310,6 +316,12 @@ impl Variant {
         };
         rec.set_image(attachable);
         if let Err(err) = rec.save() {
+            // If the DB row persisted but the post-commit storage upload failed, delete the
+            // record so `is_processed()` does not stay permanently true for a missing object.
+            if rec.is_persisted() && !rec.image_blob()?.is_some_and(|b| b.service().and_then(|s| s.exists(&b.key)).unwrap_or(false)) {
+                let _ = rec.destroy();
+                return Err(err);
+            }
             // Concurrent process() may have inserted the unique (blob_id, variation_digest) row.
             if self.record()?.is_none() {
                 return Err(err);
@@ -553,9 +565,10 @@ impl Serialize for Representation {
 pub(crate) fn serialize_representation<S: serde::Serializer>(blob: &Blob, variation: &Variation, serializer: S) -> std::result::Result<S::Ok, S::Error> {
     use serde::ser::SerializeMap;
     let key = variation.key().map_err(serde::ser::Error::custom)?;
-    let mut map = serializer.serialize_map(Some(3))?;
+    let mut map = serializer.serialize_map(Some(4))?;
     map.serialize_entry("__nails_storage_kind", "representation")?;
     map.serialize_entry("blob_id", &blob.id)?;
+    map.serialize_entry("filename", &blob.filename)?;
     map.serialize_entry("variation_key", &key)?;
     map.end()
 }
@@ -568,6 +581,7 @@ mod tests {
     // https://api.rubyonrails.org/v8.1.0/classes/ActiveStorage/Variation.html
     #[test]
     fn encodes_decodes_digests_and_validates_format() {
+        crate::verifier::set_verifier(crate::verifier::MessageVerifier::new(b"test-variation-verifier-key-32b!"));
         let t = Transformations::new().resize_to_limit(100, 100).format("webp");
         let v = Variation::new(t);
         assert_eq!(v.format().unwrap(), "webp");
@@ -580,5 +594,12 @@ mod tests {
 
         let bad = Variation::new(Transformations::new().format("not_a_real_extension_xyz"));
         assert!(bad.format().is_err());
+
+        // Declaration order is preserved in both iteration and digest.
+        let a = Variation::new(Transformations::new().resize_to_fit(100, 100).crop(0, 0, 40, 30));
+        let b = Variation::new(Transformations::new().crop(0, 0, 40, 30).resize_to_fit(100, 100));
+        assert_ne!(a.digest(), b.digest());
+        let ops_a: Vec<&str> = a.transformations().iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(ops_a, vec!["resize_to_fit", "crop"]);
     }
 }

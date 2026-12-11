@@ -99,7 +99,7 @@ impl DiskService {
         let content_disposition = content_disposition_with(opts.disposition, &opts.filename);
         let payload =
             DiskKeyPayload { key: key.to_string(), disposition: content_disposition, content_type: opts.content_type.clone(), service_name: self.name.clone() };
-        let encoded_key = verifier().generate(&payload, Some("blob_key"), expires_in, None)?;
+        let encoded_key = verifier()?.generate(&payload, Some("blob_key"), expires_in, None)?;
         let url_opts = current_url_options().ok_or_else(|| {
             Error::Storage(StorageError::Configuration(format!(
                 "Cannot generate URL for {} using Disk service, please set ActiveStorage::Current.url_options.",
@@ -278,7 +278,7 @@ impl Service for DiskService {
                 checksum: opts.checksum.clone(),
                 service_name: self.name.clone(),
             };
-            let token = verifier().generate(&payload, Some("blob_token"), Some(opts.expires_in), None)?;
+            let token = verifier()?.generate(&payload, Some("blob_token"), Some(opts.expires_in), None)?;
             let url_opts = current_url_options().ok_or_else(|| {
                 Error::Storage(StorageError::Configuration(
                     "Cannot generate direct upload URL using Disk service, please set ActiveStorage::Current.url_options.".into(),

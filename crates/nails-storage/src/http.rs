@@ -2,6 +2,7 @@
 //! for `S3Service` and `GcsService`, avoiding heavy cloud SDK dependency trees.
 
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use bytes::Bytes;
 use http::header::{HeaderName, HeaderValue};
@@ -13,7 +14,11 @@ use nails::error::{Error, Result};
 use nails::storage::StorageError;
 use rustls::pki_types::ServerName;
 use tokio::net::TcpStream;
+use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Debug)]
 pub struct HttpResponse {
@@ -86,27 +91,39 @@ async fn send_async(method: Method, uri: Uri, headers: Vec<(String, String)>, bo
     }
     let req = req_builder.body(Full::new(Bytes::from(body))).map_err(|e| Error::Storage(StorageError::Error(format!("building request: {e}"))))?;
 
-    let tcp = TcpStream::connect((host.as_str(), port)).await.map_err(|e| Error::Storage(StorageError::Error(format!("connecting to {host}:{port}: {e}"))))?;
+    let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect((host.as_str(), port)))
+        .await
+        .map_err(|_| Error::Storage(StorageError::Error(format!("timed out connecting to {host}:{port}"))))?
+        .map_err(|e| Error::Storage(StorageError::Error(format!("connecting to {host}:{port}: {e}"))))?;
 
-    let resp = if scheme == "https" {
-        let server_name = ServerName::try_from(host.clone()).map_err(|e| Error::Storage(StorageError::Error(format!("invalid TLS host {host}: {e}"))))?;
-        let tls =
-            tls_connector().connect(server_name, tcp).await.map_err(|e| Error::Storage(StorageError::Error(format!("TLS handshake with {host}: {e}"))))?;
-        let (mut sender, conn) = http1::handshake(TokioIo::new(tls)).await.map_err(|e| Error::Storage(StorageError::Error(format!("HTTP handshake: {e}"))))?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        sender.send_request(req).await.map_err(|e| Error::Storage(StorageError::Error(format!("sending HTTPS request: {e}"))))?
-    } else {
-        let (mut sender, conn) = http1::handshake(TokioIo::new(tcp)).await.map_err(|e| Error::Storage(StorageError::Error(format!("HTTP handshake: {e}"))))?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        sender.send_request(req).await.map_err(|e| Error::Storage(StorageError::Error(format!("sending HTTP request: {e}"))))?
-    };
+    let resp = timeout(REQUEST_TIMEOUT, async {
+        let resp = if scheme == "https" {
+            let server_name = ServerName::try_from(host.clone()).map_err(|e| Error::Storage(StorageError::Error(format!("invalid TLS host {host}: {e}"))))?;
+            let tls =
+                tls_connector().connect(server_name, tcp).await.map_err(|e| Error::Storage(StorageError::Error(format!("TLS handshake with {host}: {e}"))))?;
+            let (mut sender, conn) =
+                http1::handshake(TokioIo::new(tls)).await.map_err(|e| Error::Storage(StorageError::Error(format!("HTTP handshake: {e}"))))?;
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            sender.send_request(req).await.map_err(|e| Error::Storage(StorageError::Error(format!("sending HTTPS request: {e}"))))?
+        } else {
+            let (mut sender, conn) =
+                http1::handshake(TokioIo::new(tcp)).await.map_err(|e| Error::Storage(StorageError::Error(format!("HTTP handshake: {e}"))))?;
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            sender.send_request(req).await.map_err(|e| Error::Storage(StorageError::Error(format!("sending HTTP request: {e}"))))?
+        };
 
-    let status = resp.status().as_u16();
-    let resp_headers = resp.headers().iter().map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string())).collect();
-    let bytes = resp.into_body().collect().await.map_err(|e| Error::Storage(StorageError::Error(format!("reading response body: {e}"))))?.to_bytes().to_vec();
-    Ok(HttpResponse { status, headers: resp_headers, body: bytes })
+        let status = resp.status().as_u16();
+        let resp_headers = resp.headers().iter().map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string())).collect();
+        let bytes =
+            resp.into_body().collect().await.map_err(|e| Error::Storage(StorageError::Error(format!("reading response body: {e}"))))?.to_bytes().to_vec();
+        Ok::<_, Error>(HttpResponse { status, headers: resp_headers, body: bytes })
+    })
+    .await
+    .map_err(|_| Error::Storage(StorageError::Error(format!("HTTP request to {host}:{port} timed out"))))??;
+
+    Ok(resp)
 }

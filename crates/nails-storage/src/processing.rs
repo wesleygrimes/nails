@@ -8,7 +8,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use image::imageops::FilterType;
-use image::{DynamicImage, GenericImage, GenericImageView, ImageFormat, Rgba, RgbaImage};
+use image::metadata::Orientation;
+use image::{DynamicImage, GenericImage, GenericImageView, ImageDecoder, ImageFormat, ImageReader, Rgba, RgbaImage};
 use nails::error::{Error, Result};
 use nails::storage::StorageError;
 use serde_json::{Value as Json, json};
@@ -200,7 +201,14 @@ impl ImageTransformer {
 
 impl Transformer for ImageTransformer {
     fn process(&self, input: &Path, format: &str) -> Result<NamedTempFile> {
-        let mut img = image::open(input).map_err(|e| Error::Storage(StorageError::Error(format!("opening image: {e}"))))?;
+        let reader = ImageReader::open(input)
+            .map_err(|e| Error::Storage(StorageError::Error(format!("opening image: {e}"))))?
+            .with_guessed_format()
+            .map_err(|e| Error::Storage(StorageError::Error(format!("detecting image format: {e}"))))?;
+        let mut decoder = reader.into_decoder().map_err(|e| Error::Storage(StorageError::Error(format!("opening image: {e}"))))?;
+        let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+        let mut img = DynamicImage::from_decoder(decoder).map_err(|e| Error::Storage(StorageError::Error(format!("decoding image: {e}"))))?;
+        img.apply_orientation(orientation);
         for (op, val) in self.transformations.iter() {
             img = apply_op(img, op, val);
         }

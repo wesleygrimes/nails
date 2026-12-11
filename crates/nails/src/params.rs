@@ -235,28 +235,28 @@ impl Params {
             return;
         };
         let delim = format!("--{boundary}").into_bytes();
-        let mut pos = 0;
-        while let Some(idx) = find_bytes(&body[pos..], &delim) {
-            let mut part_start = pos + idx + delim.len();
-            if body.get(part_start..part_start + 2) == Some(b"--") {
-                break;
-            }
-            if body.get(part_start..part_start + 2) == Some(b"\r\n") {
-                part_start += 2;
-            } else if body.get(part_start) == Some(&b'\n') {
-                part_start += 1;
-            }
-            let Some(next_idx) = find_bytes(&body[part_start..], &delim) else {
+        let Some((first_start, first_is_end)) = find_boundary(body, 0, &delim) else {
+            return;
+        };
+        if first_is_end {
+            return;
+        }
+        let mut part_start = skip_line_ending(body, first_start + delim.len());
+        while part_start <= body.len() {
+            let Some((delim_pos, is_end)) = find_boundary(body, part_start, &delim) else {
                 break;
             };
-            let mut part = &body[part_start..part_start + next_idx];
+            let mut part = &body[part_start..delim_pos];
             if let Some(stripped) = part.strip_suffix(b"\r\n") {
                 part = stripped;
             } else if let Some(stripped) = part.strip_suffix(b"\n") {
                 part = stripped;
             }
             self.parse_multipart_part(part);
-            pos = part_start + next_idx;
+            if is_end {
+                break;
+            }
+            part_start = skip_line_ending(body, delim_pos + delim.len());
         }
     }
 
@@ -377,18 +377,92 @@ fn multipart_boundary(content_type: &str) -> Option<String> {
 }
 
 fn header_param(header: &str, name: &str) -> Option<String> {
-    for part in header.split(';').skip(1) {
-        let part = part.trim();
-        let (k, v) = part.split_once('=')?;
-        if k.trim().eq_ignore_ascii_case(name) {
-            let v = v.trim();
-            let unquoted = if let Some(inner) = v.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-                inner.replace("\\\"", "\"").replace("\\\\", "\\")
-            } else {
-                v.to_string()
-            };
-            return Some(unquoted);
+    let bytes = header.as_bytes();
+    let mut i = 0;
+    // Skip leading header value before the first unquoted ';'.
+    while i < bytes.len() && bytes[i] != b';' {
+        i += 1;
+    }
+    while i < bytes.len() {
+        if bytes[i] == b';' {
+            i += 1;
         }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let key_start = i;
+        while i < bytes.len() && bytes[i] != b'=' && bytes[i] != b';' {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        let key = header[key_start..i].trim();
+        i += 1; // skip '='
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let value = if i < bytes.len() && bytes[i] == b'"' {
+            i += 1;
+            let mut out = String::new();
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    out.push(bytes[i + 1] as char);
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    let ch = header[i..].chars().next()?;
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            while i < bytes.len() && bytes[i] != b';' {
+                i += 1;
+            }
+            out
+        } else {
+            let val_start = i;
+            while i < bytes.len() && bytes[i] != b';' {
+                i += 1;
+            }
+            header[val_start..i].trim().to_string()
+        };
+        if key.eq_ignore_ascii_case(name) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn skip_line_ending(body: &[u8], pos: usize) -> usize {
+    if body.get(pos..pos + 2) == Some(b"\r\n") {
+        pos + 2
+    } else if body.get(pos) == Some(&b'\n') {
+        pos + 1
+    } else {
+        pos
+    }
+}
+
+/// Finds the next RFC 7578 multipart delimiter `--<boundary>` starting at or after `from`.
+/// Requires the delimiter to be at start-of-body or immediately preceded by a line break,
+/// and immediately followed by `\r\n`, `\n`, `--`, or EOF so boundary substrings inside file
+/// data do not truncate the payload.
+fn find_boundary(body: &[u8], from: usize, delim: &[u8]) -> Option<(usize, bool)> {
+    let mut cursor = from;
+    while cursor <= body.len() {
+        let rel = find_bytes(&body[cursor..], delim)?;
+        let idx = cursor + rel;
+        let valid_prefix = idx == 0 || body.get(idx - 1) == Some(&b'\n');
+        let after = idx + delim.len();
+        let is_end = body.get(after..after + 2) == Some(b"--") && matches!(body.get(after + 2), None | Some(b'\r' | b'\n' | b' ' | b'\t'));
+        let valid_suffix = is_end || after == body.len() || matches!(body.get(after), Some(b'\r' | b'\n'));
+        if valid_prefix && valid_suffix {
+            return Some((idx, is_end));
+        }
+        cursor = idx + 1;
     }
     None
 }
@@ -575,5 +649,17 @@ mod tests {
         assert_eq!(post.files("photos")[1].original_filename(), "b.jpg");
         assert!(post.file("blocked").is_none());
         assert!(post.inspect().contains("ActionDispatch::Http::UploadedFile"));
+    }
+
+    #[test]
+    fn multipart_preserves_semicolons_in_filenames_and_boundary_substrings_in_bodies() {
+        let boundary = "BOUNDARY";
+        let ct = format!("multipart/form-data; boundary={boundary}");
+        let body = b"--BOUNDARY\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"report;final.pdf\"\r\nContent-Type: application/pdf\r\n\r\nhello--BOUNDARYworld\r\n--BOUNDARY--\r\n";
+        let mut p = Params::new();
+        p.parse_multipart(&ct, body);
+        let doc = p.file("doc").expect("uploaded file");
+        assert_eq!(doc.original_filename(), "report;final.pdf");
+        assert_eq!(doc.bytes(), b"hello--BOUNDARYworld");
     }
 }

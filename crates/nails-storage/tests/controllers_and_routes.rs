@@ -296,3 +296,52 @@ fn multipart_fixture_upload_and_minijinja_view_helpers() {
     assert!(rendered.contains(r#"data-direct-upload-url="/rails/active_storage/direct_uploads""#));
     assert!(rendered.contains(r#"<input type="hidden" name="docs[]" value="" autocomplete="off">"#));
 }
+
+#[test]
+fn direct_uploads_enforce_size_limit_ignore_service_name_and_proxy_416_omits_immutable_cache() {
+    let mut t = IntegrationTest::new(application);
+
+    // 1. Oversized byte_size (i64::MAX) is rejected with 422 before creating a blob
+    t.post_json(
+        "/rails/active_storage/direct_uploads",
+        serde_json::json!({
+            "blob": {
+                "filename": "bomb.bin",
+                "byte_size": i64::MAX,
+                "checksum": "abc",
+                "content_type": "application/octet-stream"
+            }
+        }),
+    );
+    t.assert_response(422);
+
+    // 2. Client-supplied service_name is ignored (falls back to configured default service)
+    let body = b"safe direct upload";
+    t.post_json(
+        "/rails/active_storage/direct_uploads",
+        serde_json::json!({
+            "blob": {
+                "filename": "safe.txt",
+                "byte_size": body.len(),
+                "checksum": nails_storage::media::md5_base64(body),
+                "content_type": "text/plain",
+                "service_name": "nonexistent_attacker_service"
+            }
+        }),
+    );
+    t.assert_response(200);
+    let created = t.json();
+    assert_eq!(created["service_name"], "test");
+
+    // 3. Unsatisfiable byte range (416) must not carry `immutable` / 1-year public cache header
+    let blob = Blob::create_and_upload(b"short", CreateBlobOptions::new("short.txt").content_type("text/plain")).unwrap();
+    let proxy = rails_storage_proxy_path(&blob, &RouteUrlOptions::default()).unwrap();
+    t.get_with_headers(&proxy, &[("range", "bytes=9999-10000")]);
+    t.assert_response(416);
+    assert_eq!(header(t.response(), "content-range"), Some("bytes */5"));
+    assert!(
+        header(t.response(), "cache-control").is_none_or(|cc| !cc.contains("immutable")),
+        "416 response must not be cached forever: {:?}",
+        header(t.response(), "cache-control")
+    );
+}

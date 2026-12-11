@@ -203,6 +203,12 @@ impl AttachmentReflection {
 static REFLECTIONS: RwLock<BTreeMap<(String, String), AttachmentReflection>> = RwLock::new(BTreeMap::new());
 
 pub fn register_model_reflections(reflections: &[AttachmentReflection]) {
+    {
+        let guard = REFLECTIONS.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if reflections.iter().all(|r| guard.contains_key(&(r.model_name.clone(), r.name.clone()))) {
+            return;
+        }
+    }
     let mut guard = REFLECTIONS.write().unwrap_or_else(std::sync::PoisonError::into_inner);
     for r in reflections {
         let key = (r.model_name.clone(), r.name.clone());
@@ -276,6 +282,7 @@ pub struct PendingOne {
     name: String,
     attachable: AttachableInput,
     blob: Option<Blob>,
+    blob_dirty: bool,
     local_bytes: Option<Arc<[u8]>>,
     pending_upload: bool,
     saved_attachment: Option<Attachment>,
@@ -284,7 +291,7 @@ pub struct PendingOne {
 impl PendingOne {
     fn new(name: impl Into<String>, attachable: AttachableInput) -> Self {
         let pending_upload = !matches!(attachable, AttachableInput::Blob(_) | AttachableInput::SignedId(_) | AttachableInput::Empty);
-        Self { name: name.into(), attachable, blob: None, local_bytes: None, pending_upload, saved_attachment: None }
+        Self { name: name.into(), attachable, blob: None, blob_dirty: false, local_bytes: None, pending_upload, saved_attachment: None }
     }
 
     fn ensure_blob<M: HasAttachments>(&mut self, record: &M) -> Result<&mut Blob> {
@@ -341,10 +348,24 @@ impl PendingOne {
 
         if !blob.is_identified() && blob.is_persisted() {
             blob.identify_without_saving()?;
+            self.blob_dirty = true;
         }
         self.local_bytes = local_bytes;
         self.blob = Some(blob);
         Ok(self.blob.as_mut().unwrap_or_else(|| unreachable!()))
+    }
+
+    fn preview_blob<M: HasAttachments>(&self, record: &M) -> Result<Blob> {
+        if let Some(blob) = &self.blob {
+            return Ok(blob.clone());
+        }
+        let mut copy = self.clone();
+        Ok(copy.ensure_blob(record)?.clone())
+    }
+
+    fn prepare<M: HasAttachments>(&mut self, record: &M) -> Result<()> {
+        let _ = self.ensure_blob(record)?;
+        self.analyze_if_immediate(record)
     }
 
     fn analyze_if_immediate<M: HasAttachments>(&mut self, record: &M) -> Result<()> {
@@ -365,6 +386,7 @@ impl PendingOne {
                 res?;
             } else if blob.is_persisted() {
                 blob.analyze_without_saving()?;
+                self.blob_dirty = true;
             }
         }
         Ok(())
@@ -416,12 +438,47 @@ pub fn set_many<M: HasAttachments>(record: &mut M, name: &str, attachables: Vec<
     }
 }
 
-pub fn load_attachment<M: HasAttachments>(record: &M, name: &str) -> Result<Option<Attachment>> {
+fn check_strict_loading<M: HasAttachments>(record: &M, name: &str) -> Result<()> {
+    if record.is_persisted() && lookup_reflection(M::MODEL_NAME, name).is_some_and(|r| r.strict_loading) {
+        return Err(Error::Storage(StorageError::StrictLoadingViolation(format!(
+            "{}#{name} is marked for strict_loading and cannot be lazily loaded; preload with {}::with_attached_{name}()",
+            M::MODEL_NAME,
+            M::MODEL_NAME
+        ))));
+    }
+    Ok(())
+}
+
+fn load_attachment_unchecked<M: HasAttachments>(record: &M, name: &str) -> Result<Option<Attachment>> {
     let _ = M::attachment_reflections();
     if record.is_new_record() {
         return Ok(None);
     }
     Attachment::where_eq("record_type", M::MODEL_NAME).where_eq("record_id", record.id()).where_eq("name", name).first()
+}
+
+fn load_attachments_unchecked<M: HasAttachments>(record: &M, name: &str) -> Result<Vec<Attachment>> {
+    let _ = M::attachment_reflections();
+    if record.is_new_record() {
+        return Ok(vec![]);
+    }
+    Attachment::where_eq("record_type", M::MODEL_NAME).where_eq("record_id", record.id()).where_eq("name", name).order("id ASC").load()
+}
+
+fn load_blobs_unchecked<M: HasAttachments>(record: &M, name: &str) -> Result<Vec<Blob>> {
+    let atts = load_attachments_unchecked(record, name)?;
+    if atts.is_empty() {
+        return Ok(vec![]);
+    }
+    let ids: Vec<i64> = atts.iter().map(|a| a.blob_id).collect();
+    let by_id: BTreeMap<i64, Blob> = Blob::query().where_in("id", &ids).load()?.into_iter().map(|b| (b.id, b)).collect();
+    Ok(atts.iter().filter_map(|a| by_id.get(&a.blob_id).cloned()).collect())
+}
+
+pub fn load_attachment<M: HasAttachments>(record: &M, name: &str) -> Result<Option<Attachment>> {
+    let _ = M::attachment_reflections();
+    check_strict_loading(record, name)?;
+    load_attachment_unchecked(record, name)
 }
 
 pub fn load_blob<M: HasAttachments>(record: &M, name: &str) -> Result<Option<Blob>> {
@@ -431,20 +488,14 @@ pub fn load_blob<M: HasAttachments>(record: &M, name: &str) -> Result<Option<Blo
 
 pub fn load_attachments<M: HasAttachments>(record: &M, name: &str) -> Result<Vec<Attachment>> {
     let _ = M::attachment_reflections();
-    if record.is_new_record() {
-        return Ok(vec![]);
-    }
-    Attachment::where_eq("record_type", M::MODEL_NAME).where_eq("record_id", record.id()).where_eq("name", name).order("id ASC").load()
+    check_strict_loading(record, name)?;
+    load_attachments_unchecked(record, name)
 }
 
 pub fn load_blobs<M: HasAttachments>(record: &M, name: &str) -> Result<Vec<Blob>> {
-    let atts = load_attachments(record, name)?;
-    if atts.is_empty() {
-        return Ok(vec![]);
-    }
-    let ids: Vec<i64> = atts.iter().map(|a| a.blob_id).collect();
-    let by_id: BTreeMap<i64, Blob> = Blob::query().where_in("id", &ids).load()?.into_iter().map(|b| (b.id, b)).collect();
-    Ok(atts.iter().filter_map(|a| by_id.get(&a.blob_id).cloned()).collect())
+    let _ = M::attachment_reflections();
+    check_strict_loading(record, name)?;
+    load_blobs_unchecked(record, name)
 }
 
 pub fn analyze_all<M: HasAttachments>(record: &mut M) -> Result<()> {
@@ -453,10 +504,10 @@ pub fn analyze_all<M: HasAttachments>(record: &mut M) -> Result<()> {
     let res = (|| -> Result<()> {
         for change in changes.changes.values_mut() {
             match change {
-                AttachmentChange::CreateOne(p) => p.analyze_if_immediate(record)?,
+                AttachmentChange::CreateOne(p) => p.prepare(record)?,
                 AttachmentChange::CreateMany(items) => {
                     for p in items {
-                        p.analyze_if_immediate(record)?;
+                        p.prepare(record)?;
                     }
                 }
                 AttachmentChange::DeleteOne | AttachmentChange::DeleteMany => {}
@@ -475,22 +526,24 @@ pub fn save_all<M: HasAttachments>(record: &mut M) -> Result<()> {
         for (name, change) in &mut changes.changes {
             match change {
                 AttachmentChange::DeleteOne => {
-                    if let Some(existing) = load_attachment(record, name)? {
+                    if let Some(existing) = load_attachment_unchecked(record, name)? {
                         existing.destroy()?;
                     }
                 }
                 AttachmentChange::DeleteMany => {
-                    for existing in load_attachments(record, name)? {
+                    for existing in load_attachments_unchecked(record, name)? {
                         existing.destroy()?;
                     }
                 }
                 AttachmentChange::CreateOne(pending) => {
+                    let dirty = pending.blob_dirty;
                     let blob = pending.ensure_blob(record)?;
-                    if blob.is_new_record() {
+                    if blob.is_new_record() || dirty {
                         blob.save()?;
                     }
                     let blob_id = blob.id;
-                    if let Some(existing) = load_attachment(record, name)? {
+                    pending.blob_dirty = false;
+                    if let Some(existing) = load_attachment_unchecked(record, name)? {
                         if existing.blob_id == blob_id {
                             pending.saved_attachment = Some(existing);
                             continue;
@@ -509,16 +562,19 @@ pub fn save_all<M: HasAttachments>(record: &mut M) -> Result<()> {
                     pending.saved_attachment = Some(att);
                 }
                 AttachmentChange::CreateMany(items) => {
-                    let existing = load_attachments(record, name)?;
+                    let existing = load_attachments_unchecked(record, name)?;
                     let by_blob: BTreeMap<i64, Attachment> = existing.iter().map(|a| (a.blob_id, a.clone())).collect();
                     let mut keep = Vec::with_capacity(items.len());
                     for pending in items.iter_mut() {
+                        let dirty = pending.blob_dirty;
                         let blob = pending.ensure_blob(record)?;
-                        if blob.is_new_record() {
+                        if blob.is_new_record() || dirty {
                             blob.save()?;
                         }
-                        keep.push(blob.id);
-                        if let Some(att) = by_blob.get(&blob.id) {
+                        let blob_id = blob.id;
+                        pending.blob_dirty = false;
+                        keep.push(blob_id);
+                        if let Some(att) = by_blob.get(&blob_id) {
                             pending.saved_attachment = Some(att.clone());
                             continue;
                         }
@@ -526,7 +582,7 @@ pub fn save_all<M: HasAttachments>(record: &mut M) -> Result<()> {
                             name: name.clone(),
                             record_type: M::MODEL_NAME.to_string(),
                             record_id: record.id(),
-                            blob_id: blob.id,
+                            blob_id,
                             pending_upload: pending.pending_upload,
                             ..Attachment::default()
                         };
@@ -568,11 +624,70 @@ pub fn take_uploads<M: HasAttachments>(record: &mut M) -> Option<Box<dyn FnOnce(
         return None;
     }
     Some(Box::new(move || {
+        let mut first_err: Option<Error> = None;
         for (mut att, bytes) in uploads {
-            att.uploaded(&bytes)?;
+            if let Err(err) = att.uploaded(&bytes)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
         }
-        Ok(())
+        first_err.map_or(Ok(()), Err)
     }))
+}
+
+/// Runs all pending post-commit uploads independently after top-level `save()` commits.
+/// Succeeded uploads are cleared; failed uploads remain on `record` so calling `save()`
+/// again retries only the unfinished files without duplicating database rows.
+pub fn upload_pending<M: HasAttachments>(record: &mut M) -> Result<()> {
+    let changes = std::mem::take(record.attachment_changes_mut());
+    let mut remaining = AttachmentChanges::default();
+    let mut first_err: Option<Error> = None;
+
+    for (name, change) in changes.changes {
+        match change {
+            AttachmentChange::CreateOne(mut p) => {
+                if p.pending_upload
+                    && let (Some(mut att), Some(bytes)) = (p.saved_attachment.take(), p.local_bytes.clone())
+                    && let Err(err) = att.uploaded(&bytes)
+                {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    p.saved_attachment = Some(att);
+                    remaining.insert(name, AttachmentChange::CreateOne(p));
+                }
+            }
+            AttachmentChange::CreateMany(items) => {
+                let mut failed_items = Vec::new();
+                for mut p in items {
+                    if p.pending_upload
+                        && let (Some(mut att), Some(bytes)) = (p.saved_attachment.take(), p.local_bytes.clone())
+                    {
+                        if let Err(err) = att.uploaded(&bytes) {
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                            p.saved_attachment = Some(att);
+                            failed_items.push(p);
+                            continue;
+                        }
+                        p.pending_upload = false;
+                        p.saved_attachment = Some(att);
+                    }
+                    // Keep already-persisted/uploaded siblings only if a sibling failed, so retrying save() preserves the full attachment set.
+                    failed_items.push(p);
+                }
+                if failed_items.iter().any(|p| p.pending_upload) {
+                    remaining.insert(name, AttachmentChange::CreateMany(failed_items));
+                }
+            }
+            AttachmentChange::DeleteOne | AttachmentChange::DeleteMany => {}
+        }
+    }
+
+    *record.attachment_changes_mut() = remaining;
+    first_err.map_or(Ok(()), Err)
 }
 
 pub fn assign_from_params<M: HasAttachments>(record: &mut M, params: &Params) {
@@ -600,7 +715,7 @@ pub fn assign_from_params<M: HasAttachments>(record: &mut M, params: &Params) {
 
 pub fn destroy_all_attachments<M: HasAttachments>(record: &M) -> Result<()> {
     for refl in M::attachment_reflections() {
-        for att in load_attachments(record, &refl.name)? {
+        for att in load_attachments_unchecked(record, &refl.name)? {
             att.destroy()?;
         }
     }
@@ -640,21 +755,21 @@ impl<'a, M: HasAttachments> AttachedOne<'a, M> {
     }
 
     pub fn purge(&mut self) -> Result<()> {
-        if let Some(att) = load_attachment(self.record, self.name)? {
+        if let Some(att) = load_attachment_unchecked(self.record, self.name)? {
             att.purge()?;
         }
         Ok(())
     }
 
     pub fn purge_later(&mut self) -> Result<()> {
-        if let Some(att) = load_attachment(self.record, self.name)? {
+        if let Some(att) = load_attachment_unchecked(self.record, self.name)? {
             att.purge_later()?;
         }
         Ok(())
     }
 
     pub fn detach(&mut self) -> Result<()> {
-        if let Some(att) = load_attachment(self.record, self.name)? {
+        if let Some(att) = load_attachment_unchecked(self.record, self.name)? {
             att.delete()?;
         }
         Ok(())
@@ -680,7 +795,11 @@ impl<'a, M: HasAttachments> AttachedOneRef<'a, M> {
     }
 
     pub fn blob(&self) -> Result<Option<Blob>> {
-        load_blob(self.record, self.name)
+        match self.record.attachment_changes().get(self.name) {
+            Some(AttachmentChange::CreateOne(p)) => Ok(Some(p.preview_blob(self.record)?)),
+            Some(AttachmentChange::DeleteOne) => Ok(None),
+            _ => load_blob(self.record, self.name),
+        }
     }
 
     pub fn is_attached(&self) -> Result<bool> {
@@ -746,9 +865,23 @@ impl<'a, M: HasAttachments> AttachedMany<'a, M> {
         I: IntoIterator<Item = T>,
         T: Into<AttachableInput>,
     {
-        let mut combined: Vec<AttachableInput> = load_blobs(self.record, self.name)?.into_iter().map(AttachableInput::Blob).collect();
-        combined.extend(attachables.into_iter().map(Into::into));
-        set_many(self.record, self.name, combined);
+        let _ = M::attachment_reflections();
+        let mut items: Vec<PendingOne> = match self.record.attachment_changes_mut().changes.remove(self.name) {
+            Some(AttachmentChange::CreateMany(existing)) => existing,
+            Some(AttachmentChange::DeleteMany) => Vec::new(),
+            _ => load_blobs_unchecked(self.record, self.name)?.into_iter().map(|b| PendingOne::new(self.name, AttachableInput::Blob(b))).collect(),
+        };
+        for attachable in attachables {
+            let input = attachable.into();
+            if !input.is_empty() {
+                items.push(PendingOne::new(self.name, input));
+            }
+        }
+        if items.is_empty() {
+            self.record.attachment_changes_mut().insert(self.name, AttachmentChange::DeleteMany);
+        } else {
+            self.record.attachment_changes_mut().insert(self.name, AttachmentChange::CreateMany(items));
+        }
         if self.record.is_persisted() {
             self.record.save()?;
         }
@@ -756,21 +889,21 @@ impl<'a, M: HasAttachments> AttachedMany<'a, M> {
     }
 
     pub fn purge(&mut self) -> Result<()> {
-        for att in load_attachments(self.record, self.name)? {
+        for att in load_attachments_unchecked(self.record, self.name)? {
             att.purge()?;
         }
         Ok(())
     }
 
     pub fn purge_later(&mut self) -> Result<()> {
-        for att in load_attachments(self.record, self.name)? {
+        for att in load_attachments_unchecked(self.record, self.name)? {
             att.purge_later()?;
         }
         Ok(())
     }
 
     pub fn detach(&mut self) -> Result<()> {
-        for att in load_attachments(self.record, self.name)? {
+        for att in load_attachments_unchecked(self.record, self.name)? {
             att.delete()?;
         }
         Ok(())
@@ -796,7 +929,11 @@ impl<'a, M: HasAttachments> AttachedManyRef<'a, M> {
     }
 
     pub fn blobs(&self) -> Result<Vec<Blob>> {
-        load_blobs(self.record, self.name)
+        match self.record.attachment_changes().get(self.name) {
+            Some(AttachmentChange::CreateMany(items)) => items.iter().map(|p| p.preview_blob(self.record)).collect(),
+            Some(AttachmentChange::DeleteMany) => Ok(vec![]),
+            _ => load_blobs(self.record, self.name),
+        }
     }
 
     pub fn is_attached(&self) -> Result<bool> {
@@ -807,6 +944,13 @@ impl<'a, M: HasAttachments> AttachedManyRef<'a, M> {
     }
 
     pub fn count(&self) -> Result<usize> {
+        if let Some(change) = self.record.attachment_changes().get(self.name) {
+            return Ok(match change {
+                AttachmentChange::CreateMany(v) => v.len(),
+                AttachmentChange::DeleteMany => 0,
+                _ => 0,
+            });
+        }
         Ok(self.attachments()?.len())
     }
 }
@@ -840,12 +984,13 @@ impl<M> WithAttachedOne<M> {
     }
 }
 
-impl<M: Model> Preload<M> for WithAttachedOne<M> {
+impl<M: HasAttachments> Preload<M> for WithAttachedOne<M> {
     fn name(&self) -> &'static str {
         self.name
     }
 
     fn preload(&self, records: &[M]) -> Result<Vec<(Box<dyn Any + Send + Sync>, fn(&(dyn Any + Send + Sync)) -> serde_json::Value)>> {
+        let _ = M::attachment_reflections();
         if records.is_empty() {
             return Ok(vec![]);
         }
@@ -888,12 +1033,13 @@ impl<M> WithAttachedMany<M> {
     }
 }
 
-impl<M: Model> Preload<M> for WithAttachedMany<M> {
+impl<M: HasAttachments> Preload<M> for WithAttachedMany<M> {
     fn name(&self) -> &'static str {
         self.name
     }
 
     fn preload(&self, records: &[M]) -> Result<Vec<(Box<dyn Any + Send + Sync>, fn(&(dyn Any + Send + Sync)) -> serde_json::Value)>> {
+        let _ = M::attachment_reflections();
         if records.is_empty() {
             return Ok(vec![]);
         }

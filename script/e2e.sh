@@ -82,6 +82,7 @@ fi
 if [[ "$api" == false ]]; then
   "$nails" g authentication
 fi
+"$nails" active_storage:install
 "$nails" db:migrate
 "$nails" storage:status
 "$nails" test

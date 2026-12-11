@@ -77,22 +77,30 @@ fn query_suffix(disposition: Option<Disposition>) -> String {
     }
 }
 
-fn blob_path_with_mode(blob: &Blob, mode: StorageRouteMode, opts: &RouteUrlOptions) -> Result<String> {
-    let signed = blob.signed_id(None, opts.expires_in, None)?;
+fn blob_path_from_parts(id: i64, filename: &str, mode: StorageRouteMode, opts: &RouteUrlOptions) -> Result<String> {
+    let signed = Blob::signed_id_for_id(id, None, opts.expires_in, None)?;
     let prefix = config().routes_prefix;
     let p = prefix.trim_end_matches('/');
     let seg = effective_segment(mode);
-    let fname = escape_filename(&blob.filename().sanitized());
+    let fname = escape_filename(&crate::media::Filename::new(filename).sanitized());
     Ok(format!("{p}/blobs/{seg}/{signed}/{fname}{}", query_suffix(opts.disposition)))
 }
 
-fn representation_path_with_mode(blob: &Blob, variation_key: &str, mode: StorageRouteMode, opts: &RouteUrlOptions) -> Result<String> {
-    let signed = blob.signed_id(None, opts.expires_in, None)?;
+fn representation_path_from_parts(id: i64, filename: &str, variation_key: &str, mode: StorageRouteMode, opts: &RouteUrlOptions) -> Result<String> {
+    let signed = Blob::signed_id_for_id(id, None, opts.expires_in, None)?;
     let prefix = config().routes_prefix;
     let p = prefix.trim_end_matches('/');
     let seg = effective_segment(mode);
-    let fname = escape_filename(&blob.filename().sanitized());
+    let fname = escape_filename(&crate::media::Filename::new(filename).sanitized());
     Ok(format!("{p}/representations/{seg}/{signed}/{variation_key}/{fname}{}", query_suffix(opts.disposition)))
+}
+
+fn blob_path_with_mode(blob: &Blob, mode: StorageRouteMode, opts: &RouteUrlOptions) -> Result<String> {
+    blob_path_from_parts(blob.id, &blob.filename, mode, opts)
+}
+
+fn representation_path_with_mode(blob: &Blob, variation_key: &str, mode: StorageRouteMode, opts: &RouteUrlOptions) -> Result<String> {
+    representation_path_from_parts(blob.id, &blob.filename, variation_key, mode, opts)
 }
 
 pub fn rails_blob_path(blob: &Blob, opts: &RouteUrlOptions) -> Result<String> {
@@ -156,11 +164,17 @@ pub(crate) fn resolve_view_path(
     if value.get_attr("__nails_storage_kind").ok().and_then(|v| v.as_str().map(str::to_string)).as_deref() == Some("representation") {
         let blob_id = value.get_attr("blob_id").ok().and_then(|v| v.as_i64())?;
         let vkey = value.get_attr("variation_key").ok().and_then(|v| v.as_str().map(str::to_string))?;
+        if let Some(filename) = value.get_attr("filename").ok().and_then(|v| v.as_str().map(str::to_string)) {
+            return Some(representation_path_from_parts(blob_id, &filename, &vkey, mode, &opts).map_err(|e| e.to_string()));
+        }
         return Some(Blob::find(blob_id).and_then(|b| representation_path_with_mode(&b, &vkey, mode, &opts)).map_err(|e| e.to_string()));
     }
     if let Ok(nested) = value.get_attr("blob")
         && let Some(id) = nested.get_attr("id").ok().and_then(|v| v.as_i64())
     {
+        if let Some(filename) = nested.get_attr("filename").ok().and_then(|v| v.as_str().map(str::to_string)) {
+            return Some(blob_path_from_parts(id, &filename, mode, &opts).map_err(|e| e.to_string()));
+        }
         return Some(Blob::find(id).and_then(|b| blob_path_with_mode(&b, mode, &opts)).map_err(|e| e.to_string()));
     }
     if let Some(blob_id) = value.get_attr("blob_id").ok().and_then(|v| v.as_i64())
@@ -172,6 +186,9 @@ pub(crate) fn resolve_view_path(
         && value.get_attr("key").ok().and_then(|v| v.as_str().map(str::to_string)).is_some()
         && value.get_attr("service_name").ok().and_then(|v| v.as_str().map(str::to_string)).is_some()
     {
+        if let Some(filename) = value.get_attr("filename").ok().and_then(|v| v.as_str().map(str::to_string)) {
+            return Some(blob_path_from_parts(id, &filename, mode, &opts).map_err(|e| e.to_string()));
+        }
         return Some(Blob::find(id).and_then(|b| blob_path_with_mode(&b, mode, &opts)).map_err(|e| e.to_string()));
     }
     None

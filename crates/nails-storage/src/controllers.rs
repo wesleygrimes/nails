@@ -89,7 +89,7 @@ fn send_blob_byte_range_data(c: &mut Ctx, blob: &Blob, range_header: &str, dispo
 }
 
 fn send_blob_stream(c: &mut Ctx, blob: &Blob, disposition: Option<&str>) -> Result<Response> {
-    let mut data = Vec::with_capacity(usize::try_from(blob.byte_size.max(0)).unwrap_or(0));
+    let mut data = Vec::new();
     match blob.download_stream(&mut |chunk| {
         data.extend_from_slice(chunk);
         Ok(())
@@ -104,6 +104,7 @@ fn send_blob_stream(c: &mut Ctx, blob: &Blob, disposition: Option<&str>) -> Resu
             return Err(e);
         }
     }
+    c.http_cache_forever(true, Some(blob.created_at));
     let disp = blob.forced_disposition_for_serving().unwrap_or_else(|| parse_disposition(disposition));
     let disp_header = content_disposition_header(disp, Some(&blob.filename().sanitized()));
     let ct = blob.content_type_for_serving();
@@ -127,6 +128,7 @@ fn send_representation_stream(c: &mut Ctx, rep: &Representation, disposition: Op
             return Err(e);
         }
     }
+    c.http_cache_forever(true, Some(rep.blob().created_at));
     let disp = rep.forced_disposition_for_serving()?.unwrap_or_else(|| parse_disposition(disposition));
     let disp_header = content_disposition_header(disp, Some(&rep.filename()?.sanitized()));
     let ct = rep.content_type_for_serving()?;
@@ -171,7 +173,6 @@ impl BlobsProxyController {
         if let Some(not_modified) = c.fresh_when(None, Some(blob.created_at)) {
             return Ok(not_modified);
         }
-        c.http_cache_forever(true, Some(blob.created_at));
         let disp = c.params().get("disposition").map(str::to_string);
         if let Some(range) = c.request.header("range").map(str::to_string) {
             send_blob_byte_range_data(c, &blob, &range, disp.as_deref())
@@ -204,7 +205,6 @@ impl RepresentationsProxyController {
         if let Some(not_modified) = c.fresh_when(None, Some(rep.blob().created_at)) {
             return Ok(not_modified);
         }
-        c.http_cache_forever(true, Some(rep.blob().created_at));
         let disp = c.params().get("disposition").map(str::to_string);
         send_representation_stream(c, &rep, disp.as_deref())
     }
@@ -216,7 +216,7 @@ pub struct DiskController;
 impl DiskController {
     pub fn show(c: &mut Ctx) -> Result<Response> {
         let Some(encoded) = c.params().get("encoded_key") else { return c.head(404) };
-        let Some(payload) = verifier().verified::<DiskKeyPayload>(encoded, Some("blob_key")) else {
+        let Some(payload) = verifier()?.verified::<DiskKeyPayload>(encoded, Some("blob_key")) else {
             return c.head(404);
         };
         let svc = fetch_service(Some(&payload.service_name))?;
@@ -232,7 +232,7 @@ impl DiskController {
 
     pub fn update(c: &mut Ctx) -> Result<Response> {
         let Some(encoded) = c.params().get("encoded_token") else { return c.head(404) };
-        let Some(token) = verifier().verified::<DiskTokenPayload>(encoded, Some("blob_token")) else {
+        let Some(token) = verifier()?.verified::<DiskTokenPayload>(encoded, Some("blob_token")) else {
             return c.head(404);
         };
         let acceptable_ct = match (&token.content_type, c.request.content_mime_type()) {
@@ -285,10 +285,7 @@ impl DirectUploadsController {
         if let Some(meta) = blob_obj.get("metadata").and_then(Json::as_object) {
             opts = opts.metadata(meta.iter().map(|(k, v)| (k.clone(), v.clone())).collect::<BTreeMap<_, _>>());
         }
-        if let Some(svc) = blob_obj.get("service_name").and_then(Json::as_str) {
-            opts = opts.service_name(svc);
-        }
-
+        // Only filename, byte_size, checksum, content_type, and metadata are permitted from clients (never service_name).
         let blob = Blob::create_before_direct_upload(opts)?;
         let signed_id = blob.signed_id(None, None, None)?;
         let upload_url = blob.service_url_for_direct_upload(None)?;

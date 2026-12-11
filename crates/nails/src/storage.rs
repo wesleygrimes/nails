@@ -42,6 +42,8 @@ pub enum StorageError {
     Unprocessed(String),
     /// Invalid or missing storage configuration (`config/storage.yml`).
     Configuration(String),
+    /// Lazy attachment load attempted on a `strict_loading` attachment.
+    StrictLoadingViolation(String),
 }
 
 impl StorageError {
@@ -49,7 +51,11 @@ impl StorageError {
         match self {
             StorageError::FileNotFound(_) | StorageError::InvalidKey(_) | StorageError::InvalidSignature(_) => 404,
             StorageError::Integrity(_) | StorageError::Invariable(_) | StorageError::Unpreviewable(_) | StorageError::Unrepresentable(_) => 422,
-            StorageError::Error(_) | StorageError::Preview(_) | StorageError::Unprocessed(_) | StorageError::Configuration(_) => 500,
+            StorageError::Error(_)
+            | StorageError::Preview(_)
+            | StorageError::Unprocessed(_)
+            | StorageError::Configuration(_)
+            | StorageError::StrictLoadingViolation(_) => 500,
         }
     }
 
@@ -65,6 +71,7 @@ impl StorageError {
             StorageError::InvalidKey(_) => "ActiveStorage::InvalidKeyError",
             StorageError::InvalidSignature(_) => "ActiveSupport::MessageVerifier::InvalidSignature",
             StorageError::Unprocessed(_) => "ActiveStorage::Preview::UnprocessedError",
+            StorageError::StrictLoadingViolation(_) => "ActiveRecord::StrictLoadingViolationError",
         }
     }
 }
@@ -82,7 +89,8 @@ impl fmt::Display for StorageError {
             | StorageError::InvalidKey(m)
             | StorageError::InvalidSignature(m)
             | StorageError::Unprocessed(m)
-            | StorageError::Configuration(m) => f.write_str(m),
+            | StorageError::Configuration(m)
+            | StorageError::StrictLoadingViolation(m) => f.write_str(m),
         }
     }
 }

@@ -227,7 +227,11 @@ fn sniff_magic(b: &[u8]) -> Option<&'static str> {
     if b.len() >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WEBP" {
         return Some("image/webp");
     }
-    if b.len() >= 2 && &b[..2] == b"BM" {
+    if b.len() >= 18
+        && &b[..2] == b"BM"
+        && b[6..10] == [0, 0, 0, 0]
+        && matches!(u32::from_le_bytes([b[14], b[15], b[16], b[17]]), 12 | 40 | 52 | 56 | 108 | 124)
+    {
         return Some("image/bmp");
     }
     if b.len() >= 4 && (&b[..4] == b"II*\0" || &b[..4] == b"MM\0*") {
@@ -246,11 +250,14 @@ fn sniff_magic(b: &[u8]) -> Option<&'static str> {
         return Some("application/gzip");
     }
     if b.len() >= 12 && &b[4..8] == b"ftyp" {
-        let brand = &b[8..12];
-        if brand == b"avif" || brand == b"avis" {
-            return Some("image/avif");
-        }
-        return Some("video/mp4");
+        return match &b[8..12] {
+            b"avif" | b"avis" => Some("image/avif"),
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1" => Some("image/heic"),
+            b"qt  " => Some("video/quicktime"),
+            b"M4A " => Some("audio/mp4"),
+            b"isom" | b"iso2" | b"mp41" | b"mp42" | b"avc1" | b"M4V " | b"dash" => Some("video/mp4"),
+            _ => None,
+        };
     }
     if b.len() >= 4 && b[..4] == [0x1A, 0x45, 0xDF, 0xA3] {
         return Some("video/webm");
@@ -327,5 +334,11 @@ mod tests {
         assert_eq!(identify(b"<svg xmlns='http://www.w3.org/2000/svg'/>", None, None), "image/svg+xml");
         assert_eq!(identify(b"hello world", Some("readme.txt"), None), "text/plain");
         assert_eq!(identify(&[0x00, 0x01, 0x02], Some("unknown.notarealext"), None), BINARY);
+        assert_eq!(identify(b"BM notes for release", Some("notes.txt"), None), "text/plain");
+        assert_eq!(identify(b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00", Some("photo.heic"), None), "image/heic");
+        assert_eq!(identify(b"\x00\x00\x00\x18ftypavif\x00\x00\x00\x00", Some("photo.avif"), None), "image/avif");
+        assert_eq!(identify(b"\x00\x00\x00\x18ftypqt  \x00\x00\x00\x00", Some("clip.mov"), None), "video/quicktime");
+        assert_eq!(identify(b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00", Some("voice.m4a"), None), "audio/mp4");
+        assert_eq!(identify(b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00", Some("clip.mp4"), None), "video/mp4");
     }
 }

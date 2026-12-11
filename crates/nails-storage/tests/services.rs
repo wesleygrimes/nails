@@ -177,7 +177,8 @@ mod s3_tests {
                         };
                         let (path, query) = target.split_once('?').unwrap_or((&target, ""));
                         // Path style: /my-bucket/<key>
-                        let key = path.strip_prefix("/my-bucket/").unwrap_or("").to_string();
+                        let raw_key = path.strip_prefix("/my-bucket/").unwrap_or("");
+                        let key = raw_key.replace("%26", "&").replace("%2F", "/");
 
                         // Verify SigV4 authorization header is always present on API requests
                         if !headers.get("authorization").is_some_and(|a| a.starts_with("AWS4-HMAC-SHA256 ")) {
@@ -226,7 +227,13 @@ mod s3_tests {
                                     while let Some(s) = rest.find("<Key>") {
                                         let after = &rest[s + 5..];
                                         if let Some(e) = after.find("</Key>") {
-                                            guard.remove(&after[..e]);
+                                            let unescaped = after[..e]
+                                                .replace("&apos;", "'")
+                                                .replace("&quot;", "\"")
+                                                .replace("&gt;", ">")
+                                                .replace("&lt;", "<")
+                                                .replace("&amp;", "&");
+                                            guard.remove(&unescaped);
                                             rest = &after[e + 6..];
                                         } else {
                                             break;
@@ -240,7 +247,8 @@ mod s3_tests {
                                 let keys: Vec<String> = store.lock().unwrap().keys().filter(|k| k.starts_with(&prefix)).cloned().collect();
                                 let mut xml = String::from("<ListBucketResult><IsTruncated>false</IsTruncated>");
                                 for k in keys {
-                                    xml.push_str(&format!("<Contents><Key>{k}</Key></Contents>"));
+                                    let escaped = k.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+                                    xml.push_str(&format!("<Contents><Key>{escaped}</Key></Contents>"));
                                 }
                                 xml.push_str("</ListBucketResult>");
                                 write_http_response(&mut stream, "200 OK", &[], xml.as_bytes()).await;
@@ -367,7 +375,37 @@ mod s3_tests {
         s3.compose(&["p/1".into(), "p/2".into()], "p/joined", &nails_storage::ServiceMetadata::default()).unwrap();
         assert_eq!(s3.download("p/joined").unwrap(), b"part1-part2");
 
-        // Delete & delete_prefixed
+        // Delete & delete_prefixed (including XML-sensitive '&' in key)
+        s3.upload("xml/a&b.txt", b"amp", &UploadOptions::default()).unwrap();
+        assert!(s3.exists("xml/a&b.txt").unwrap());
+        s3.delete_prefixed("xml/").unwrap();
+        assert!(!s3.exists("xml/a&b.txt").unwrap());
+
+        // Public S3 service includes x-amz-acl=public-read in both direct-upload URL and headers
+        let pub_cfg = S3Config::from_options(&BTreeMap::from([
+            ("bucket".into(), serde_json::json!("pub-bucket")),
+            ("region".into(), serde_json::json!("us-east-1")),
+            ("access_key_id".into(), serde_json::json!("AKIAIOSFODNN7EXAMPLE")),
+            ("secret_access_key".into(), serde_json::json!("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")),
+            ("endpoint".into(), serde_json::json!(endpoint.clone())),
+            ("force_path_style".into(), serde_json::json!(true)),
+            ("public".into(), serde_json::json!(true)),
+        ]))
+        .unwrap();
+        let pub_s3 = S3Service::new("s3_pub", pub_cfg).unwrap();
+        let pub_direct_opts = DirectUploadOptions {
+            expires_in: Duration::from_mins(5),
+            content_type: Some("text/plain".into()),
+            content_length: 5,
+            checksum: md5_base64(b"hello"),
+            custom_metadata: BTreeMap::new(),
+            disposition: None,
+            filename: None,
+        };
+        let pub_direct_url = pub_s3.url_for_direct_upload("pub/up.txt", &pub_direct_opts).unwrap();
+        assert!(pub_direct_url.contains("x-amz-acl"), "presigned PUT must sign x-amz-acl: {pub_direct_url}");
+        let pub_direct_headers = pub_s3.headers_for_direct_upload("pub/up.txt", &pub_direct_opts);
+        assert_eq!(pub_direct_headers.get("x-amz-acl").map(String::as_str), Some("public-read"));
         s3.delete("p/joined").unwrap();
         assert!(!s3.exists("p/joined").unwrap());
         s3.delete_prefixed("a/").unwrap();
@@ -567,7 +605,6 @@ mod gcs_tests {
             endpoint: Some(endpoint.clone()),
             public: true,
             cache_control: None,
-            iam: false,
             gsa_email: None,
         };
         let gcs = GcsService::new("gcs_test", cfg).unwrap();

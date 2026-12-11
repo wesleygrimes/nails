@@ -17,6 +17,7 @@ use nails_storage::{AnalyzeMode, AttachmentDependent, AttachmentMacro, CreateBlo
 #[has_one_attached(secret_doc, service = "secondary")]
 #[has_one_attached(routed_file, service_fn = pick_service)]
 #[has_one_attached(eager_photo, analyze = immediately)]
+#[has_one_attached(strict_badge, strict_loading)]
 #[has_many_attached(highlights)]
 #[derive(Debug, Clone, Default)]
 struct User {
@@ -291,7 +292,7 @@ fn with_attached_avoids_n_plus_1_and_reflections_expose_metadata() {
     let _db = setup(application);
 
     let reflections = User::reflect_on_all_attachments();
-    assert_eq!(reflections.len(), 7);
+    assert_eq!(reflections.len(), 8);
     let cover_refl = User::reflect_on_attachment("cover").expect("cover reflection");
     assert_eq!(cover_refl.macro_kind, AttachmentMacro::HasOneAttached);
     assert_eq!(cover_refl.dependent, AttachmentDependent::Purge);
@@ -312,9 +313,156 @@ fn with_attached_avoids_n_plus_1_and_reflections_expose_metadata() {
     let serialized = serde_json::to_value(&loaded[0]).unwrap();
     assert!(serialized.get("avatar").is_some());
 
+    // Resolving view helper URLs for all 4 preloaded users must run 0 additional DB queries
+    let backend = nails::storage::active_backend().expect("storage backend");
+    let paths: Vec<String> = assert_queries_count(0, || {
+        loaded
+            .iter()
+            .map(|u| {
+                let val = minijinja::Value::from_serialize(u);
+                let avatar = val.get_attr("avatar").unwrap();
+                backend.resolve_view_path(&avatar, nails::storage::StorageRouteMode::Default, None, None).unwrap().unwrap()
+            })
+            .collect()
+    });
+    assert_eq!(paths.len(), 4);
+    assert!(paths.iter().all(|p| p.starts_with("/rails/active_storage/blobs/redirect/")));
+
     // FixtureSet helper creates and uploads a blob cleanly
     let fx_path = app_root().path().join("sample.txt");
     std::fs::write(&fx_path, b"fixture payload").unwrap();
     let fx_blob = FixtureSet::blob(&fx_path, Some("text/plain"), None).unwrap();
     assert_eq!(fx_blob.download().unwrap(), b"fixture payload");
+}
+
+#[test]
+fn regression_strict_loading_pending_appends_key_reservation_shared_purge_and_direct_upload_analysis() {
+    let _db = setup(application);
+
+    // 1. Repeated attach() on an unsaved model keeps all pending items and readers see them
+    let mut unsaved = User { name: "Unsaved".into(), region: "us".into(), ..User::default() };
+    unsaved.highlights().attach([Attachable::new(b"first".to_vec(), "a.txt")]).unwrap();
+    unsaved.highlights().attach([Attachable::new(b"second".to_vec(), "b.txt")]).unwrap();
+    assert_eq!(unsaved.highlights_ref().count().unwrap(), 2);
+    assert_eq!(unsaved.highlights_ref().blobs().unwrap().len(), 2);
+    unsaved.save().unwrap();
+    assert_eq!(unsaved.highlights_ref().count().unwrap(), 2);
+    let names: Vec<String> = unsaved.highlights_ref().blobs().unwrap().into_iter().map(|b| b.filename).collect();
+    assert_eq!(names, vec!["a.txt", "b.txt"]);
+
+    // 2. Duplicate custom key in create_and_upload fails without overwriting existing object
+    let orig = Blob::create_and_upload(b"original-bytes", CreateBlobOptions::new("orig.txt").key("reserved-key-1")).unwrap();
+    let dup = Blob::create_and_upload(b"corrupted-bytes", CreateBlobOptions::new("dup.txt").key("reserved-key-1"));
+    assert!(dup.is_err());
+    assert_eq!(orig.download().unwrap(), b"original-bytes");
+
+    // 3. strict_loading rejects lazy reads on persisted models while preloading works
+    let mut strict_user = User { name: "Strict".into(), region: "us".into(), ..User::default() };
+    strict_user.set_strict_badge(Attachable::new(b"badge".to_vec(), "badge.txt"));
+    strict_user.save().unwrap();
+    let reloaded = User::find(strict_user.id).unwrap();
+    let err = reloaded.strict_badge_ref().blob().unwrap_err();
+    assert!(matches!(err, Error::Storage(StorageError::StrictLoadingViolation(_))));
+    let preloaded = User::with_attached_strict_badge().where_eq("id", strict_user.id).load_included().unwrap();
+    assert_eq!(preloaded.len(), 1);
+    assert_eq!(serde_json::to_value(&preloaded[0]).unwrap()["strict_badge"]["blob"]["filename"], "badge.txt");
+
+    // 4. Shared blob purge preserves variants when another attachment still references it
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(20, 20, image::Rgba([10, 20, 30, 255])))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let shared_blob = Blob::create_and_upload(&png, CreateBlobOptions::new("shared.png").content_type("image/png")).unwrap();
+    let var = shared_blob.variant(Transformations::new().resize_to_limit(10, 10)).unwrap().processed().unwrap();
+    assert!(var.is_processed().unwrap());
+
+    let mut owner_a = User { name: "OwnerA".into(), region: "us".into(), ..User::default() };
+    owner_a.set_avatar(shared_blob.clone());
+    owner_a.save().unwrap();
+    let mut owner_b = User { name: "OwnerB".into(), region: "us".into(), ..User::default() };
+    owner_b.set_avatar(shared_blob.clone());
+    owner_b.save().unwrap();
+
+    owner_a.destroy().unwrap();
+    perform_enqueued_jobs();
+    assert!(Blob::find_by("id", shared_blob.id).unwrap().is_some(), "shared blob must survive");
+    assert!(var.is_processed().unwrap(), "shared blob variant must not be deleted while owner_b still attaches it");
+    assert_eq!(owner_b.avatar_ref().download().unwrap(), png);
+
+    // 5. Signed direct-upload blob persists identification and immediate analysis on attach
+    let checksum = nails_storage::media::md5_base64(&png);
+    let direct_blob = Blob::create_before_direct_upload(
+        DirectUploadBlobOptions::new("direct.bin", i64::try_from(png.len()).unwrap(), &checksum).content_type("application/octet-stream"),
+    )
+    .unwrap();
+    direct_blob.upload_without_unfurling(&png).unwrap();
+    let signed = direct_blob.signed_id(None, None, None).unwrap();
+
+    let mut eager_user = User { name: "EagerDirect".into(), region: "us".into(), ..User::default() };
+    eager_user.set_eager_photo(signed);
+    eager_user.save().unwrap();
+    let persisted = Blob::find(direct_blob.id).unwrap();
+    assert_eq!(persisted.content_type.as_deref(), Some("image/png"));
+    assert!(persisted.is_identified());
+    assert!(persisted.is_analyzed());
+    assert_eq!(persisted.metadata_map().get("width").and_then(serde_json::Value::as_u64), Some(20));
+
+    // 6. Post-commit upload failure surfaces Err from save(), keeps retryable state, and succeeds on retry
+    struct FlakyService {
+        fail: std::sync::atomic::AtomicBool,
+        inner: nails_storage::DiskService,
+    }
+    impl nails_storage::Service for FlakyService {
+        fn name(&self) -> &str {
+            "flaky"
+        }
+        fn service_type(&self) -> &'static str {
+            "Flaky"
+        }
+        fn upload(&self, key: &str, bytes: &[u8], opts: &nails_storage::UploadOptions) -> Result<()> {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(Error::Storage(StorageError::Error("transient storage outage".into())));
+            }
+            self.inner.upload(key, bytes, opts)
+        }
+        fn download(&self, key: &str) -> Result<Vec<u8>> {
+            self.inner.download(key)
+        }
+        fn download_chunk(&self, key: &str, range: std::ops::Range<u64>) -> Result<Vec<u8>> {
+            self.inner.download_chunk(key, range)
+        }
+        fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key)
+        }
+        fn delete_prefixed(&self, prefix: &str) -> Result<()> {
+            self.inner.delete_prefixed(prefix)
+        }
+        fn exists(&self, key: &str) -> Result<bool> {
+            self.inner.exists(key)
+        }
+        fn url(&self, key: &str, opts: &nails_storage::UrlOptions) -> Result<String> {
+            self.inner.url(key, opts)
+        }
+        fn url_for_direct_upload(&self, key: &str, opts: &nails_storage::DirectUploadOptions) -> Result<String> {
+            self.inner.url_for_direct_upload(key, opts)
+        }
+    }
+    let flaky_dir = tempfile::tempdir().unwrap();
+    let flaky = std::sync::Arc::new(FlakyService {
+        fail: std::sync::atomic::AtomicBool::new(true),
+        inner: nails_storage::DiskService::new("flaky", flaky_dir.path(), false),
+    });
+    nails_storage::registry().register("flaky", flaky.clone());
+
+    let mut flaky_user = User { name: "Flaky".into(), region: "us".into(), ..User::default() };
+    flaky_user.set_avatar(Attachable::new(b"retry-me".to_vec(), "retry.txt").service_name("flaky"));
+    assert!(flaky_user.save().is_err(), "post-commit upload failure must propagate from save()");
+    assert!(flaky_user.has_pending_attachment_changes(), "failed upload must remain pending for retry");
+    flaky.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    flaky_user.save().unwrap();
+    assert!(!flaky_user.has_pending_attachment_changes());
+    assert_eq!(flaky_user.avatar_ref().download().unwrap(), b"retry-me");
+
+    // 7. Schema migration runs idempotently after boot-time ensure_tables()
+    nails::migration::apply_schema(nails_storage::schema::define_schema).unwrap();
 }
