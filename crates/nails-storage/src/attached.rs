@@ -5,7 +5,7 @@ use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use nails::assoc::Preload;
@@ -200,45 +200,32 @@ impl AttachmentReflection {
     }
 }
 
-static REFLECTIONS: RwLock<BTreeMap<(String, String), AttachmentReflection>> = RwLock::new(BTreeMap::new());
+#[doc(hidden)]
+pub struct ModelReflectionRegistration {
+    pub build: fn() -> Vec<AttachmentReflection>,
+}
 
-pub fn register_model_reflections(reflections: &[AttachmentReflection]) {
-    {
-        let guard = REFLECTIONS.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if reflections.iter().all(|r| guard.contains_key(&(r.model_name.clone(), r.name.clone()))) {
-            return;
+inventory::collect!(ModelReflectionRegistration);
+
+fn reflections_map() -> &'static RwLock<BTreeMap<(String, String), AttachmentReflection>> {
+    static REFLECTIONS: OnceLock<RwLock<BTreeMap<(String, String), AttachmentReflection>>> = OnceLock::new();
+    REFLECTIONS.get_or_init(|| {
+        let mut map = BTreeMap::new();
+        for reg in inventory::iter::<ModelReflectionRegistration> {
+            for r in (reg.build)() {
+                map.insert((r.model_name.clone(), r.name.clone()), r);
+            }
         }
-    }
-    let mut guard = REFLECTIONS.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-    for r in reflections {
-        let key = (r.model_name.clone(), r.name.clone());
-        guard
-            .entry(key)
-            .and_modify(|existing| {
-                let mut merged = r.named_variants.clone();
-                for (vk, vv) in &existing.named_variants {
-                    merged.entry(vk.clone()).or_insert_with(|| vv.clone());
-                }
-                *existing = r.clone();
-                existing.named_variants = merged;
-            })
-            .or_insert_with(|| r.clone());
-    }
+        RwLock::new(map)
+    })
 }
 
 pub fn lookup_reflection(model_name: &str, name: &str) -> Option<AttachmentReflection> {
-    REFLECTIONS.read().unwrap_or_else(std::sync::PoisonError::into_inner).get(&(model_name.to_string(), name.to_string())).cloned()
-}
-
-/// Explicitly registers a model's attachment reflections at boot so standalone
-/// `Attachment` queries (before the owner model is touched) see `dependent` and named variants.
-pub fn register_model<M: HasAttachments>() {
-    let _ = M::attachment_reflections();
+    reflections_map().read().unwrap_or_else(std::sync::PoisonError::into_inner).get(&(model_name.to_string(), name.to_string())).cloned()
 }
 
 pub fn register_named_variant<M: Model + HasAttachments>(attachment_name: &str, variant_name: impl Into<String>, variant: NamedVariant) {
-    let _ = M::attachment_reflections();
-    let mut guard = REFLECTIONS.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut guard = reflections_map().write().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(refl) = guard.get_mut(&(M::MODEL_NAME.to_string(), attachment_name.to_string())) {
         refl.named_variants.insert(variant_name.into(), variant);
     }
@@ -519,13 +506,11 @@ impl AttachmentChanges {
 }
 
 pub fn set_one<M: HasAttachments>(record: &mut M, name: &str, attachable: AttachableInput) {
-    let _ = M::attachment_reflections();
     let change = if attachable.is_empty() { AttachmentChange::DeleteOne } else { AttachmentChange::CreateOne(Box::new(PendingOne::new(name, attachable))) };
     record.attachment_changes_mut().insert(name, change);
 }
 
 pub fn set_many<M: HasAttachments>(record: &mut M, name: &str, attachables: Vec<AttachableInput>) {
-    let _ = M::attachment_reflections();
     let filtered: Vec<AttachableInput> = attachables.into_iter().filter(|a| !a.is_empty()).collect();
     if filtered.is_empty() {
         record.attachment_changes_mut().insert(name, AttachmentChange::DeleteMany);
@@ -547,7 +532,6 @@ fn check_strict_loading<M: HasAttachments>(record: &M, name: &str) -> Result<()>
 }
 
 fn load_attachment_unchecked<M: HasAttachments>(record: &M, name: &str) -> Result<Option<Attachment>> {
-    let _ = M::attachment_reflections();
     if record.is_new_record() {
         return Ok(None);
     }
@@ -555,7 +539,6 @@ fn load_attachment_unchecked<M: HasAttachments>(record: &M, name: &str) -> Resul
 }
 
 fn load_attachments_unchecked<M: HasAttachments>(record: &M, name: &str) -> Result<Vec<Attachment>> {
-    let _ = M::attachment_reflections();
     if record.is_new_record() {
         return Ok(vec![]);
     }
@@ -573,7 +556,6 @@ fn load_blobs_unchecked<M: HasAttachments>(record: &M, name: &str) -> Result<Vec
 }
 
 pub fn load_attachment<M: HasAttachments>(record: &M, name: &str) -> Result<Option<Attachment>> {
-    let _ = M::attachment_reflections();
     check_strict_loading(record, name)?;
     load_attachment_unchecked(record, name)
 }
@@ -584,19 +566,16 @@ pub fn load_blob<M: HasAttachments>(record: &M, name: &str) -> Result<Option<Blo
 }
 
 pub fn load_attachments<M: HasAttachments>(record: &M, name: &str) -> Result<Vec<Attachment>> {
-    let _ = M::attachment_reflections();
     check_strict_loading(record, name)?;
     load_attachments_unchecked(record, name)
 }
 
 pub fn load_blobs<M: HasAttachments>(record: &M, name: &str) -> Result<Vec<Blob>> {
-    let _ = M::attachment_reflections();
     check_strict_loading(record, name)?;
     load_blobs_unchecked(record, name)
 }
 
 pub fn analyze_all<M: HasAttachments>(record: &mut M) -> Result<()> {
-    let _ = M::attachment_reflections();
     let mut changes = std::mem::take(record.attachment_changes_mut());
     let res = (|| -> Result<()> {
         for change in changes.changes.values_mut() {
@@ -617,7 +596,6 @@ pub fn analyze_all<M: HasAttachments>(record: &mut M) -> Result<()> {
 }
 
 pub fn save_all<M: HasAttachments>(record: &mut M) -> Result<()> {
-    let _ = M::attachment_reflections();
     let mut changes = std::mem::take(record.attachment_changes_mut());
     let res = (|| -> Result<()> {
         for (name, change) in &mut changes.changes {
@@ -917,7 +895,6 @@ impl<'a, M: HasAttachments> AttachedMany<'a, M> {
         I: IntoIterator<Item = T>,
         T: Into<AttachableInput>,
     {
-        let _ = M::attachment_reflections();
         let mut items: Vec<PendingOne> = match self.record.attachment_changes_mut().changes.remove(self.name) {
             Some(AttachmentChange::CreateMany(existing)) => existing,
             Some(AttachmentChange::DeleteMany) => Vec::new(),
@@ -1045,7 +1022,6 @@ impl<M: HasAttachments> Preload<M> for WithAttachedOne<M> {
     }
 
     fn preload(&self, records: &[M]) -> Result<Vec<(Box<dyn Any + Send + Sync>, fn(&(dyn Any + Send + Sync)) -> serde_json::Value)>> {
-        let _ = M::attachment_reflections();
         if records.is_empty() {
             return Ok(vec![]);
         }
@@ -1094,7 +1070,6 @@ impl<M: HasAttachments> Preload<M> for WithAttachedMany<M> {
     }
 
     fn preload(&self, records: &[M]) -> Result<Vec<(Box<dyn Any + Send + Sync>, fn(&(dyn Any + Send + Sync)) -> serde_json::Value)>> {
-        let _ = M::attachment_reflections();
         if records.is_empty() {
             return Ok(vec![]);
         }

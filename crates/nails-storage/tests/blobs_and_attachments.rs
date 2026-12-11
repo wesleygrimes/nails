@@ -40,6 +40,18 @@ impl User {
     }
 }
 
+#[nails::model]
+#[has_one_attached(doc, dependent = purge)]
+#[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
+struct UntouchedArchive {
+    pub id: i64,
+    pub created_at: DateTime,
+    pub updated_at: DateTime,
+}
+
+impl Validations for UntouchedArchive {}
+
 fn app_root() -> &'static tempfile::TempDir {
     static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
     DIR.get_or_init(|| {
@@ -535,4 +547,9 @@ fn regression_strict_loading_pending_appends_key_reservation_shared_purge_and_di
     assert!(!staged.avatar_ref().is_attached().unwrap(), "detach() must clear staged pending change");
     staged.save().unwrap();
     assert!(!staged.avatar_ref().is_attached().unwrap(), "save() after detach() must not persist cleared pending change");
+
+    // 9. Models with #[has_one_attached] auto-register reflections at startup via `inventory`
+    //    even when never constructed or referenced in-process
+    let untouched = nails_storage::lookup_reflection("UntouchedArchive", "doc").expect("auto-registered reflection");
+    assert_eq!(untouched.dependent, AttachmentDependent::Purge);
 }

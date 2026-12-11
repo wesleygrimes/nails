@@ -47,7 +47,7 @@ use nails::storage::{Storage, StorageRouteMode};
 
 pub use attached::{
     Attachable, AttachableInput, AttachedMany, AttachedManyRef, AttachedOne, AttachedOneRef, AttachmentDependent, AttachmentMacro, AttachmentReflection,
-    HasAttachments, PreloadedAttachment, WithAttachedMany, WithAttachedOne, lookup_reflection, register_model, register_named_variant,
+    HasAttachments, PreloadedAttachment, WithAttachedMany, WithAttachedOne, lookup_reflection, register_named_variant,
 };
 pub use attachment::{Attachment, VariantRecord};
 pub use blob::{Blob, CreateBlobOptions, DirectUploadBlobOptions, FixtureSet};
@@ -79,9 +79,11 @@ pub use verifier::{MessageVerifier, UrlHostOptions, current_base_url, current_ur
 /// Runtime hooks called by `#[nails::model]`'s `#[has_one_attached]` / `#[has_many_attached]` codegen.
 #[doc(hidden)]
 pub mod __private {
+    pub use inventory;
+
     pub use crate::attached::{
-        AttachmentChanges, analyze_all, assign_from_params, destroy_all_attachments, into_optional_service_name, load_attachment, load_attachments, load_blob,
-        load_blobs, register_model_reflections, save_all, set_many, set_one, take_uploads, upload_pending,
+        AttachmentChanges, ModelReflectionRegistration, analyze_all, assign_from_params, destroy_all_attachments, into_optional_service_name, load_attachment,
+        load_attachments, load_blob, load_blobs, save_all, set_many, set_one, take_uploads, upload_pending,
     };
 }
 

@@ -1153,9 +1153,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 }
 
                 fn attachment_reflections() -> Vec<::nails_storage::AttachmentReflection> {
-                    let reflections = vec![ #( #reflection_builders ),* ];
-                    ::nails_storage::__private::register_model_reflections(&reflections);
-                    reflections
+                    vec![ #( #reflection_builders ),* ]
                 }
 
                 fn resolve_service_name(&self, name: &str) -> ::nails::Result<Option<String>> {
@@ -1163,6 +1161,12 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                         #( #service_arms )*
                         _ => Ok(None),
                     }
+                }
+            }
+
+            ::nails_storage::__private::inventory::submit! {
+                ::nails_storage::__private::ModelReflectionRegistration {
+                    build: <#ident as ::nails_storage::HasAttachments>::attachment_reflections,
                 }
             }
 
