@@ -80,6 +80,8 @@ fi
 "$nails" g job SendDigest --queue=mailers
 "$nails" g channel Chat speak
 "$nails" g mailer Notifier welcome
+"$nails" g action_mailbox:install
+"$nails" g mailbox Support
 if [[ "$api" == false ]]; then
   "$nails" g authentication
 fi

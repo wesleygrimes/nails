@@ -151,7 +151,9 @@ pub struct Application {
     i18n: Option<fn(&mut crate::i18n::I18n)>,
     cache: Option<fn(&mut Cache)>,
     storage: Option<fn(&mut Storage)>,
+    mailer: Option<fn(&mut crate::mailer::MailerConfig)>,
     mailer_previews: Option<fn(&mut crate::mailer::MailerPreviews)>,
+    mailbox: Option<fn(&mut crate::mailbox::ActionMailbox)>,
     api_only: bool,
 }
 
@@ -167,7 +169,9 @@ impl Application {
             i18n: None,
             cache: None,
             storage: None,
+            mailer: None,
             mailer_previews: None,
+            mailbox: None,
             api_only: false,
         }
     }
@@ -224,9 +228,24 @@ impl Application {
         self.storage = Some(register);
         self
     }
-    /// `test/mailers/previews`: browsable at `/nails/mailers` in development.
+
+    /// Action Mailer configuration (registered mailers, delivery methods, defaults,
+    /// interceptors, observers, and preview interceptors).
+    pub fn mailer(mut self, configure: fn(&mut crate::mailer::MailerConfig)) -> Self {
+        self.mailer = Some(configure);
+        self
+    }
+
+    /// `test/mailers/previews`: browsable at `/nails/mailers` and `/rails/mailers` in development.
     pub fn mailer_previews(mut self, register: fn(&mut crate::mailer::MailerPreviews)) -> Self {
         self.mailer_previews = Some(register);
+        self
+    }
+
+    /// Action Mailbox ingress, routing, incineration, and storage configuration:
+    /// `app/mailboxes/mod.rs`'s `register`.
+    pub fn mailbox(mut self, configure: fn(&mut crate::mailbox::ActionMailbox)) -> Self {
+        self.mailbox = Some(configure);
         self
     }
 
@@ -242,7 +261,6 @@ impl Application {
         crate::storage::install_backend(backend);
         crate::storage::draw_routes(&mut self.routes);
     }
-
     fn install_registries(&self, root: &Path, env: &str, for_test: bool) {
         let mut i18n = crate::i18n::I18n::default();
         if let Some(configure) = self.i18n {
@@ -281,11 +299,24 @@ impl Application {
 
         crate::cache::install(cache, root, env, for_test).unwrap_or_else(|e| panic!("configuring Cache: {e}"));
 
+        let mut mailer = crate::mailer::MailerConfig::default();
+        if let Some(configure) = self.mailer {
+            configure(&mut mailer);
+        }
+        mailer.install();
         let mut previews = crate::mailer::MailerPreviews::default();
         if let Some(register) = self.mailer_previews {
             register(&mut previews);
         }
         crate::mailer::install_previews(previews);
+
+        let mut mailbox = crate::mailbox::ActionMailbox::default();
+        if let Some(configure) = self.mailbox {
+            configure(&mut mailbox);
+            mailbox.install();
+        } else {
+            mailbox.install_disabled();
+        }
     }
 
     /// Boots the app for the test suite: an in-memory database per thread
@@ -312,6 +343,7 @@ impl Application {
             crate::cable::prepare_schema()?;
             crate::cache::prepare_schema()?;
             crate::storage::prepare_schema()?;
+            crate::mailbox::prepare_schema()?;
             crate::rate_limit::ensure_table()?;
             crate::testing::load_fixtures(&fixtures)
         });
@@ -342,6 +374,7 @@ impl Application {
             .and_then(|()| crate::cable::prepare_schema())
             .and_then(|()| crate::cache::prepare_schema())
             .and_then(|()| crate::storage::prepare_schema())
+            .and_then(|()| crate::mailbox::prepare_schema())
             .and_then(|()| crate::rate_limit::ensure_table())
             .expect("load schema into the system test database");
         self.test_state(root)
@@ -424,6 +457,27 @@ impl Application {
     pub fn run(mut self) {
         let args: Vec<String> = std::env::args().skip(1).collect();
         let command = args.first().map_or("server", String::as_str);
+        if matches!(command, "action_mailbox:ingress:exim" | "action_mailbox:ingress:postfix" | "action_mailbox:ingress:qmail") {
+            let url = env_or_arg(&args, "URL");
+            let password = env_or_arg(&args, "INGRESS_PASSWORD");
+            let mut source = Vec::new();
+            if let Err(err) = std::io::Read::read_to_end(&mut std::io::stdin(), &mut source) {
+                let code = match command {
+                    "action_mailbox:ingress:exim" => 75,
+                    "action_mailbox:ingress:qmail" => 111,
+                    _ => 1,
+                };
+                if command == "action_mailbox:ingress:postfix" {
+                    print!("4.0.0 Error reading inbound email from stdin: {err}");
+                } else {
+                    print!("Error reading inbound email from stdin: {err}");
+                }
+                std::process::exit(code);
+            }
+            let (msg, code) = crate::mailbox::run_ingress_command(command, url.as_deref(), password.as_deref(), &source);
+            print!("{msg}");
+            std::process::exit(code);
+        }
         let serving = matches!(command, "server" | "s");
         let port = flag(&args, &["-p", "--port"]).or_else(|| std::env::var("PORT").ok()).unwrap_or_else(|| "3000".into());
         let (state, db) = self.prepare(serving, &port);
@@ -608,6 +662,7 @@ fn recreate_test_database(config: &crate::db::Config, migrations: &[Migration]) 
         .and_then(|()| crate::cable::prepare_schema())
         .and_then(|()| crate::cache::prepare_schema())
         .and_then(|()| crate::storage::prepare_schema())
+        .and_then(|()| crate::mailbox::prepare_schema())
         .and_then(|()| crate::rate_limit::ensure_table())
         .unwrap_or_else(|e| panic!("loading the schema: {e}"));
 }
@@ -646,6 +701,11 @@ fn flag(args: &[String], names: &[&str]) -> Option<String> {
 
 fn step_arg(args: &[String]) -> usize {
     args.iter().find_map(|a| a.strip_prefix("STEP=")).map(str::to_string).or_else(|| std::env::var("STEP").ok()).and_then(|s| s.parse().ok()).unwrap_or(1)
+}
+
+fn env_or_arg(args: &[String], key: &str) -> Option<String> {
+    let prefix = format!("{key}=");
+    args.iter().find_map(|a| a.strip_prefix(&prefix)).map(str::to_string).or_else(|| std::env::var(key).ok())
 }
 
 /// Rails' lookup: `SECRET_KEY_BASE`, then `tmp/local_secret.txt` in
@@ -907,6 +967,11 @@ fn process(app: Arc<AppState>, mut request: Request, body: Vec<u8>) -> Response 
         jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S %z")
     ));
 
+    if let Some(resp) = crate::mailbox::handle_ingress_request(&request, &body) {
+        crate::log(format!("Completed {} {} in {}ms", resp.status, status_text(resp.status), started.elapsed().as_millis()));
+        return resp;
+    }
+
     let mut params = Params::new();
     params.parse_urlencoded(request.query_string.as_bytes());
     let content_type = request.header("content-type").unwrap_or("").to_string();
@@ -938,9 +1003,20 @@ fn process(app: Arc<AppState>, mut request: Request, body: Vec<u8>) -> Response 
         verb = m.to_uppercase();
     }
 
-    if app.env == "development"
-        && let Some(resp) = crate::mailer::inbox(&app.root, &request.path).or_else(|| crate::mailer::previews_page(&request.path))
-    {
+    if crate::mailbox::is_conductor_path(&request.path) {
+        let cookies = crate::cookies::Cookies::new(request.cookie_header().as_deref(), app.cookie_signing_key(), app.cookie_encryption_key());
+        let mut session =
+            if app.api_only { Session::default() } else { Session::load_from_cookies(&cookies, &app.session_cookie_name(), &app.cookie_encryption_key()) };
+        if let Some(mut resp) = crate::mailbox::handle_conductor_request(&app.env, app.api_only, &request, &params, &request.body, &mut session) {
+            if !app.api_only && session.changed() {
+                resp.headers.push(("set-cookie".into(), session.to_cookie(&app.session_cookie_name(), &app.cookie_encryption_key())));
+            }
+            crate::log(format!("Completed {} {} in {}ms", resp.status, status_text(resp.status), started.elapsed().as_millis()));
+            return resp;
+        }
+    }
+
+    if let Some(resp) = crate::mailer::handle_request(&app.env, &app.root, &request.path, &params) {
         crate::log(format!("Completed {} {} in {}ms", resp.status, status_text(resp.status), started.elapsed().as_millis()));
         return resp;
     }

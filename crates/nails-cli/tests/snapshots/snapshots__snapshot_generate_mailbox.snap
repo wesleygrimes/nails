@@ -1,0 +1,127 @@
+---
+source: crates/nails-cli/tests/snapshots.rs
+expression: "diff_generator(&[], &[\"mailbox\", \"Support\"])"
+---
+=== app/mailboxes/application_mailbox.rs ===
+#[allow(unused_imports)]
+use nails::prelude::*;
+
+#[allow(unused_imports)]
+use super::*;
+
+#[allow(unused_variables)]
+pub fn configure(m: &mut ActionMailbox) {
+    // Configure the ingress used to receive inbound emails in production:
+    // m.ingress(Ingress::Relay);
+    //
+    // Route incoming emails to mailboxes:
+    // m.routing_regex::<SupportMailbox>(r"(?i)^support@");
+}
+
+=== app/mailboxes/mod.rs ===
+use nails::ActionMailbox;
+
+pub mod application_mailbox;
+
+pub fn register(m: &mut ActionMailbox) {
+    application_mailbox::configure(m);
+}
+pub mod support_mailbox;
+pub use support_mailbox::SupportMailbox;
+
+=== app/mailboxes/support_mailbox.rs ===
+use nails::prelude::*;
+
+#[derive(Default)]
+pub struct SupportMailbox;
+
+impl Mailbox for SupportMailbox {
+    fn process(&mut self, _ctx: &mut MailboxCtx<'_>) -> Result<()> {
+        Ok(())
+    }
+}
+
+=== app/mod.rs ===
+pub mod channels;
+pub mod controllers;
+pub mod jobs;
+pub mod mailers;
+pub mod models;
+pub mod mailboxes;
+
+=== src/lib.rs ===
+// This is config/application.rb: the app's code, compiled as a library so the
+// binary and the test suite share it.
+
+#[path = "../app/mod.rs"]
+pub mod app;
+#[path = "../config/routes.rs"]
+pub mod routes;
+#[path = "../db/migrate/mod.rs"]
+pub mod migrate;
+#[path = "../db/seeds.rs"]
+pub mod seeds;
+
+pub fn application() -> nails::Application {
+    nails::Application::new("blog")
+        .routes(routes::draw)
+        .mailbox(app::mailboxes::register)
+        .jobs(app::jobs::register)
+        .cable(app::channels::register)
+        .cache(nails_cache::install)
+        .storage(nails_storage::install)
+        .migrations(migrate::all())
+        .seeds(seeds::run)
+}
+
+=== test/mailboxes/mod.rs ===
+// Mailbox tests are added here by `nails generate mailbox`.
+mod support_mailbox_test;
+
+=== test/mailboxes/support_mailbox_test.rs ===
+use crate::test_helper::*;
+
+#[test]
+fn receive_mail() {
+    let _db = setup();
+    let email = MailboxTest::<SupportMailbox>::process_mail(
+        InboundMailBuilder::new()
+            .to("\"someone\" <someone@example.com>")
+            .from("\"else\" <else@example.com>")
+            .subject("Hello world!")
+            .body("Hello?"),
+    )
+    .unwrap();
+    assert!(email.is_delivered());
+}
+
+=== test/main.rs ===
+// The test suite, run with `nails test`. Every file under test/ is a module.
+mod channels;
+mod controllers;
+mod jobs;
+mod models;
+mod test_helper;
+mod mailboxes;
+
+=== test/test_helper.rs ===
+// Shared setup for every test, like test/test_helper.rb.
+#![allow(dead_code, unused_imports)]
+
+pub use blog::app::channels::*;
+pub use blog::app::jobs::*;
+pub use blog::app::models::*;
+pub use nails::prelude::*;
+pub use nails::testing::*;
+
+/// An integration session (`ActionDispatch::IntegrationTest`). Its database
+/// changes roll back when it drops.
+pub fn app() -> IntegrationTest {
+    IntegrationTest::new(blog::application)
+}
+
+/// For model tests (`ActiveSupport::TestCase`): `let _db = setup();`
+pub fn setup() -> TestTransaction {
+    nails::testing::setup(blog::application)
+}
+pub use blog::app::mailboxes::*;

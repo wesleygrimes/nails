@@ -1693,6 +1693,296 @@ fn expand_channel(attr: TokenStream, item_impl: syn::ItemImpl) -> syn::Result<pr
     })
 }
 
+/// Implements `nails::Mailer` from an inherent `impl MyMailer { ... }` block,
+/// turning `pub fn <action>(&mut self, args..., ctx: &mut MailerCtx) -> Mail | Result<Mail> | Option<Mail> | Result<Option<Mail>>`
+/// into typed `MyMailer::<action>(args...) -> MessageDelivery` and
+/// `MyMailer::with(params).<action>(args...) -> MessageDelivery` entry points
+/// plus a generated `Mailer::dispatch` implementation.
+#[proc_macro_attribute]
+pub fn mailer(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let item_impl = parse_macro_input!(item as syn::ItemImpl);
+    match expand_mailer(attr, item_impl) {
+        Ok(tokens) => tokens.into(),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
+const MAILER_TRAIT_METHODS: &[&str] = &[
+    "class_name",
+    "mailer_path",
+    "default_headers",
+    "layout",
+    "deliver_later_queue_name",
+    "delivery_method",
+    "before_action",
+    "around_action",
+    "after_action",
+    "before_deliver",
+    "around_deliver",
+    "after_deliver",
+    "rescue_from",
+    "dispatch",
+];
+
+fn is_mut_mailer_ctx(ty: &syn::Type) -> Option<bool> {
+    match unwrap_type_groups(ty) {
+        syn::Type::Reference(r) if last_type_ident(&r.elem).as_deref() == Some("MailerCtx") => Some(r.mutability.is_some()),
+        _ => None,
+    }
+}
+
+fn expand_mailer(attr: TokenStream, item_impl: syn::ItemImpl) -> syn::Result<proc_macro2::TokenStream> {
+    let mut custom_name: Option<LitStr> = None;
+    if !attr.is_empty() {
+        let parser = syn::meta::parser(|meta| {
+            if meta.path.is_ident("name") {
+                custom_name = Some(meta.value()?.parse::<LitStr>()?);
+                Ok(())
+            } else {
+                Err(meta.error("expected `name = \"...\"`"))
+            }
+        });
+        parser.parse(attr)?;
+    }
+
+    if let Some((trait_path, _)) = &item_impl.trait_ {
+        return Err(syn::Error::new_spanned(trait_path, "#[nails::mailer] must be applied to an inherent `impl MyMailer { ... }` block, not a trait impl"));
+    }
+    if !item_impl.generics.params.is_empty() {
+        return Err(syn::Error::new_spanned(&item_impl.generics, "#[nails::mailer] does not support generic mailer impl blocks"));
+    }
+
+    let self_ty = item_impl.self_ty.clone();
+    let self_ident = last_type_ident(&self_ty).ok_or_else(|| syn::Error::new_spanned(&self_ty, "#[nails::mailer] requires a named mailer struct"))?;
+    let with_struct_ident = format_ident!("__Nails{self_ident}With");
+
+    let mut trait_methods: Vec<syn::ImplItemFn> = Vec::new();
+    let mut inherent_items: Vec<syn::ImplItem> = Vec::new();
+    let mut static_action_fns: Vec<proc_macro2::TokenStream> = Vec::new();
+    let mut with_action_fns: Vec<proc_macro2::TokenStream> = Vec::new();
+    let mut dispatch_arms: Vec<proc_macro2::TokenStream> = Vec::new();
+    let mut has_explicit_dispatch = false;
+    let mut has_explicit_class_name = false;
+
+    for item in item_impl.items {
+        let syn::ImplItem::Fn(mut method) = item else {
+            inherent_items.push(item);
+            continue;
+        };
+
+        let fn_name = method.sig.ident.to_string();
+        if MAILER_TRAIT_METHODS.contains(&fn_name.as_str()) {
+            if fn_name == "dispatch" {
+                has_explicit_dispatch = true;
+            } else if fn_name == "class_name" {
+                has_explicit_class_name = true;
+            }
+            method.vis = syn::Visibility::Inherited;
+            trait_methods.push(method);
+            continue;
+        }
+
+        let cfg_attrs: Vec<syn::Attribute> = method.attrs.iter().filter(|a| a.path().is_ident("cfg")).cloned().collect();
+
+        if matches!(method.vis, syn::Visibility::Public(_))
+            && let Some(syn::FnArg::Receiver(recv)) = method.sig.inputs.first()
+        {
+            let typed_args: Vec<&syn::PatType> = method
+                .sig
+                .inputs
+                .iter()
+                .skip(1)
+                .filter_map(|arg| match arg {
+                    syn::FnArg::Typed(pat_type) => Some(pat_type),
+                    syn::FnArg::Receiver(_) => None,
+                })
+                .collect();
+
+            if let Some(last) = typed_args.last()
+                && let Some(is_mut) = is_mut_mailer_ctx(&last.ty)
+            {
+                if !is_mut {
+                    return Err(syn::Error::new_spanned(last, "#[nails::mailer] action methods must take `ctx: &mut MailerCtx`"));
+                }
+                if !matches!(recv.kind, syn::ReceiverKind::Reference(..)) {
+                    return Err(syn::Error::new_spanned(recv, "#[nails::mailer] action methods must take `&mut self` or `&self`"));
+                }
+                if let Some(asyncness) = &method.sig.asyncness {
+                    return Err(syn::Error::new_spanned(asyncness, "#[nails::mailer] action methods must be synchronous (remove `async`)"));
+                }
+                if !method.sig.generics.params.is_empty() {
+                    return Err(syn::Error::new_spanned(&method.sig.generics, "#[nails::mailer] action methods cannot declare generic parameters"));
+                }
+
+                let action_ident = method.sig.ident.clone();
+                let internal_ident = format_ident!("__nails_action_{action_ident}");
+                let user_params = &typed_args[..typed_args.len() - 1];
+
+                let mut wrapper_params: Vec<proc_macro2::TokenStream> = Vec::with_capacity(user_params.len());
+                let mut serialize_stmts: Vec<proc_macro2::TokenStream> = Vec::with_capacity(user_params.len());
+                let mut deserialize_stmts: Vec<proc_macro2::TokenStream> = Vec::with_capacity(user_params.len());
+                let mut call_args: Vec<Ident> = Vec::with_capacity(user_params.len());
+
+                for (idx, param) in user_params.iter().enumerate() {
+                    let param_ident = format_ident!("__arg_{idx}");
+                    let param_ty = &param.ty;
+                    wrapper_params.push(quote! { #param_ident: #param_ty });
+                    serialize_stmts.push(quote! {
+                        __args.push(::nails::__private::serde_json::to_value(&#param_ident).map_err(|e| {
+                            ::std::format!("failed to serialize argument {} for {}#{}: {e}", #idx, <#self_ty as ::nails::Mailer>::class_name(), #fn_name)
+                        })?);
+                    });
+                    deserialize_stmts.push(quote! {
+                        let #param_ident: #param_ty = ::nails::__private::serde_json::from_value(
+                            args.get(#idx).cloned().unwrap_or(::nails::__private::serde_json::Value::Null)
+                        ).map_err(|e| ::nails::Error::Mailer(::nails::MailError::InvalidMessage(
+                            ::std::format!("invalid argument {} for {}#{}: {e}", #idx, <Self as ::nails::Mailer>::class_name(), #fn_name)
+                        )))?;
+                    });
+                    call_args.push(param_ident);
+                }
+
+                let serialize_args_expr = if serialize_stmts.is_empty() {
+                    quote! { ::std::result::Result::Ok(::std::vec::Vec::new()) }
+                } else {
+                    quote! {
+                        (|| -> ::std::result::Result<::std::vec::Vec<::nails::Json>, ::std::string::String> {
+                            let mut __args = ::std::vec::Vec::new();
+                            #(#serialize_stmts)*
+                            ::std::result::Result::Ok(__args)
+                        })()
+                    }
+                };
+
+                let doc_attrs: Vec<syn::Attribute> = method.attrs.iter().filter(|a| a.path().is_ident("doc")).cloned().collect();
+                static_action_fns.push(quote! {
+                    #(#cfg_attrs)*
+                    #(#doc_attrs)*
+                    #[allow(dead_code)]
+                    pub fn #action_ident(#(#wrapper_params),*) -> ::nails::MessageDelivery {
+                        ::nails::MessageDelivery::try_new::<Self>(#fn_name, ::std::option::Option::None, #serialize_args_expr)
+                    }
+                });
+                with_action_fns.push(quote! {
+                    #(#cfg_attrs)*
+                    #(#doc_attrs)*
+                    #[allow(dead_code)]
+                    pub fn #action_ident(&self, #(#wrapper_params),*) -> ::nails::MessageDelivery {
+                        ::nails::MessageDelivery::try_new::<#self_ty>(
+                            #fn_name,
+                            ::std::option::Option::Some(self.params.clone()),
+                            #serialize_args_expr,
+                        )
+                    }
+                });
+                dispatch_arms.push(quote! {
+                    #(#cfg_attrs)*
+                    #fn_name => {
+                        #(#deserialize_stmts)*
+                        ::nails::__private::IntoMailResult::into_mail_result(self.#internal_ident(#(#call_args,)* ctx))
+                    }
+                });
+
+                method.vis = syn::Visibility::Inherited;
+                method.sig.ident = internal_ident;
+                inherent_items.push(syn::ImplItem::Fn(method));
+                continue;
+            }
+        }
+
+        inherent_items.push(syn::ImplItem::Fn(method));
+    }
+
+    if has_explicit_dispatch && !dispatch_arms.is_empty() {
+        return Err(syn::Error::new_spanned(&item_impl.self_ty, "cannot combine explicit `fn dispatch` with `pub fn` action methods in #[nails::mailer]"));
+    }
+    if has_explicit_class_name && custom_name.is_some() {
+        return Err(syn::Error::new_spanned(&item_impl.self_ty, "cannot specify both `#[nails::mailer(name = \"...\")]` and `fn class_name()`"));
+    }
+
+    let attrs = &item_impl.attrs;
+    let (impl_generics, _, where_clause) = item_impl.generics.split_for_impl();
+
+    let class_name_fn = custom_name.map(|lit| {
+        quote! {
+            fn class_name() -> &'static str {
+                #lit
+            }
+        }
+    });
+
+    let dispatch_fn = (!has_explicit_dispatch).then(|| {
+        quote! {
+            fn dispatch(
+                &mut self,
+                action: &str,
+                args: &[::nails::Json],
+                ctx: &mut ::nails::MailerCtx,
+            ) -> ::nails::Result<::std::option::Option<::nails::Mail>> {
+                let _ = (&args, &ctx);
+                match action {
+                    #(#dispatch_arms)*
+                    other => ::std::result::Result::Err(::nails::Error::Mailer(::nails::MailError::UnknownMailer(
+                        ::std::format!("unknown action {other:?} on {}", <Self as ::nails::Mailer>::class_name())
+                    ))),
+                }
+            }
+        }
+    });
+
+    let with_helpers = (!static_action_fns.is_empty()).then(|| {
+        quote! {
+            #[doc(hidden)]
+            #[allow(dead_code)]
+            #[derive(Clone, Debug)]
+            pub struct #with_struct_ident {
+                params: ::nails::Json,
+            }
+
+            #[allow(dead_code)]
+            impl #with_struct_ident {
+                #(#with_action_fns)*
+
+                pub fn action(
+                    &self,
+                    action: impl ::std::convert::Into<::std::string::String>,
+                    args: ::std::vec::Vec<::nails::Json>,
+                ) -> ::nails::MessageDelivery {
+                    <#self_ty as ::nails::Mailer>::with(self.params.clone()).action(action, args)
+                }
+            }
+        }
+    });
+
+    let with_ctor = (!static_action_fns.is_empty()).then(|| {
+        quote! {
+            #[allow(dead_code)]
+            pub fn with(params: ::nails::Json) -> #with_struct_ident {
+                ::nails::mailer::register_mailer::<Self>();
+                #with_struct_ident { params }
+            }
+        }
+    });
+
+    Ok(quote! {
+        #with_helpers
+
+        #[allow(clippy::unused_self)]
+        #(#attrs)*
+        impl #impl_generics #self_ty #where_clause {
+            #with_ctor
+            #(#static_action_fns)*
+            #(#inherent_items)*
+        }
+
+        impl #impl_generics ::nails::Mailer for #self_ty #where_clause {
+            #class_name_fn
+            #(#trait_methods)*
+            #dispatch_fn
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{enum_collision, parse_duration_literal_str};

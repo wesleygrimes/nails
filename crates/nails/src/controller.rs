@@ -184,6 +184,10 @@ impl Response {
         self.headers.push((name.to_ascii_lowercase(), value.to_string()));
         self
     }
+
+    pub(crate) fn head(status: u16) -> Self {
+        Self { status, headers: Vec::new(), body: Vec::new(), stream: None }
+    }
 }
 
 fn head(status: u16) -> Response {

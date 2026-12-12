@@ -22,6 +22,7 @@ pub mod db;
 pub mod error;
 pub mod i18n;
 pub mod jobs;
+pub mod mailbox;
 pub mod mailer;
 pub mod migration;
 pub mod params;
@@ -49,12 +50,19 @@ pub use credentials::credentials;
 pub use error::{Error, Result};
 pub use i18n::{I18n, I18nError};
 pub use jobs::{Backoff, ConcurrencyLimit, EnqueueCtx, EnqueuedJob, Job, JobCtx, JobError, Jobs, OnConflict, OnError, RecordRef, RetryPolicy};
-pub use mailer::{Mail, MailerPreviews};
+pub use mailbox::{
+    ActionMailbox, All as AllInbound, InboundEmail, InboundEmailStatus, InboundMailBuilder, IncinerationJob, Ingress, Mailbox, MailboxCtx, MailboxError,
+    MailboxNext, RawEmailStore, Relayer, RelayerResult, RouteMatcher, RoutingJob,
+};
+pub use mailer::{
+    DeliveryMethod, DeliveryOptions, Mail, MailAddress, MailError, MailInterceptor, MailObserver, Mailer, MailerConfig, MailerCtx, MailerDefaults,
+    MailerDeliveryJob, MailerPreviews, MessageDelivery, ParsedMail, PreviewInterceptor, email_address_with_name,
+};
 pub use migration::Migration;
 pub use minijinja::context;
 #[doc(hidden)]
 pub use nails_macros::Model;
-pub use nails_macros::{channel, model};
+pub use nails_macros::{channel, mailer, model};
 pub use params::{Params, UploadedFile};
 pub use record::{
     Callbacks, CollectionCacheKey, Comparison, Errors, Grouped, Model, Numericality, OptionalRecord, Relation, ToParam, Validations, transaction,
@@ -122,20 +130,22 @@ pub mod health {
     }
 }
 
-/// Everything a controller, model, or channel file needs: `use nails::prelude::*;`
+/// Everything a controller, model, channel, mailer, or mailbox file needs: `use nails::prelude::*;`
 pub mod prelude {
     pub use crate::{
-        ActionData, Association, Backoff, Broadcastable, Cable, CableError, Cache, CacheControl, CacheError, CacheKey, CacheOptions, CacheVisibility,
-        Callbacks, Channel, ChannelCtx, CollectionCacheKey, CommandNext, Comparison, ConcurrencyLimit, Connection, ConnectionCtx, Controller, Ctx, Date,
-        DateTime, Decimal, Disposition, EnqueueCtx, EnqueuedJob, Error, Errors, FileStore, GeneratesTokenFor, HasCurrent, I18n, I18nError, Job, JobCtx,
-        JobError, Json, Loaded, Mail, MemoryStore, Model, NullStore, Numericality, OnConflict, OnError, OptionalRecord, Params, PeriodicTimer, RecordRef,
-        Relation, Response, Result, RetryPolicy, Routes, Storage, StorageError, Store, StoreOptions, ToParam, TurboBroadcast, TurboStreams, UploadedFile,
-        Validations, WriteOptions, context, dom_id, dom_id_with, json, transaction,
+        ActionData, ActionMailbox, Association, Backoff, Broadcastable, Cable, CableError, Cache, CacheControl, CacheError, CacheKey, CacheOptions,
+        CacheVisibility, Callbacks, Channel, ChannelCtx, CollectionCacheKey, CommandNext, Comparison, ConcurrencyLimit, Connection, ConnectionCtx, Controller,
+        Ctx, Date, DateTime, Decimal, Disposition, EnqueueCtx, EnqueuedJob, Error, Errors, FileStore, GeneratesTokenFor, HasCurrent, I18n, I18nError,
+        InboundEmail, InboundEmailStatus, InboundMailBuilder, Ingress, Job, JobCtx, JobError, Json, Loaded, Mail, MailError, Mailbox, MailboxCtx, MailboxError,
+        Mailer, MailerCtx, MemoryStore, MessageDelivery, Model, NullStore, Numericality, OnConflict, OnError, OptionalRecord, Params, ParsedMail,
+        PeriodicTimer, RecordRef, Relation, Response, Result, RetryPolicy, Routes, Storage, StorageError, Store, StoreOptions, ToParam, TurboBroadcast,
+        TurboStreams, UploadedFile, Validations, WriteOptions, context, dom_id, dom_id_with, json, transaction,
     };
 }
 
 #[doc(hidden)]
 pub mod __private {
+    pub use crate::mailer::IntoMailResult;
     pub use serde;
     pub use serde_json;
 }

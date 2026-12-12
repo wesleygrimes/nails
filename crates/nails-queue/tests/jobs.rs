@@ -125,6 +125,7 @@ fn job_queue() {
         text: Some("reset link".into()),
         date: String::new(),
         attachments: vec![],
+        ..Default::default()
     };
     let mail: i64 = MailDeliveryJob { message }.perform_later().unwrap().provider_job_id().unwrap().parse().unwrap();
     assert_eq!(work_off().unwrap(), 1);

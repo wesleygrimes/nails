@@ -3,7 +3,14 @@ source: crates/nails-cli/tests/snapshots.rs
 expression: "diff_generator(&[], &[\"mailer\", \"User\", \"welcome\"])"
 ---
 === app/mailers/mod.rs ===
-// Mailers are added here by `nails generate mailer`.
+// Mailers are added here by `nails generate mailer`. Workers only deliver
+// deferred mailer jobs registered below.
+use nails::mailer::MailerConfig;
+
+#[allow(unused_variables)]
+pub fn register(m: &mut MailerConfig) {
+    m.register_mailer::<UserMailer>();
+}
 pub mod previews;
 pub mod user_mailer;
 pub use user_mailer::UserMailer;
@@ -27,19 +34,21 @@ use crate::app::mailers::UserMailer;
 // Preview all emails at http://localhost:3000/nails/mailers/user_mailer
 pub fn register(p: &mut MailerPreviews) {
     // Preview this email at http://localhost:3000/nails/mailers/user_mailer/welcome
-    p.add("user_mailer/welcome", || Ok(UserMailer::welcome()));
+    p.add_delivery("user_mailer/welcome", |_| Ok(UserMailer::welcome()));
 }
 
 === app/mailers/user_mailer.rs ===
 use nails::prelude::*;
 
+#[derive(Default)]
 pub struct UserMailer;
 
+#[nails::mailer]
 impl UserMailer {
     // Subject defaults to "Welcome".
-    pub fn welcome() -> Mail {
+    pub fn welcome(&mut self, ctx: &mut MailerCtx) -> Mail {
         let greeting = "Hi";
-        Mail::new("user_mailer/welcome").to("to@example.org").with(context! { greeting })
+        ctx.mail().to("to@example.org").with(context! { greeting })
     }
 }
 
@@ -72,6 +81,7 @@ pub fn application() -> nails::Application {
     nails::Application::new("blog")
         .routes(routes::draw)
         .mailer_previews(app::mailers::previews::register)
+        .mailer(app::mailers::register)
         .jobs(app::jobs::register)
         .cable(app::channels::register)
         .cache(nails_cache::install)

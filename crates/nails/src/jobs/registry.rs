@@ -260,11 +260,24 @@ pub fn without_after_commit_deferral<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// Installs the job registry (automatically registering [`crate::mailer::MailDeliveryJob`]).
-pub fn install(mut jobs: Jobs) {
+fn register_builtin_jobs(jobs: &mut Jobs) {
     if !jobs.handlers.contains_key(crate::mailer::MailDeliveryJob::name()) {
         jobs.register::<crate::mailer::MailDeliveryJob>();
     }
+    if !jobs.handlers.contains_key(crate::mailer::MailerDeliveryJob::name()) {
+        jobs.register::<crate::mailer::MailerDeliveryJob>();
+    }
+    if !jobs.handlers.contains_key(crate::mailbox::RoutingJob::name()) {
+        jobs.register::<crate::mailbox::RoutingJob>();
+    }
+    if !jobs.handlers.contains_key(crate::mailbox::IncinerationJob::name()) {
+        jobs.register::<crate::mailbox::IncinerationJob>();
+    }
+}
+
+/// Installs the job registry (automatically registering built-in mailer and mailbox jobs).
+pub fn install(mut jobs: Jobs) {
+    register_builtin_jobs(&mut jobs);
     let mut slot = REGISTRY.write().unwrap_or_else(std::sync::PoisonError::into_inner);
     *slot = Some(Arc::new(jobs));
 }
@@ -277,7 +290,7 @@ pub fn current_registry() -> Arc<Jobs> {
     let mut slot = REGISTRY.write().unwrap_or_else(std::sync::PoisonError::into_inner);
     slot.get_or_insert_with(|| {
         let mut jobs = Jobs::default();
-        jobs.register::<crate::mailer::MailDeliveryJob>();
+        register_builtin_jobs(&mut jobs);
         Arc::new(jobs)
     })
     .clone()
@@ -611,7 +624,7 @@ impl<'a> ExecContext<'a> {
 
     fn run_instance<J: Job>(mut self, mut job: J) -> (ExecutionOutcome, Option<Error>) {
         let name = J::name();
-        let scrub_arguments = name == crate::mailer::MailDeliveryJob::name();
+        let scrub_arguments = name == crate::mailer::MailDeliveryJob::name() || name == crate::mailer::MailerDeliveryJob::name();
         self.started = Instant::now();
 
         log_perform_start(&self.tag, &self.envelope, self.adapter_name, J::log_arguments());

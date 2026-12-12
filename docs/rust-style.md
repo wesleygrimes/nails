@@ -52,7 +52,7 @@ When designing a new API or deciding between two Rust approaches, start here:
 
 ### Procedural macros
 
-- Keep macros (`#[nails::model]`, `#[nails::channel]`) thin: parse attributes,
+- Keep macros (`#[nails::model]`, `#[nails::channel]`, `#[nails::mailer]`) thin: parse attributes,
   emit trait impls, and delegate real logic to ordinary functions in `nails`.
 - Anything generated code needs from `nails` without making it public API goes
   under `#[doc(hidden)] pub mod __private` ([versioning](versioning.md)).

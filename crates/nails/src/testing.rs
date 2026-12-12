@@ -27,6 +27,15 @@ pub use crate::cable::testing::{
     ChannelTest, ChannelTestAssertions, ConnectionTest, assert_broadcast_on, assert_broadcast_sent, assert_broadcasts, assert_broadcasts_count,
     assert_no_broadcasts, assert_no_broadcasts_on, broadcasts, capture_broadcasts, clear_broadcasts, clear_broadcasts_for, raw_broadcasts,
 };
+pub use crate::mailbox::testing::{
+    MailboxTest, create_inbound_email_from_fixture, create_inbound_email_from_fixture_with_status, create_inbound_email_from_mail,
+    create_inbound_email_from_mail_with_status, create_inbound_email_from_source, create_inbound_email_from_source_with_status,
+    receive_inbound_email_from_fixture, receive_inbound_email_from_mail, receive_inbound_email_from_source,
+};
+pub use crate::mailer::testing::{
+    assert_emails, assert_emails_count, assert_enqueued_email_with, assert_enqueued_emails, assert_no_emails, assert_no_enqueued_emails, assert_no_part,
+    assert_no_part_last, assert_part, assert_part_last, capture_emails, deliver_enqueued_emails, deliver_enqueued_emails_with, read_fixture,
+};
 pub use serde_json::json;
 
 static APP: OnceLock<Arc<AppState>> = OnceLock::new();
@@ -59,18 +68,18 @@ impl TestTransaction {
 impl Drop for TestTransaction {
     fn drop(&mut self) {
         if self.open {
-            // Clear thread-scoped broadcasts BEFORE decrementing IN_TEST_TRANSACTION so
-            // `TestAdapter::bucket_key()` targets this thread's bucket rather than the shared bucket.
+            // Clear thread-scoped broadcasts and mail deliveries BEFORE decrementing
+            // IN_TEST_TRANSACTION so each thread clears only its own bucket.
             let prev = IN_TEST_TRANSACTION.get();
             if prev <= 1 {
                 crate::cable::testing::clear_broadcasts();
+                crate::mailer::clear_deliveries();
             }
             IN_TEST_TRANSACTION.set(prev.saturating_sub(1));
             let _ = with_connection(super::db::Connection::rollback);
             if let Some(testable) = crate::jobs::active_adapter().as_testable() {
                 let _ = testable.clear_for_test();
             }
-            crate::mailer::clear_deliveries();
             crate::i18n::clear_thread_locale();
             crate::cache::local_cache::clear_all_for_thread();
             PERFORMED_LOG.with(|log| log.borrow_mut().clear());
@@ -574,35 +583,6 @@ pub fn deliveries() -> Vec<crate::mailer::Message> {
     crate::mailer::deliveries()
 }
 
-/// `assert_emails 1 do ... end`
-#[track_caller]
-pub fn assert_emails<T>(n: i64, block: impl FnOnce() -> T) -> T {
-    assert_difference(|| crate::mailer::deliveries().len() as i64, n, block)
-}
-
-/// `assert_no_emails do ... end`
-#[track_caller]
-pub fn assert_no_emails<T>(block: impl FnOnce() -> T) -> T {
-    assert_emails(0, block)
-}
-
-/// `assert_enqueued_emails 1 do ... end`
-#[track_caller]
-pub fn assert_enqueued_emails<T>(n: i64, block: impl FnOnce() -> T) -> T {
-    assert_enqueued_jobs_with(n, JobFilter::new().only::<crate::mailer::MailDeliveryJob>(), block)
-}
-
-/// `assert_no_enqueued_emails do ... end`
-#[track_caller]
-pub fn assert_no_enqueued_emails<T>(block: impl FnOnce() -> T) -> T {
-    assert_enqueued_emails(0, block)
-}
-
-/// Performs all due enqueued `MailDeliveryJob`s and returns how many ran.
-pub fn deliver_enqueued_emails() -> usize {
-    perform_enqueued_jobs_with(JobFilter::new().only::<crate::mailer::MailDeliveryJob>())
-}
-
 /// `interrupt_job_during_step(step_name, cursor) { ... }`: triggers a cooperative
 /// continuation interrupt while job `J` is inside `step_name` (matching `cursor`
 /// when `Some`, or any cursor when `None`).
@@ -735,26 +715,21 @@ impl IntegrationTest {
     }
 
     fn request(&mut self, method: &str, path: &str, body: Vec<u8>, content_type: Option<&str>, accept: Option<&str>) -> &Response {
-        self.request_with_headers(method, path, body, content_type, accept, &[])
-    }
-
-    fn request_with_headers(
-        &mut self,
-        method: &str,
-        path: &str,
-        body: Vec<u8>,
-        content_type: Option<&str>,
-        accept: Option<&str>,
-        extra_headers: &[(&str, &str)],
-    ) -> &Response {
-        let (path, query) = path.split_once('?').map(|(p, q)| (p.to_string(), q.to_string())).unwrap_or((path.to_string(), String::new()));
-        let mut headers = vec![("host".to_string(), "www.example.com".to_string())];
+        let mut extra = Vec::new();
         if let Some(ct) = content_type {
-            headers.push(("content-type".into(), ct.into()));
+            extra.push(("content-type", ct));
         }
         if let Some(a) = accept {
-            headers.push(("accept".into(), a.into()));
+            extra.push(("accept", a));
         }
+        self.request_with_headers(method, path, body, &extra)
+    }
+
+    /// Sends a request with custom HTTP headers and raw body bytes (useful for
+    /// webhooks, Action Mailbox ingresses, Basic auth, and multipart uploads).
+    pub fn request_with_headers(&mut self, method: &str, path: &str, body: Vec<u8>, extra_headers: &[(&str, &str)]) -> &Response {
+        let (path, query) = path.split_once('?').map(|(p, q)| (p.to_string(), q.to_string())).unwrap_or((path.to_string(), String::new()));
+        let mut headers = vec![("host".to_string(), "www.example.com".to_string())];
         for (k, v) in extra_headers {
             headers.push((k.to_ascii_lowercase(), (*v).to_string()));
         }
@@ -817,7 +792,7 @@ impl IntegrationTest {
 
     /// `get path, headers: { "Accept-Language" => "es" }`
     pub fn get_with_headers(&mut self, path: &str, headers: &[(&str, &str)]) -> &Response {
-        self.request_with_headers("GET", path, vec![], None, None, headers)
+        self.request_with_headers("GET", path, vec![], headers)
     }
 
     pub fn head(&mut self, path: &str) -> &Response {
@@ -857,7 +832,7 @@ impl IntegrationTest {
 
     /// Sends a raw binary PUT request with explicit headers (e.g. for direct uploads).
     pub fn put_raw(&mut self, path: &str, body: Vec<u8>, headers: &[(&str, &str)]) -> &Response {
-        self.request_with_headers("PUT", path, body, None, None, headers)
+        self.request_with_headers("PUT", path, body, headers)
     }
 
     pub fn delete(&mut self, path: &str) -> &Response {

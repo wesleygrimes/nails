@@ -15,6 +15,8 @@ Generators:
   job        NAME [--queue QUEUE]    Background job (perform_later)
   channel    NAME [action ...]       Action Cable channel and test
   mailer     NAME [action ...]       Mailer with HTML and text views
+  mailbox    NAME                    Action Mailbox handler and test
+  action_mailbox:install             Install Action Mailbox routing and inbound emails migration
   script     NAME                    One-off script in script/ (nails runner script/NAME.rs)
   system_test NAME                   Browser test in test/system (nails test:system)
   authentication                     User and Session models, sign-in, sign-out and password resets
@@ -24,6 +26,9 @@ Field types: string text integer float decimal decimal{10,2} boolean date dateti
 pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
     if args.first().is_some_and(|kind| kind == "authentication") {
         return authentication(root);
+    }
+    if args.first().is_some_and(|kind| kind == "action_mailbox:install") {
+        return action_mailbox_install(root);
     }
     let (Some(kind), Some(name)) = (args.first(), args.get(1)) else {
         return Err(USAGE.into());
@@ -37,6 +42,7 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
         "job" => job(root, name, rest),
         "channel" => channel(root, name, rest),
         "mailer" => mailer(root, name, rest),
+        "mailbox" => mailbox(root, name),
         "script" => crate::runner::generate_script(root, name),
         "system_test" => system_test(root, name),
         other => Err(format!("Could not find generator '{other}'.\n\n{USAGE}")),
@@ -710,15 +716,29 @@ fn wire_browser_cable_assets(root: &Path) -> Result<(), String> {
 
 fn ensure_mailers(root: &Path) -> Result<(), String> {
     ensure_app_module(root, "mailers", crate::templates::app::MAILERS_MOD)?;
+    let mod_path = root.join("app/mailers/mod.rs");
+    let mailers_mod = std::fs::read_to_string(&mod_path).map_err(|e| e.to_string())?;
+    if !mailers_mod.contains("pub fn register(") {
+        let upgraded = format!("use nails::mailer::MailerConfig;\n\n#[allow(unused_variables)]\npub fn register(m: &mut MailerConfig) {{\n}}\n\n{mailers_mod}");
+        std::fs::write(&mod_path, upgraded).map_err(|e| e.to_string())?;
+    }
     create_file(root, "app/views/layouts/mailer.html.jinja", crate::templates::app::MAILER_LAYOUT_HTML)?;
     create_file(root, "app/views/layouts/mailer.text.jinja", crate::templates::app::MAILER_LAYOUT_TEXT)?;
     create_file(root, "app/mailers/previews/mod.rs", crate::templates::app::PREVIEWS_MOD)?;
     append_line(root, "app/mailers/mod.rs", "pub mod previews;")?;
     let main_path = application_file(root);
-    let main = std::fs::read_to_string(&main_path).map_err(|e| e.to_string())?;
+    let mut main = std::fs::read_to_string(&main_path).map_err(|e| e.to_string())?;
+    let mut main_changed = false;
+    if !main.contains(".mailer(") {
+        main = main.replacen(".routes(routes::draw)", ".routes(routes::draw)\n        .mailer(app::mailers::register)", 1);
+        main_changed = true;
+    }
     if !main.contains(".mailer_previews(") {
-        let updated = main.replacen(".routes(routes::draw)", ".routes(routes::draw)\n        .mailer_previews(app::mailers::previews::register)", 1);
-        std::fs::write(&main_path, updated).map_err(|e| e.to_string())?;
+        main = main.replacen(".routes(routes::draw)", ".routes(routes::draw)\n        .mailer_previews(app::mailers::previews::register)", 1);
+        main_changed = true;
+    }
+    if main_changed {
+        std::fs::write(&main_path, main).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -747,18 +767,26 @@ fn mailer(root: &Path, name: &str, actions: &[String]) -> Result<(), String> {
     let mut fns = String::new();
     for action in actions {
         fns.push_str(&format!(
-            "    // Subject defaults to {:?}.\n    pub fn {action}() -> Mail {{\n        let greeting = \"Hi\";\n        Mail::new(\"{file}/{action}\").to(\"to@example.org\").with(context! {{ greeting }})\n    }}\n\n",
+            "    // Subject defaults to {:?}.\n    pub fn {action}(&mut self, ctx: &mut MailerCtx) -> Mail {{\n        let greeting = \"Hi\";\n        ctx.mail().to(\"to@example.org\").with(context! {{ greeting }})\n    }}\n\n",
             cruet::to_sentence_case(action)
         ));
     }
     println!("      \x1b[1;32minvoke\x1b[0m  mailer");
     create_file(root, &format!("app/mailers/{file}.rs"), &t::MAILER.replace("__CLASS__", &class).replace("__ACTIONS__", &format!("{}\n", fns.trim_end())))?;
+    let mod_path = root.join("app/mailers/mod.rs");
+    let mailers_mod = std::fs::read_to_string(&mod_path).map_err(|e| e.to_string())?;
+    let register = format!("    m.register_mailer::<{class}Mailer>();\n");
+    if !mailers_mod.contains(register.trim()) {
+        let anchor = "pub fn register(m: &mut MailerConfig) {\n";
+        let updated = mailers_mod.replacen(anchor, &format!("{anchor}{register}"), 1);
+        std::fs::write(&mod_path, updated).map_err(|e| e.to_string())?;
+    }
     append_line(root, "app/mailers/mod.rs", &format!("pub mod {file};"))?;
     append_line(root, "app/mailers/mod.rs", &format!("pub use {file}::{class}Mailer;"))?;
     let adds: String = actions
         .iter()
         .map(|action| {
-            format!("    // Preview this email at http://localhost:3000/nails/mailers/{file}/{action}\n    p.add(\"{file}/{action}\", || Ok({class}Mailer::{action}()));\n")
+            format!("    // Preview this email at http://localhost:3000/nails/mailers/{file}/{action}\n    p.add_delivery(\"{file}/{action}\", |_| Ok({class}Mailer::{action}()));\n")
         })
         .collect();
     if !actions.is_empty() {
@@ -777,6 +805,59 @@ fn mailer(root: &Path, name: &str, actions: &[String]) -> Result<(), String> {
         )?;
     }
     Ok(())
+}
+
+fn ensure_mailboxes(root: &Path) -> Result<(), String> {
+    ensure_app_module(root, "mailboxes", crate::templates::app::MAILBOXES_MOD)?;
+    create_file(root, "app/mailboxes/application_mailbox.rs", crate::templates::app::APPLICATION_MAILBOX)?;
+    let main_path = application_file(root);
+    let main = std::fs::read_to_string(&main_path).map_err(|e| e.to_string())?;
+    if !main.contains(".mailbox(") {
+        let updated = main.replacen(".routes(routes::draw)", ".routes(routes::draw)\n        .mailbox(app::mailboxes::register)", 1);
+        if updated == main {
+            println!("      \x1b[1;33mnote\x1b[0m    Add `.mailbox(app::mailboxes::register)` to {}", main_path.display());
+        } else {
+            std::fs::write(&main_path, updated).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// `rails action_mailbox:install`: copies `application_mailbox.rs`, wires `.mailbox(...)`,
+/// and generates the `create_action_mailbox_tables` migration.
+fn action_mailbox_install(root: &Path) -> Result<(), String> {
+    ensure_mailboxes(root)?;
+    let has_migration = std::fs::read_dir(root.join("db/migrate"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().ends_with("_create_action_mailbox_tables.rs"));
+    if !has_migration {
+        write_migration(root, "create_action_mailbox_tables", crate::templates::app::CREATE_ACTION_MAILBOX_TABLES)?;
+    }
+    Ok(())
+}
+
+/// `rails generate mailbox NAME`: creates `app/mailboxes/<name>_mailbox.rs` and its test.
+fn mailbox(root: &Path, name: &str) -> Result<(), String> {
+    let base = cruet::to_snake_case(name).trim_end_matches("_mailbox").to_string();
+    let class = cruet::to_pascal_case(&base);
+    let file = format!("{base}_mailbox");
+    ensure_mailboxes(root)?;
+
+    println!("      \x1b[1;32minvoke\x1b[0m  mailbox");
+    create_file(root, &format!("app/mailboxes/{file}.rs"), &t::MAILBOX.replace("__CLASS__", &class))?;
+    append_line(root, "app/mailboxes/mod.rs", &format!("pub mod {file};"))?;
+    append_line(root, "app/mailboxes/mod.rs", &format!("pub use {file}::{class}Mailbox;"))?;
+
+    ensure_test_setup(root)?;
+    let app = crate::package_name(root)?;
+    append_line(root, "test/main.rs", "mod mailboxes;")?;
+    append_line(root, "test/test_helper.rs", &format!("pub use {app}::app::mailboxes::*;"))?;
+    create_file(root, "test/mailboxes/mod.rs", crate::templates::app::TEST_MAILBOXES_MOD)?;
+    println!("      \x1b[1;32minvoke\x1b[0m  test_unit");
+    create_file(root, &format!("test/mailboxes/{file}_test.rs"), &t::MAILBOX_TEST.replace("__CLASS__", &class))?;
+    append_line(root, "test/mailboxes/mod.rs", &format!("mod {file}_test;"))
 }
 
 /// `rails g system_test users`.

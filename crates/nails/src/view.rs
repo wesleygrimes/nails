@@ -34,6 +34,18 @@ pub fn h(s: &str) -> String {
     out
 }
 
+/// Shared development-tool HTML page shell (used by mailer previews, dev inbox, and Action Mailbox Conductor).
+pub(crate) fn dev_page(status: u16, title: &str, body: String) -> crate::controller::Response {
+    let style = "body{font-family:system-ui,sans-serif;margin:0;color:#261b23}header{background:#c52f24;color:#fff;padding:1rem 2rem}h1{margin:0;font-size:1.4rem}main{padding:1rem 2rem}table{border-collapse:collapse;width:100%;margin-top:1rem}td,th{padding:.4rem .6rem;border-bottom:1px solid #eee;text-align:left}a{color:#c52f24}iframe{width:100%;height:60vh;border:1px solid #ddd}pre{background:#f6f6f6;padding:1rem;white-space:pre-wrap}dl{display:grid;grid-template-columns:max-content 1fr;gap:.2rem 1rem}dt{font-weight:600}label{font-weight:600;display:block;margin-top:.6rem}input[type=text],textarea{width:min(40rem,100%);padding:.4rem;font-family:inherit}button,input[type=submit]{margin-top:.8rem;padding:.4rem .9rem;cursor:pointer}ul.actions{display:flex;gap:.5rem;list-style:none;padding:0}";
+    crate::controller::Response::html(
+        status,
+        format!(
+            "<!DOCTYPE html><html><head><title>{0}</title><style>{style}</style></head><body><header><h1>{0}</h1></header><main>{body}</main></body></html>",
+            h(title)
+        ),
+    )
+}
+
 /// Escapes a template value unless it is already marked safe.
 fn h_value(v: &Value) -> String {
     if v.is_safe() { v.to_string() } else { h(&v.to_string()) }
@@ -719,6 +731,10 @@ fn build_environment(app: Arc<AppState>) -> Environment<'static> {
         Ok(Value::from(""))
     });
 
+    env.add_function("block_format", |text: String| -> String { crate::mailer::block_format(&text) });
+    env.add_function("format_paragraph", |text: String, len: Option<usize>, indent: Option<usize>| -> String {
+        crate::mailer::format_paragraph(&text, len.unwrap_or(72), indent.unwrap_or(2))
+    });
     env
 }
 
@@ -1351,8 +1367,9 @@ pub(crate) fn render_page(ctx: &mut Ctx, template: &str, locals: Value) -> Resul
 }
 
 /// Renders `app/views/{template}.{format}.jinja` (or localized `{template}.{locale}.{format}.jinja`)
-/// for a mailer, inside `layouts/mailer.{format}.jinja` when present. None if the template is missing.
-pub(crate) fn render_mail(template: &str, format: &str, locals: &Value) -> Result<Option<String>> {
+/// for a mailer, inside `layouts/{layout}.{format}.jinja` (or localized variant) when `layout` is `Some`
+/// and the file exists. Returns `None` if the template is missing.
+pub(crate) fn render_mail_with_layout(template: &str, format: &str, layout: Option<&str>, locals: &Value) -> Result<Option<String>> {
     let app = crate::app::current().ok_or_else(|| crate::Error::Other("Mailers need a booted Nails application".into()))?.clone();
     let views_root = app.root.join("app/views");
     let name = resolve_template(&views_root, template, format);
@@ -1365,13 +1382,14 @@ pub(crate) fn render_mail(template: &str, format: &str, locals: &Value) -> Resul
     vars.insert(VIEW_REQUEST.into(), ViewRequest::value(host, String::new()));
     insert_locals(&mut vars, locals);
     let body = env.get_template(&name)?.render(&vars)?;
-    let layout = resolve_template(&views_root, "layouts/mailer", format);
-    if views_root.join(&layout).exists() {
-        vars.insert("yield".into(), if format == "html" { safe(body) } else { Value::from(body) });
-        Ok(Some(env.get_template(&layout)?.render(&vars)?))
-    } else {
-        Ok(Some(body))
+    if let Some(layout_name) = layout {
+        let layout_file = resolve_template(&views_root, &format!("layouts/{layout_name}"), format);
+        if views_root.join(&layout_file).exists() {
+            vars.insert("yield".into(), if format == "html" { safe(body) } else { Value::from(body) });
+            return Ok(Some(env.get_template(&layout_file)?.render(&vars)?));
+        }
     }
+    Ok(Some(body))
 }
 
 /// Renders a `MiniJinja` HTML partial without layout (for Turbo Stream broadcasts

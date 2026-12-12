@@ -51,6 +51,10 @@ pub enum Error {
     Cache(crate::cache::CacheError),
     /// Active Storage failures (`ActiveStorage::*`).
     Storage(crate::storage::StorageError),
+    /// Action Mailer failures (`ActionMailer::*`).
+    Mailer(crate::mailer::MailError),
+    /// Action Mailbox failures (`ActionMailbox::*`).
+    Mailbox(crate::mailbox::MailboxError),
     /// Typed application or upstream errors for `Controller::rescue_from` and `Job::on_error`.
     Custom {
         type_name: &'static str,
@@ -77,6 +81,8 @@ impl Error {
             Error::I18n(e) => (e as &dyn std::any::Any).downcast_ref::<E>(),
             Error::Cache(e) => (e as &dyn std::any::Any).downcast_ref::<E>(),
             Error::Storage(e) => (e as &dyn std::any::Any).downcast_ref::<E>(),
+            Error::Mailer(e) => (e as &dyn std::any::Any).downcast_ref::<E>(),
+            Error::Mailbox(e) => (e as &dyn std::any::Any).downcast_ref::<E>(),
             Error::Template(e) => (e as &dyn std::any::Any).downcast_ref::<E>(),
             _ => None,
         }
@@ -122,6 +128,8 @@ impl Error {
             Error::I18n(e) => e.class_name(),
             Error::Cache(e) => e.class_name(),
             Error::Storage(e) => e.class_name(),
+            Error::Mailer(e) => e.class_name(),
+            Error::Mailbox(e) => e.class_name(),
             Error::Custom { type_name, .. } => type_name,
             Error::Other(_) => "RuntimeError",
         }
@@ -156,6 +164,8 @@ impl fmt::Display for Error {
             Error::I18n(e) => write!(f, "{e}"),
             Error::Cache(e) => write!(f, "{e}"),
             Error::Storage(e) => write!(f, "{e}"),
+            Error::Mailer(e) => write!(f, "{e}"),
+            Error::Mailbox(e) => write!(f, "{e}"),
             Error::Custom { error, .. } => write!(f, "{error}"),
         }
     }
@@ -170,6 +180,8 @@ impl std::error::Error for Error {
             Error::I18n(e) => Some(e),
             Error::Cache(e) => Some(e),
             Error::Storage(e) => Some(e),
+            Error::Mailer(e) => Some(e),
+            Error::Mailbox(e) => Some(e),
             Error::Custom { error, .. } => Some(error.as_ref()),
             _ => None,
         }
@@ -203,6 +215,18 @@ impl From<crate::cache::CacheError> for Error {
 impl From<crate::storage::StorageError> for Error {
     fn from(e: crate::storage::StorageError) -> Self {
         Error::Storage(e)
+    }
+}
+
+impl From<crate::mailer::MailError> for Error {
+    fn from(e: crate::mailer::MailError) -> Self {
+        Error::Mailer(e)
+    }
+}
+
+impl From<crate::mailbox::MailboxError> for Error {
+    fn from(e: crate::mailbox::MailboxError) -> Self {
+        Error::Mailbox(e)
     }
 }
 impl From<minijinja::Error> for Error {

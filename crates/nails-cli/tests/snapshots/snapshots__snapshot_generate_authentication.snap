@@ -261,7 +261,13 @@ impl Controller for SessionsController {
 }
 
 === app/mailers/mod.rs ===
-// Mailers are added here by `nails generate mailer`.
+// Mailers are added here by `nails generate mailer`. Workers only deliver
+// deferred mailer jobs registered below.
+use nails::mailer::MailerConfig;
+
+#[allow(unused_variables)]
+pub fn register(m: &mut MailerConfig) {
+}
 pub mod previews;
 pub mod passwords_mailer;
 pub use passwords_mailer::PasswordsMailer;
@@ -559,6 +565,7 @@ pub fn application() -> nails::Application {
     nails::Application::new("blog")
         .routes(routes::draw)
         .mailer_previews(app::mailers::previews::register)
+        .mailer(app::mailers::register)
         .jobs(app::jobs::register)
         .cable(app::channels::register)
         .cache(nails_cache::install)

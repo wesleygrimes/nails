@@ -79,7 +79,13 @@ pub fn register(j: &mut Jobs) {
 }
 
 === app/mailers/mod.rs ===
-// Mailers are added here by `nails generate mailer`.
+// Mailers are added here by `nails generate mailer`. Workers only deliver
+// deferred mailer jobs registered below.
+use nails::mailer::MailerConfig;
+
+#[allow(unused_variables)]
+pub fn register(m: &mut MailerConfig) {
+}
 
 === app/mod.rs ===
 pub mod channels;

@@ -270,6 +270,30 @@ fn postgres() {
     assert_eq!(nails::rate_limit::hit("sessions#create:1.2.3.4", minute).unwrap(), 1);
     assert_eq!(nails::rate_limit::hit("sessions#create:1.2.3.4", minute).unwrap(), 2);
 
+    // Action Mailbox table (bytea raw_email, uniqueness index dedup, status transitions, destroy).
+    // Disable incineration because this raw-connection test uses InlineAdapter (no delayed jobs).
+    nails::mailbox::configure(|m| {
+        m.incinerate(false);
+    });
+    let raw = b"From: pg@example.com\r\nTo: support@example.com\r\nMessage-ID: <pg-1@example.com>\r\nSubject: PG\r\n\r\nHello PG";
+    let mut email =
+        nails::mailbox::InboundEmail::create_and_extract_message_id_with_status(raw, nails::mailbox::InboundEmailStatus::Processing).unwrap().unwrap();
+    assert!(nails::mailbox::InboundEmail::create_and_extract_message_id_with_status(raw, nails::mailbox::InboundEmailStatus::Processing).unwrap().is_none());
+    // Duplicate inside an enclosing transaction must not abort the Postgres savepoint.
+    let nested_dup = nails::transaction(|| {
+        let dup = nails::mailbox::InboundEmail::create_and_extract_message_id_with_status(raw, nails::mailbox::InboundEmailStatus::Processing)?;
+        assert_eq!(nails::mailbox::InboundEmail::count()?, 1);
+        Ok(dup)
+    })
+    .unwrap();
+    assert!(nested_dup.is_none());
+    assert_eq!(nails::mailbox::InboundEmail::find(email.id).unwrap().source().unwrap(), raw);
+    email.mark_delivered().unwrap();
+    assert!(nails::mailbox::InboundEmail::find(email.id).unwrap().is_delivered());
+    email.destroy().unwrap();
+    assert!(nails::mailbox::InboundEmail::find(email.id).is_err());
+    nails::mailbox::reset_config();
+
     // Rollback and the schema dump.
     migration::rollback(&migrations(), 1).unwrap();
     assert!(!with_connection(|c| c.table_exists("taggings")).unwrap());
