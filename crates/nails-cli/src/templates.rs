@@ -86,6 +86,28 @@ test:
 !/storage/.keep
 "##;
 
+    pub const EN_YML: &str = r##"# Files in the config/locales directory are used for internationalization and
+# are automatically loaded by Nails. If you want to use locales other than
+# English, add the necessary files in this directory.
+#
+# To use the locales, use `nails::i18n::t`:
+#
+#     nails::i18n::t("hello")
+#
+# In views, use the `t` helper:
+#
+#     {{ t("hello") }}
+#
+# To use a different locale, switch it with `nails::i18n::with_locale` or `c.set_locale`:
+#
+#     c.set_locale("es")?;
+#
+# This would use the information in config/locales/es.yml.
+
+en:
+  hello: "Hello world"
+"##;
+
     pub const MAIN_RS: &str = r##"// This is `bin/rails`: `nails server`, `nails db:migrate` etc. run this binary.
 
 fn main() {

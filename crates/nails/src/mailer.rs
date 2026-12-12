@@ -141,10 +141,27 @@ impl Mail {
         self
     }
 
-    /// Defaults to the humanized action name: `welcome` -> "Welcome".
+    /// Defaults to `<mailer_scope>.<action>.subject` from I18n, then the humanized action name.
     pub fn subject(mut self, subject: &str) -> Self {
         self.subject = Some(subject.to_string());
         self
+    }
+
+    /// `ActionMailer::Base#default_i18n_subject`: translates `<mailer_scope>.<action>.subject`
+    /// with interpolation variables, falling back to the humanized action name.
+    pub fn default_i18n_subject(mut self, vars: &[(&str, &str)]) -> Self {
+        self.subject = Some(self.i18n_subject(vars));
+        self
+    }
+
+    fn i18n_subject(&self, vars: &[(&str, &str)]) -> String {
+        let (mailer, action) = self.template.rsplit_once('/').unwrap_or(("", &self.template));
+        let scope = if mailer.is_empty() { action.to_string() } else { format!("{}.{action}", mailer.replace('/', ".")) };
+        let mut builder = crate::i18n::translate("subject").scope(scope).default_text(crate::record::humanize(action));
+        for (k, v) in vars {
+            builder = builder.var(*k, *v);
+        }
+        builder.resolve()
     }
 
     /// The template's variables: `.with(context! { user })`.
@@ -183,7 +200,7 @@ impl Mail {
             cc: self.cc.clone(),
             bcc: self.bcc.clone(),
             reply_to: self.reply_to.clone(),
-            subject: self.subject.clone().unwrap_or_else(|| crate::record::humanize(action)),
+            subject: self.subject.clone().unwrap_or_else(|| self.i18n_subject(&[])),
             html,
             text,
             date: jiff::fmt::rfc2822::to_string(&now.to_zoned_datetime(jiff::tz::TimeZone::UTC)).expect("RFC 2822 date"),

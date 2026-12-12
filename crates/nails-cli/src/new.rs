@@ -153,6 +153,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         ("app/views/layouts/mailer.html.jinja", t::MAILER_LAYOUT_HTML),
         ("app/views/layouts/mailer.text.jinja", t::MAILER_LAYOUT_TEXT),
         ("app/views/layouts/application.html.jinja", t::LAYOUT),
+        ("config/locales/en.yml", t::EN_YML),
         ("config/routes.rs", t::ROUTES),
         ("config/storage.yml", t::STORAGE_YML),
         ("db/migrate/mod.rs", t::MIGRATE_MOD),

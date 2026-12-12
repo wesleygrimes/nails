@@ -148,6 +148,7 @@ pub struct Application {
     seeds: Option<fn() -> crate::Result<()>>,
     jobs: Option<fn(&mut Jobs)>,
     cable: Option<fn(&mut Cable)>,
+    i18n: Option<fn(&mut crate::i18n::I18n)>,
     cache: Option<fn(&mut Cache)>,
     storage: Option<fn(&mut Storage)>,
     mailer_previews: Option<fn(&mut crate::mailer::MailerPreviews)>,
@@ -163,6 +164,7 @@ impl Application {
             seeds: None,
             jobs: None,
             cable: None,
+            i18n: None,
             cache: None,
             storage: None,
             mailer_previews: None,
@@ -205,6 +207,12 @@ impl Application {
         self
     }
 
+    /// `config.i18n`: default locale, available locales, fallbacks, and load paths.
+    pub fn i18n(mut self, configure: fn(&mut crate::i18n::I18n)) -> Self {
+        self.i18n = Some(configure);
+        self
+    }
+
     /// Cache store and backend configuration (`config.cache_store`).
     pub fn cache(mut self, register: fn(&mut Cache)) -> Self {
         self.cache = Some(register);
@@ -236,6 +244,14 @@ impl Application {
     }
 
     fn install_registries(&self, root: &Path, env: &str, for_test: bool) {
+        let mut i18n = crate::i18n::I18n::default();
+        if let Some(configure) = self.i18n {
+            configure(&mut i18n);
+        }
+        if let Err(e) = crate::i18n::install(i18n, root, env) {
+            crate::log(format!("configuring I18n failed: {e}"));
+        }
+
         let mut jobs = Jobs::default();
         crate::storage::register_jobs(&mut jobs);
         if let Some(register) = self.jobs {
@@ -870,6 +886,9 @@ fn redirect_to_https(app: &AppState, request: &Request) -> Response {
 }
 
 fn process(app: Arc<AppState>, mut request: Request, body: Vec<u8>) -> Response {
+    crate::i18n::reload_if_stale();
+    let _locale_guard = crate::i18n::reset_guard();
+
     struct StorageCurrentGuard;
     impl Drop for StorageCurrentGuard {
         fn drop(&mut self) {
@@ -878,7 +897,6 @@ fn process(app: Arc<AppState>, mut request: Request, body: Vec<u8>) -> Response 
     }
     crate::storage::on_request_start(&request);
     let _storage_guard = StorageCurrentGuard;
-
     let started = Instant::now();
     crate::log(format!(
         "\nStarted {} \"{}{}\" for {} at {}",
@@ -996,6 +1014,7 @@ fn process(app: Arc<AppState>, mut request: Request, body: Vec<u8>) -> Response 
         log_lines: vec![],
         current: HashMap::new(),
         validators: vec![],
+        default_url_options: BTreeMap::new(),
         cache_control: None,
         fragment_cache_keys: vec![],
         skip_session: false,

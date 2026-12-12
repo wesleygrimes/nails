@@ -38,6 +38,9 @@ These differ on purpose because Nails is Rust. They aren't gaps to close.
   associated functions. Views use Jinja templates instead of ERB.
 - **Synchronous app code.** Models, controllers, jobs and tests are plain
   synchronous Rust, with no `.await`. Any async stays inside the framework.
+- **YAML-only locale files.** `config/locales/**/*.yml` dictionaries replace
+  Ruby `.rb` locale files; custom pluralization rules are Rust functions
+  registered via `I18n::plural_rule`.
 
 A new departure needs a reason Rust forces it, and a line in this list.
 

@@ -99,6 +99,7 @@ fn make_envelope<J: Job>(job: &J) -> JobEnvelope {
         concurrency_duration_secs: None,
         concurrency_on_conflict: None,
         extensions: BTreeMap::new(),
+        locale: None,
     }
 }
 

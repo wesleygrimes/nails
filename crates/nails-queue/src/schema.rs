@@ -16,7 +16,7 @@ use nails::record::with_connection;
 pub(crate) const JOB_ENVELOPE_COLUMNS: &str = "id, job_id, queue, priority, class_name, arguments, attempts, claim_generation, reclaims, \
     exception_executions, continuation, resumptions, metadata, \
     concurrency_key, concurrency_limit, concurrency_duration_secs, concurrency_on_conflict, \
-    semaphore_id, batch_id, callback_batch_id, scheduled_at, created_at";
+    semaphore_id, batch_id, callback_batch_id, locale, scheduled_at, created_at";
 
 /// Shared SQL predicates defining mutually exclusive open job states.
 /// Ranking matches [`crate::ops::JobState`]:
@@ -72,6 +72,7 @@ pub(crate) fn ensure_table() -> Result<()> {
                     batch_id bigint,
                     callback_batch_id bigint,
                     process_id bigint,
+                    locale varchar,
                     scheduled_at {timestamp} NOT NULL,
                     claimed_at {timestamp},
                     finished_at {timestamp},
@@ -102,6 +103,7 @@ pub(crate) fn ensure_table() -> Result<()> {
             ("batch_id", "bigint"),
             ("callback_batch_id", "bigint"),
             ("process_id", "bigint"),
+            ("locale", "varchar"),
         ];
         for (col, spec) in extra_columns {
             if existing.iter().any(|name| name == col) {
@@ -309,6 +311,7 @@ pub(crate) fn row_to_envelope(r: &Row) -> Result<JobEnvelope> {
     let concurrency_on_conflict: Option<String> = r.get("concurrency_on_conflict").unwrap_or(None);
     let batch_id: Option<i64> = r.get("batch_id").unwrap_or(None);
     let callback_batch_id: Option<i64> = r.get("callback_batch_id").unwrap_or(None);
+    let locale: Option<String> = r.get("locale").unwrap_or(None);
 
     let mut envelope = JobEnvelope {
         job_id,
@@ -330,6 +333,7 @@ pub(crate) fn row_to_envelope(r: &Row) -> Result<JobEnvelope> {
         concurrency_duration_secs: concurrency_duration_secs.map(|v| v.max(1) as u64),
         concurrency_on_conflict: concurrency_on_conflict.as_deref().map(|s| OnConflict::parse(Some(s))),
         extensions: BTreeMap::new(),
+        locale,
     };
     if let Some(bid) = batch_id {
         batch::set_envelope_batch_id(&mut envelope, bid);

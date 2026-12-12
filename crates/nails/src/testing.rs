@@ -71,6 +71,7 @@ impl Drop for TestTransaction {
                 let _ = testable.clear_for_test();
             }
             crate::mailer::clear_deliveries();
+            crate::i18n::clear_thread_locale();
             crate::cache::local_cache::clear_all_for_thread();
             PERFORMED_LOG.with(|log| log.borrow_mut().clear());
         }
@@ -814,6 +815,7 @@ impl IntegrationTest {
         self.request("GET", path, vec![], None, None)
     }
 
+    /// `get path, headers: { "Accept-Language" => "es" }`
     pub fn get_with_headers(&mut self, path: &str, headers: &[(&str, &str)]) -> &Response {
         self.request_with_headers("GET", path, vec![], None, None, headers)
     }
@@ -821,7 +823,6 @@ impl IntegrationTest {
     pub fn head(&mut self, path: &str) -> &Response {
         self.request("HEAD", path, vec![], None, None)
     }
-
     /// `post posts_url, params: { post: { title: "x" } }` is
     /// `t.post(&t.path("posts"), &[("post[title]", "x".into())])`.
     pub fn post(&mut self, path: &str, params: &[(&str, String)]) -> &Response {
