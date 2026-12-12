@@ -39,6 +39,11 @@ pub trait Controller: 'static {
     fn rescue_from(_c: &mut Ctx, error: Error) -> Result<Response> {
         Err(error)
     }
+    /// `default_url_options`: merged into every `c.path*`, `c.url_for`, and
+    /// view `*_path` / `*_url` helper for this request (for example `{ "locale": i18n::locale() }`).
+    fn default_url_options(_c: &Ctx) -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
 
     fn index(c: &mut Ctx) -> Result<Response> {
         missing(c)
@@ -74,6 +79,9 @@ fn run_filters<C: Controller>(c: &mut Ctx, action: &dyn Fn(&mut Ctx) -> Result<R
     if let Some(halted) = C::before_action(c)? {
         c.log_lines.push("Filter chain halted as before_action rendered or redirected".into());
         return Ok(halted);
+    }
+    for (k, v) in C::default_url_options(c) {
+        c.default_url_options.entry(k).or_insert(v);
     }
     let response = action(c)?;
     C::after_action(c, response)
@@ -322,6 +330,46 @@ impl Request {
         format!("{protocol}://{}", self.host_with_port().unwrap_or("localhost"))
     }
 
+    /// Parses the `Accept-Language` header into language tags ordered by
+    /// descending `q` weight (for example `"fr-CH, fr;q=0.9, en;q=0.8"` -> `["fr-CH", "fr", "en"]`).
+    pub fn accept_languages(&self) -> Vec<&str> {
+        let Some(header) = self.header("accept-language") else {
+            return Vec::new();
+        };
+        let mut parsed: Vec<(&str, f32, usize)> = header
+            .split(',')
+            .enumerate()
+            .filter_map(|(idx, part)| {
+                let mut pieces = part.split(';');
+                let tag = pieces.next()?.trim();
+                if tag.is_empty() || tag == "*" {
+                    return None;
+                }
+                let q = pieces.find_map(|p| p.trim().strip_prefix("q=").and_then(|v| v.parse::<f32>().ok())).unwrap_or(1.0);
+                (q > 0.0).then_some((tag, q, idx))
+            })
+            .collect();
+        parsed.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+        parsed.into_iter().map(|(tag, _, _)| tag).collect()
+    }
+
+    /// Picks the highest-priority `Accept-Language` tag (exact or primary language
+    /// subtag) present in `I18n.available_locales`, returning its canonical casing.
+    pub fn preferred_locale(&self) -> Option<String> {
+        let available = crate::i18n::available_locales();
+        for tag in self.accept_languages() {
+            if let Some(exact) = available.iter().find(|l| l.eq_ignore_ascii_case(tag)) {
+                return Some(exact.clone());
+            }
+            if let Some((lang, _)) = tag.split_once('-')
+                && let Some(primary) = available.iter().find(|l| l.eq_ignore_ascii_case(lang))
+            {
+                return Some(primary.clone());
+            }
+        }
+        None
+    }
+
     /// `request.protocol` without the `://` suffix (`"http"` or `"https"`).
     pub fn protocol(&self) -> &'static str {
         if self.is_ssl() { "https" } else { "http" }
@@ -390,6 +438,8 @@ pub struct Ctx {
     pub(crate) current: HashMap<TypeId, Box<dyn Any>>,
     /// Validators from `fresh_when`, added to a successful response.
     pub(crate) validators: Vec<(String, String)>,
+    /// Per-request `default_url_options` merged into route helpers.
+    pub(crate) default_url_options: BTreeMap<String, String>,
     /// `Cache-Control` directive set by `expires_in`, `expires_now`, or `http_cache_forever`.
     pub(crate) cache_control: Option<String>,
     /// Controller-wide fragment cache key prefixes (`AbstractController::Caching::Fragments.fragment_cache_key`).
@@ -647,7 +697,7 @@ impl Ctx {
     }
 
     pub fn path_with(&self, name: &str, args: &[String]) -> String {
-        self.app.routes.path(name, args).unwrap_or_else(|e| panic!("{e}"))
+        self.app.routes.path_with_options(name, args, &self.default_url_options).unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// Implicit render: `app/views/{controller}/{action}.html.jinja` in the
@@ -862,6 +912,53 @@ impl Ctx {
         self.redirect_to(to)
     }
 
+    /// Returns the current thread locale (`I18n.locale`).
+    pub fn locale(&self) -> String {
+        crate::i18n::locale()
+    }
+
+    /// Switches the locale for the rest of this request (automatically reset
+    /// when the request finishes by `app::process`'s `LocaleGuard`).
+    pub fn set_locale(&mut self, locale: impl Into<String>) -> Result<()> {
+        crate::i18n::set_locale(locale)
+    }
+
+    /// Sets one `default_url_options` entry for this request (for example `"locale"`).
+    pub fn set_default_url_option(&mut self, key: impl Into<String>, value: impl Into<String>) {
+        self.default_url_options.insert(key.into(), value.into());
+    }
+
+    /// `AbstractController::Translation#t`: supports lazy `.key` lookup
+    /// (`<controller>.<action>.<key>` with implicit fallback `<controller>.<key>`).
+    pub fn t(&self, key: &str) -> String {
+        self.translate(key).resolve()
+    }
+
+    /// Consuming translation builder with controller lazy lookup (`".created"`).
+    pub fn translate<'a>(&self, key: &'a str) -> crate::i18n::Translate<'a> {
+        if let Some(rest) = key.strip_prefix('.') {
+            let ctrl = self.controller_name.replace('/', ".");
+            let full_key = format!("{ctrl}.{}.{rest}", self.action_name);
+            let is_html = crate::i18n::html_safe_key(&full_key);
+            let mut builder = crate::i18n::translate(full_key).default_key(format!("{ctrl}.{rest}"));
+            if is_html {
+                builder = builder.html_escape_vars(true);
+            }
+            builder
+        } else {
+            let mut builder = crate::i18n::translate(key);
+            if crate::i18n::html_safe_key(key) {
+                builder = builder.html_escape_vars(true);
+            }
+            builder
+        }
+    }
+
+    /// `AbstractController::Translation#l`
+    pub fn l<T: crate::i18n::Localizable + ?Sized>(&self, value: &T) -> String {
+        crate::i18n::l(value)
+    }
+
     #[cfg(test)]
     pub(crate) fn csrf_token(&mut self) -> String {
         self.session.csrf_token()
@@ -946,6 +1043,7 @@ mod tests {
             log_lines: Vec::new(),
             current: HashMap::new(),
             validators: Vec::new(),
+            default_url_options: BTreeMap::new(),
             cache_control: None,
             fragment_cache_keys: Vec::new(),
             skip_session: false,

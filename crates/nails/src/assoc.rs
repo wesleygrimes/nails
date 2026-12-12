@@ -183,12 +183,16 @@ impl<O: Model, T: Model> Association<O, T> {
 /// with `raise`, `restrict_with_exception`) association isn't empty.
 #[doc(hidden)]
 pub fn delete_restriction(name: &str, one: bool, raise: bool) -> Error {
-    let name = name.replace('_', " ");
+    let record = name.replace('_', " ");
     if raise {
-        return Error::DeleteRestriction(format!("Cannot delete record because of dependent {name}"));
+        return Error::DeleteRestriction(format!("Cannot delete record because of dependent {record}"));
     }
-    let message =
-        if one { format!("Cannot delete record because a dependent {name} exists") } else { format!("Cannot delete record because dependent {name} exist") };
+    let key = if one {
+        "activerecord.errors.messages.restrict_dependent_destroy.has_one"
+    } else {
+        "activerecord.errors.messages.restrict_dependent_destroy.has_many"
+    };
+    let message = crate::i18n::translate(key).var("record", record).resolve();
     let mut errors = Errors::default();
     errors.add("base", message);
     Error::RecordInvalid(errors)

@@ -222,7 +222,7 @@ fn insert_rows_batch(jobs: &[&JobEnvelope]) -> Result<Vec<i64>> {
 
 fn insert_rows_with_slots(rows: &[(&JobEnvelope, DateTime, Option<i64>, Option<DateTime>)]) -> Result<Vec<i64>> {
     let mut placeholders = Vec::with_capacity(rows.len());
-    let mut binds: Vec<Value> = Vec::with_capacity(rows.len() * 20);
+    let mut binds: Vec<Value> = Vec::with_capacity(rows.len() * 21);
     for &(job, at, semaphore_id, blocked_until) in rows {
         let now = job.enqueued_at.unwrap_or_else(nails::now);
         let args = job.arguments.to_string();
@@ -232,7 +232,7 @@ fn insert_rows_with_slots(rows: &[(&JobEnvelope, DateTime, Option<i64>, Option<D
         let c_limit = job.concurrency_limit.map(i64::from);
         let c_dur = job.concurrency_duration_secs.map(|v| v as i64);
         let c_conflict = job.concurrency_on_conflict.map(|v| v.as_str().to_string());
-        placeholders.push("(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+        placeholders.push("(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
         binds.push(job.job_id.to_value());
         binds.push(job.queue_name.to_value());
         binds.push(job.priority.to_value());
@@ -251,6 +251,7 @@ fn insert_rows_with_slots(rows: &[(&JobEnvelope, DateTime, Option<i64>, Option<D
         binds.push(blocked_until.to_value());
         binds.push(batch::envelope_batch_id(job).to_value());
         binds.push(batch::envelope_callback_batch_id(job).to_value());
+        binds.push(job.locale.to_value());
         binds.push(at.to_value());
         binds.push(now.to_value());
     }
@@ -259,7 +260,7 @@ fn insert_rows_with_slots(rows: &[(&JobEnvelope, DateTime, Option<i64>, Option<D
              job_id, queue, priority, class_name, arguments, attempts, exception_executions,
              continuation, resumptions, metadata,
              concurrency_key, concurrency_limit, concurrency_duration_secs, concurrency_on_conflict,
-             semaphore_id, blocked_until, batch_id, callback_batch_id, scheduled_at, created_at
+             semaphore_id, blocked_until, batch_id, callback_batch_id, locale, scheduled_at, created_at
          )
          VALUES {} RETURNING id",
         placeholders.join(", ")

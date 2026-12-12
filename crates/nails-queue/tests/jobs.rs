@@ -447,7 +447,7 @@ fn legacy_nails_jobs_table_upgrade() {
 
         // Verify all 8 new columns were added.
         let cols = with_connection(|c| c.columns("nails_jobs")).unwrap();
-        for expected in ["job_id", "priority", "claim_generation", "reclaims", "exception_executions", "continuation", "resumptions", "metadata"] {
+        for expected in ["job_id", "priority", "claim_generation", "reclaims", "exception_executions", "continuation", "resumptions", "metadata", "locale"] {
             assert!(cols.iter().any(|c| c == expected), "missing upgraded column {expected}; cols={cols:?}");
         }
 
@@ -687,4 +687,46 @@ fn claim_lost_heartbeat_interrupts_continuation() {
     })
     .unwrap();
     assert_eq!((generation, claimed_still_set, finished), (2, true, false));
+}
+
+// ---------------------------------------------------------------------------
+// Active Job I18n locale persistence through nails_jobs.locale
+// ---------------------------------------------------------------------------
+
+static OBSERVED_DB_JOB_LOCALE: Mutex<Option<(String, String)>> = Mutex::new(None);
+
+#[derive(Serialize, Deserialize)]
+struct LocaleCaptureJob;
+
+impl Job for LocaleCaptureJob {
+    fn perform(&mut self, ctx: &mut JobCtx) -> Result<()> {
+        *OBSERVED_DB_JOB_LOCALE.lock().unwrap() = Some((ctx.locale.clone(), nails::i18n::locale()));
+        Ok(())
+    }
+}
+
+// Rails: ActiveJob::Core#serialize and ActiveJob::ExecutionState#perform_now (locale)
+// https://api.rubyonrails.org/v8.1.0/classes/ActiveJob/Core.html
+#[test]
+fn job_persists_and_restores_i18n_locale_through_database() {
+    let _g = lock_and_reset();
+    *OBSERVED_DB_JOB_LOCALE.lock().unwrap() = None;
+
+    nails::i18n::store_yaml("es:\n  hello: \"hola\"\n").unwrap();
+
+    let mut jobs = Jobs::default();
+    nails_queue::install(&mut jobs);
+    jobs.register::<LocaleCaptureJob>();
+    nails::jobs::install(jobs);
+
+    let id: i64 = nails::i18n::with_locale("es", || LocaleCaptureJob.perform_later()).unwrap().unwrap().provider_job_id().unwrap().parse().unwrap();
+
+    // Verify the SQL row itself stored "es" before the worker runs under default "en".
+    let stored_locale: Option<String> = with_connection(|c| c.query_row("SELECT locale FROM nails_jobs WHERE id = ?", &[id.to_value()])).unwrap();
+    assert_eq!(stored_locale.as_deref(), Some("es"));
+    assert_eq!(nails::i18n::locale(), "en");
+
+    assert_eq!(work_off().unwrap(), 1);
+    assert_eq!(OBSERVED_DB_JOB_LOCALE.lock().unwrap().as_ref(), Some(&("es".to_string(), "es".to_string())));
+    assert_eq!(nails::i18n::locale(), "en");
 }

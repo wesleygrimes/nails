@@ -505,8 +505,21 @@ impl Mail {
         self
     }
 
+    /// Defaults to `<mailer_scope>.<action>.subject` from I18n, then the humanized action name.
     pub fn subject(mut self, subject: impl Into<String>) -> Self {
         self.subject = Some(subject.into());
+        self
+    }
+
+    /// `ActionMailer::Base#default_i18n_subject`: translates `<mailer_scope>.<action>.subject`
+    /// with interpolation variables, falling back to the humanized action name.
+    pub fn default_i18n_subject(mut self, vars: &[(&str, &str)]) -> Self {
+        let template = match &self.body_mode {
+            MailBody::Template { default, path, name } => resolve_template(default, path.as_deref(), name.as_deref()).2,
+            MailBody::Parts { template, .. } => template.clone(),
+            MailBody::Inline(_) => String::new(),
+        };
+        self.subject = Some(i18n_subject_for(&template, vars));
         self
     }
 
@@ -704,13 +717,13 @@ impl Mail {
         let mut text: Option<String> = None;
         let mut custom_parts: Vec<CustomPart> = Vec::new();
         let mut explicit_ct = mail.content_type.clone();
-        let (raw_template, action): (String, String);
+        let (raw_template, subject_template): (String, String);
 
         match &mail.body_mode {
             MailBody::Parts { template, collector } => {
-                let (dir, act, full_template) = resolve_template(template, None, None);
+                let (dir, _, full_template) = resolve_template(template, None, None);
                 raw_template = template.clone();
-                action = act;
+                subject_template = full_template.clone();
                 for c in &collector.parts {
                     let rendered = if let Some(b) = &c.body {
                         b.clone()
@@ -741,7 +754,7 @@ impl Mail {
             }
             MailBody::Inline(body) => {
                 raw_template = String::new();
-                action = String::new();
+                subject_template = String::new();
                 let ct = explicit_ct.clone().unwrap_or_else(|| "text/plain".to_string());
                 match ct.split(';').next().unwrap_or(&ct).trim().to_ascii_lowercase().as_str() {
                     "text/html" => html = Some(body.clone()),
@@ -750,9 +763,9 @@ impl Mail {
                 }
             }
             MailBody::Template { default, path, name } => {
-                let (_, act, full_template) = resolve_template(default, path.as_deref(), name.as_deref());
+                let (_, _, full_template) = resolve_template(default, path.as_deref(), name.as_deref());
                 raw_template = default.clone();
-                action = act;
+                subject_template = full_template.clone();
                 html = crate::view::render_mail_with_layout(&full_template, "html", layout_opt, &mail.locals)?;
                 text = crate::view::render_mail_with_layout(&full_template, "text", layout_opt, &mail.locals)?;
                 if html.is_none() && text.is_none() {
@@ -812,7 +825,7 @@ impl Mail {
             cc: mail.cc,
             bcc: mail.bcc,
             reply_to: mail.reply_to,
-            subject: mail.subject.unwrap_or_else(|| crate::record::humanize(&action)),
+            subject: mail.subject.unwrap_or_else(|| i18n_subject_for(&subject_template, &[])),
             html,
             text,
             date: default_date,
@@ -827,6 +840,19 @@ impl Mail {
             delivery_method: mail.delivery_method,
         })
     }
+}
+
+fn i18n_subject_for(template: &str, vars: &[(&str, &str)]) -> String {
+    if template.is_empty() {
+        return String::new();
+    }
+    let (mailer, action) = template.rsplit_once('/').unwrap_or(("", template));
+    let scope = if mailer.is_empty() { action.to_string() } else { format!("{}.{action}", mailer.replace('/', ".")) };
+    let mut builder = crate::i18n::translate("subject").scope(scope).default_text(crate::record::humanize(action));
+    for (k, v) in vars {
+        builder = builder.var(*k, *v);
+    }
+    builder.resolve()
 }
 
 fn resolve_template(default: &str, path: Option<&str>, name: Option<&str>) -> (String, String, String) {

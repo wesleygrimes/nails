@@ -20,6 +20,7 @@ pub mod cookies;
 pub mod credentials;
 pub mod db;
 pub mod error;
+pub mod i18n;
 pub mod jobs;
 pub mod mailbox;
 pub mod mailer;
@@ -47,6 +48,7 @@ pub use cache::{Cache, CacheError, CacheKey, CacheOptions, FileStore, MemoryStor
 pub use controller::{CacheControl, CacheVisibility, Controller, Ctx, Disposition, HasCurrent, Request, Response};
 pub use credentials::credentials;
 pub use error::{Error, Result};
+pub use i18n::{I18n, I18nError};
 pub use jobs::{Backoff, ConcurrencyLimit, EnqueueCtx, EnqueuedJob, Job, JobCtx, JobError, Jobs, OnConflict, OnError, RecordRef, RetryPolicy};
 pub use mailbox::{
     ActionMailbox, All as AllInbound, InboundEmail, InboundEmailStatus, InboundMailBuilder, IncinerationJob, Ingress, Mailbox, MailboxCtx, MailboxError,
@@ -133,11 +135,11 @@ pub mod prelude {
     pub use crate::{
         ActionData, ActionMailbox, Association, Backoff, Broadcastable, Cable, CableError, Cache, CacheControl, CacheError, CacheKey, CacheOptions,
         CacheVisibility, Callbacks, Channel, ChannelCtx, CollectionCacheKey, CommandNext, Comparison, ConcurrencyLimit, Connection, ConnectionCtx, Controller,
-        Ctx, Date, DateTime, Decimal, Disposition, EnqueueCtx, EnqueuedJob, Error, Errors, FileStore, GeneratesTokenFor, HasCurrent, InboundEmail,
-        InboundEmailStatus, InboundMailBuilder, Ingress, Job, JobCtx, JobError, Json, Loaded, Mail, MailError, Mailbox, MailboxCtx, MailboxError, Mailer,
-        MailerCtx, MemoryStore, MessageDelivery, Model, NullStore, Numericality, OnConflict, OnError, OptionalRecord, Params, ParsedMail, PeriodicTimer,
-        RecordRef, Relation, Response, Result, RetryPolicy, Routes, Storage, StorageError, Store, StoreOptions, ToParam, TurboBroadcast, TurboStreams,
-        UploadedFile, Validations, WriteOptions, context, dom_id, dom_id_with, json, transaction,
+        Ctx, Date, DateTime, Decimal, Disposition, EnqueueCtx, EnqueuedJob, Error, Errors, FileStore, GeneratesTokenFor, HasCurrent, I18n, I18nError,
+        InboundEmail, InboundEmailStatus, InboundMailBuilder, Ingress, Job, JobCtx, JobError, Json, Loaded, Mail, MailError, Mailbox, MailboxCtx, MailboxError,
+        Mailer, MailerCtx, MemoryStore, MessageDelivery, Model, NullStore, Numericality, OnConflict, OnError, OptionalRecord, Params, ParsedMail,
+        PeriodicTimer, RecordRef, Relation, Response, Result, RetryPolicy, Routes, Storage, StorageError, Store, StoreOptions, ToParam, TurboBroadcast,
+        TurboStreams, UploadedFile, Validations, WriteOptions, context, dom_id, dom_id_with, json, transaction,
     };
 }
 

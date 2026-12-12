@@ -636,6 +636,7 @@ impl<'a> ExecContext<'a> {
             crate::log(format!("{} Resuming {name} (Job ID: {}) {}", self.tag, self.envelope.job_id, self.ctx.continuation.description()));
         }
 
+        let _locale_guard = crate::i18n::enter_locale(self.envelope.locale.as_deref());
         let run = catch_unwind(AssertUnwindSafe(|| run_with_middleware(self.middleware, &mut self.ctx, |ctx| run_job_callbacks(&mut job, ctx))));
 
         match run {
@@ -809,6 +810,7 @@ fn execute_typed<J: Job>(
     let job: J = match catch_unwind(AssertUnwindSafe(|| serde_json::from_value(exec.envelope.arguments.clone()))) {
         Ok(Ok(job)) => job,
         Ok(Err(e)) => {
+            let _locale_guard = crate::i18n::enter_locale(exec.envelope.locale.as_deref());
             let err = Error::Job(JobError::Deserialization(format!("could not deserialize {name}: {e}")));
             return match catch_unwind(AssertUnwindSafe(|| J::on_deserialization_error(&exec.ctx, &err))) {
                 Ok(OnError::Discard) => {

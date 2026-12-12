@@ -512,11 +512,19 @@ pub(crate) fn filter_json(value: &mut serde_json::Value) {
     }
 }
 
+pub(crate) const DEFAULT_FROM_PARAM_INVALID: &str = "is invalid";
+
 /// Type casting from a form string into a model attribute, the job
 /// `ActiveModel::Type` does in Rails.
 pub trait FromParam: Sized {
     /// The validation error when a value doesn't cast.
-    const INVALID: &'static str = "is invalid";
+    const INVALID: &'static str = DEFAULT_FROM_PARAM_INVALID;
+    /// Optional `errors.messages.<key>` I18n error key when a value doesn't cast.
+    ///
+    /// When `None`, implementations that keep the default [`Self::INVALID`]
+    /// translate `"invalid"`, while custom implementations that override
+    /// [`Self::INVALID`] preserve their literal message.
+    const INVALID_KEY: Option<&'static str> = None;
 
     fn from_param(value: &str) -> Option<Self>;
 }
@@ -531,6 +539,7 @@ macro_rules! from_param_parse {
     ($($t:ty),*) => {$(
         impl FromParam for $t {
             const INVALID: &'static str = "is not a number";
+            const INVALID_KEY: Option<&'static str> = Some("not_a_number");
 
             fn from_param(value: &str) -> Option<Self> { value.trim().parse().ok() }
         }
@@ -562,6 +571,7 @@ impl FromParam for Date {
 
 impl<T: FromParam> FromParam for Option<T> {
     const INVALID: &'static str = T::INVALID;
+    const INVALID_KEY: Option<&'static str> = T::INVALID_KEY;
 
     fn from_param(value: &str) -> Option<Self> {
         if value.trim().is_empty() { Some(None) } else { T::from_param(value).map(Some) }

@@ -874,18 +874,17 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         let field = &a.field;
         let name = field.to_string();
         let attr = name.strip_suffix("_id").unwrap_or(&name).to_string();
-        let message = "must exist";
         let Some(model) = &a.model else {
             let type_field = format_ident!("{}_type", attr);
             return quote! {
                 if !::nails::record::polymorphic_record_exists(&self.#type_field, self.#field) {
-                    errors.add(#attr, #message);
+                    errors.add_key(#attr, "required", &[]);
                 }
             };
         };
         quote! {
             if !<#model as ::nails::Model>::exists(self.#field).unwrap_or(false) {
-                errors.add(#attr, #message);
+                errors.add_key(#attr, "required", &[]);
             }
         }
     });
@@ -901,11 +900,11 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let secure_password_checks = has_secure_password.then(|| {
         quote! {
             if self.password_digest.is_empty() {
-                errors.add("password", "can't be blank");
+                errors.add_key("password", "blank", &[]);
             }
             if let Some(password) = &self.password {
                 if password.len() > ::nails::secure_password::MAX_PASSWORD_BYTES {
-                    errors.add("password", format!("is too long (maximum is {} bytes)", ::nails::secure_password::MAX_PASSWORD_BYTES));
+                    errors.add_key("password", "password_too_long", &[("count", ::nails::secure_password::MAX_PASSWORD_BYTES.into())]);
                 }
                 errors.validates_confirmation_of("password", password, self.password_confirmation.as_deref());
             }

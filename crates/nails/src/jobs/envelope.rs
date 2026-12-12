@@ -186,6 +186,9 @@ pub struct JobEnvelope {
     /// Adapter-owned correlation/extension fields (kept separate from user-mutable `metadata`).
     #[serde(default)]
     pub extensions: BTreeMap<String, String>,
+    /// `I18n.locale` active when the job was enqueued (restored during `perform`).
+    #[serde(default)]
+    pub locale: Option<String>,
 }
 
 impl JobEnvelope {
@@ -218,6 +221,7 @@ impl JobEnvelope {
             concurrency_duration_secs,
             concurrency_on_conflict,
             extensions: BTreeMap::new(),
+            locale: Some(crate::i18n::locale()),
         })
     }
 }
@@ -286,6 +290,7 @@ pub struct JobCtx {
     pub resumptions: u32,
     pub enqueued_at: Option<DateTime>,
     pub scheduled_at: Option<DateTime>,
+    pub locale: String,
     pub metadata: BTreeMap<String, String>,
     extensions: BTreeMap<String, String>,
     pub(crate) exception_executions: BTreeMap<String, u32>,
@@ -308,6 +313,7 @@ impl JobCtx {
             resumptions: envelope.resumptions,
             enqueued_at: envelope.enqueued_at,
             scheduled_at: envelope.scheduled_at,
+            locale: envelope.locale.clone().unwrap_or_else(crate::i18n::default_locale),
             metadata: envelope.metadata.clone(),
             extensions: envelope.extensions.clone(),
             exception_executions: envelope.exception_executions.clone(),
@@ -361,6 +367,7 @@ impl JobCtx {
             concurrency_duration_secs: None,
             concurrency_on_conflict: None,
             extensions: self.extensions.clone(),
+            locale: Some(self.locale.clone()),
         }
     }
 
