@@ -271,6 +271,10 @@ fn postgres() {
     assert_eq!(nails::rate_limit::hit("sessions#create:1.2.3.4", minute).unwrap(), 2);
 
     // Action Mailbox table (bytea raw_email, uniqueness index dedup, status transitions, destroy).
+    // Disable incineration because this raw-connection test uses InlineAdapter (no delayed jobs).
+    nails::mailbox::configure(|m| {
+        m.incinerate(false);
+    });
     let raw = b"From: pg@example.com\r\nTo: support@example.com\r\nMessage-ID: <pg-1@example.com>\r\nSubject: PG\r\n\r\nHello PG";
     let mut email =
         nails::mailbox::InboundEmail::create_and_extract_message_id_with_status(raw, nails::mailbox::InboundEmailStatus::Processing).unwrap().unwrap();
@@ -288,6 +292,7 @@ fn postgres() {
     assert!(nails::mailbox::InboundEmail::find(email.id).unwrap().is_delivered());
     email.destroy().unwrap();
     assert!(nails::mailbox::InboundEmail::find(email.id).is_err());
+    nails::mailbox::reset_config();
 
     // Rollback and the schema dump.
     migration::rollback(&migrations(), 1).unwrap();

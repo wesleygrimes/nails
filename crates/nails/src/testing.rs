@@ -68,18 +68,18 @@ impl TestTransaction {
 impl Drop for TestTransaction {
     fn drop(&mut self) {
         if self.open {
-            // Clear thread-scoped broadcasts BEFORE decrementing IN_TEST_TRANSACTION so
-            // `TestAdapter::bucket_key()` targets this thread's bucket rather than the shared bucket.
+            // Clear thread-scoped broadcasts and mail deliveries BEFORE decrementing
+            // IN_TEST_TRANSACTION so each thread clears only its own bucket.
             let prev = IN_TEST_TRANSACTION.get();
             if prev <= 1 {
                 crate::cable::testing::clear_broadcasts();
+                crate::mailer::clear_deliveries();
             }
             IN_TEST_TRANSACTION.set(prev.saturating_sub(1));
             let _ = with_connection(super::db::Connection::rollback);
             if let Some(testable) = crate::jobs::active_adapter().as_testable() {
                 let _ = testable.clear_for_test();
             }
-            crate::mailer::clear_deliveries();
             crate::i18n::clear_thread_locale();
             crate::cache::local_cache::clear_all_for_thread();
             PERFORMED_LOG.with(|log| log.borrow_mut().clear());

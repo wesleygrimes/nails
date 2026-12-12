@@ -6,7 +6,8 @@ use std::fmt;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::thread::{self, ThreadId};
 use std::time::Instant;
 
 use lettre::Transport;
@@ -182,7 +183,17 @@ impl DeliveryConfig {
 }
 
 static DELIVERY_CONFIG: RwLock<Option<DeliveryConfig>> = RwLock::new(None);
-static DELIVERIES: Mutex<Vec<Message>> = Mutex::new(Vec::new());
+// Keyed by thread inside a `TestTransaction` so parallel tests never clear each other's
+// deliveries, while sharing the `None` bucket across threads for system tests.
+static DELIVERIES: OnceLock<Mutex<HashMap<Option<ThreadId>, Vec<Message>>>> = OnceLock::new();
+
+fn delivery_bucket_key() -> Option<ThreadId> {
+    crate::testing::in_test_transaction().then(|| thread::current().id())
+}
+
+fn deliveries_map() -> &'static Mutex<HashMap<Option<ThreadId>, Vec<Message>>> {
+    DELIVERIES.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 pub(crate) fn delivery_config() -> DeliveryConfig {
     DELIVERY_CONFIG.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone().unwrap_or_default()
@@ -198,12 +209,14 @@ pub(crate) fn reset_delivery_config() {
 
 /// Messages captured in test mode (`ActionMailer::Base.deliveries`).
 pub fn deliveries() -> Vec<Message> {
-    DELIVERIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    let key = delivery_bucket_key();
+    deliveries_map().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key).cloned().unwrap_or_default()
 }
 
 /// Clears captured test deliveries (`ActionMailer::Base.deliveries.clear`).
 pub fn clear_deliveries() {
-    DELIVERIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    let key = delivery_bucket_key();
+    deliveries_map().lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key);
 }
 
 impl Mail {
@@ -285,7 +298,8 @@ fn dispatch_transport(cfg: &DeliveryConfig, method: &str, message: &Message) -> 
     }
     match key.as_str() {
         "test" => {
-            DELIVERIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(message.clone());
+            let bucket = delivery_bucket_key();
+            deliveries_map().lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(bucket).or_default().push(message.clone());
             Ok(())
         }
         "file" => deliver_via_file(cfg, message),

@@ -521,4 +521,18 @@ fn test_previews_and_downloads_and_helpers() {
     let dbg = format!("{smtp:?}");
     assert!(!dbg.contains("top-secret-smtp"), "{dbg}");
     assert!(dbg.contains("[REDACTED]"), "{dbg}");
+
+    // Deliveries inside a TestTransaction are isolated per thread so parallel tests
+    // cannot wipe out each other's captured mail on teardown.
+    nails::mailer::clear_deliveries();
+    Mail::inline_body("mine").to("ada@example.com").subject("Thread A").deliver_now().unwrap();
+    assert_eq!(deliveries().len(), 1);
+    std::thread::spawn(|| {
+        assert!(deliveries().is_empty());
+        nails::mailer::clear_deliveries();
+    })
+    .join()
+    .unwrap();
+    assert_eq!(deliveries().len(), 1);
+    assert_eq!(deliveries()[0].subject, "Thread A");
 }
