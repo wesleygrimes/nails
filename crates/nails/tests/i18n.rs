@@ -35,6 +35,7 @@ fn create_books(m: &mut Schema) {
 }
 
 static OBSERVED_JOB_LOCALE: Mutex<Option<(String, String)>> = Mutex::new(None);
+static OBSERVED_ERROR_LOCALES: Mutex<Vec<(&'static str, String, String, String)>> = Mutex::new(Vec::new());
 
 #[derive(Serialize, Deserialize)]
 struct RecordLocaleJob {
@@ -46,6 +47,48 @@ impl Job for RecordLocaleJob {
         let mut guard = OBSERVED_JOB_LOCALE.lock().unwrap();
         *guard = Some((ctx.locale.clone(), i18n::t(&self.key)));
         Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct FailingLocaleJob {
+    key: String,
+}
+
+impl Job for FailingLocaleJob {
+    fn perform(&mut self, _ctx: &mut JobCtx) -> Result<()> {
+        Err(Error::Other("boom".into()))
+    }
+
+    fn on_error(&self, ctx: &JobCtx, _error: &Error) -> OnError {
+        OBSERVED_ERROR_LOCALES.lock().unwrap().push(("on_error", ctx.locale.clone(), i18n::locale(), i18n::t(&self.key)));
+        OnError::Discard
+    }
+
+    fn after_discard(&self, ctx: &JobCtx, _error: &Error) {
+        OBSERVED_ERROR_LOCALES.lock().unwrap().push(("after_discard", ctx.locale.clone(), i18n::locale(), i18n::t(&self.key)));
+    }
+}
+
+#[derive(Debug, Default)]
+struct LegacyCode;
+
+impl nails::params::FromParam for LegacyCode {
+    const INVALID: &'static str = "must be a valid code";
+
+    fn from_param(value: &str) -> Option<Self> {
+        value.starts_with("CODE-").then_some(Self)
+    }
+}
+
+#[derive(Debug, Default)]
+struct LocalizedCode;
+
+impl nails::params::FromParam for LocalizedCode {
+    const INVALID_KEY: Option<&'static str> = Some("invalid_code");
+
+    fn from_param(value: &str) -> Option<Self> {
+        value.starts_with("CODE-").then_some(Self)
     }
 }
 
@@ -120,6 +163,7 @@ fn application() -> nails::Application {
         .routes(draw_routes)
         .jobs(|j| {
             j.register::<RecordLocaleJob>();
+            j.register::<FailingLocaleJob>();
         })
         .migrations(vec![Migration::new("1", "CreateBooks", create_books)])
 }
@@ -171,6 +215,15 @@ en:
           attributes:
             title:
               blank: "must be provided for every %{model}"
+        order:
+          attributes:
+            quantity:
+              greater_than:
+                one: "must be greater than %{count} item"
+                other: "must be greater than %{count} items"
+  errors:
+    messages:
+      invalid_code: "is not a recognized code"
 "#,
     )
     .unwrap();
@@ -203,6 +256,8 @@ es:
     format: "%{attribute}: %{message}"
     messages:
       blank: "no puede estar en blanco"
+      invalid_code: "no es un código válido"
+      not_a_number: "no es un número"
       too_short:
         one: "es demasiado corto (mínimo 1 carácter)"
         other: "es demasiado corto (mínimo %{count} caracteres)"
@@ -381,4 +436,52 @@ pt:
     assert_eq!(perform_enqueued_jobs(), 1);
     assert_eq!(OBSERVED_JOB_LOCALE.lock().unwrap().as_ref(), Some(&("es".to_string(), "¡Hola mundo!".to_string())));
     assert_eq!(i18n::locale(), "en");
+
+    // --- Active Job: locale stays set through on_error and after_discard ---
+    OBSERVED_ERROR_LOCALES.lock().unwrap().clear();
+    i18n::with_locale("es", || FailingLocaleJob { key: "hello".into() }.perform_later()).unwrap().unwrap();
+    assert_eq!(i18n::locale(), "en");
+    assert_eq!(perform_enqueued_jobs(), 1);
+    assert_eq!(
+        *OBSERVED_ERROR_LOCALES.lock().unwrap(),
+        vec![
+            ("on_error", "es".to_string(), "es".to_string(), "¡Hola mundo!".to_string()),
+            ("after_discard", "es".to_string(), "es".to_string(), "¡Hola mundo!".to_string()),
+        ]
+    );
+    assert_eq!(i18n::locale(), "en");
+
+    // --- Numericality keeps numeric `count` for pluralized error translations ---
+    let mut order_errors_one = Errors::for_model("order");
+    order_errors_one.validates_numericality_of("quantity", &0i64, Numericality { greater_than: Some(1.0), ..Default::default() });
+    assert_eq!(order_errors_one.on("quantity"), vec!["must be greater than 1 item"]);
+
+    let mut order_errors_other = Errors::for_model("order");
+    order_errors_other.validates_numericality_of("quantity", &0i64, Numericality { greater_than: Some(2.0), ..Default::default() });
+    assert_eq!(order_errors_other.on("quantity"), vec!["must be greater than 2 items"]);
+
+    // --- FromParam::INVALID preserved when custom type does not opt into INVALID_KEY ---
+    let mut raw = nails::record::RawAttributes::default();
+    let mut code = LegacyCode;
+    let mut opt_code: Option<LegacyCode> = None;
+    let mut localized_code = LocalizedCode;
+    let mut num = 0i64;
+    raw.cast(&mut code, "code", "bad");
+    raw.cast(&mut opt_code, "opt_code", "bad");
+    raw.cast(&mut localized_code, "localized_code", "bad");
+    raw.cast(&mut num, "num", "not-a-num");
+    let mut cast_errors = Errors::default();
+    raw.validate(&mut cast_errors);
+    assert_eq!(cast_errors.on("code"), vec!["must be a valid code"]);
+    assert_eq!(cast_errors.on("opt_code"), vec!["must be a valid code"]);
+    assert_eq!(cast_errors.on("localized_code"), vec!["is not a recognized code"]);
+    assert_eq!(cast_errors.on("num"), vec!["is not a number"]);
+    i18n::with_locale("es", || {
+        let mut es_errors = Errors::default();
+        raw.validate(&mut es_errors);
+        assert_eq!(es_errors.on("code"), vec!["must be a valid code"]);
+        assert_eq!(es_errors.on("localized_code"), vec!["no es un código válido"]);
+        assert_eq!(es_errors.on("num"), vec!["no es un número"]);
+    })
+    .unwrap();
 }

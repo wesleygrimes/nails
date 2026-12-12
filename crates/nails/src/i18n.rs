@@ -307,6 +307,15 @@ pub(crate) fn reset_guard() -> LocaleGuard {
     LocaleGuard { previous }
 }
 
+/// Switches the active thread locale to `locale` (when available, otherwise
+/// `default_locale`) until the returned [`LocaleGuard`] drops.
+pub(crate) fn enter_locale(locale: Option<&str>) -> LocaleGuard {
+    let store = current_store();
+    let target = locale.filter(|l| store.locale_available(l)).map_or_else(|| store.config.default_locale.clone(), ToString::to_string);
+    let previous = CURRENT_LOCALE.with(|cell| cell.borrow_mut().replace(target));
+    LocaleGuard { previous }
+}
+
 /// Resets this thread's locale back to `default_locale`.
 pub(crate) fn clear_thread_locale() {
     CURRENT_LOCALE.with(|cell| *cell.borrow_mut() = None);

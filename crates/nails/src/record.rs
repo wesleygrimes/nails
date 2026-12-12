@@ -2046,11 +2046,17 @@ impl<M: Model> Default for Relation<M> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CastError {
+    Key(&'static str),
+    Message(&'static str),
+}
+
 /// Form input that failed to type-cast, by attribute, kept so validation can
 /// reject it and forms can show it again (Rails' `*_before_type_cast`).
 /// `#[nails::model]` adds one to every model.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RawAttributes(BTreeMap<String, (String, &'static str)>);
+pub struct RawAttributes(BTreeMap<String, (String, CastError)>);
 
 impl RawAttributes {
     /// Assigns `value` cast to `T`; when it doesn't cast, resets the
@@ -2061,13 +2067,23 @@ impl RawAttributes {
             self.0.remove(name);
         } else {
             *attribute = T::default();
-            self.0.insert(name.to_string(), (value.to_string(), T::INVALID_KEY));
+            let err = if let Some(key) = T::INVALID_KEY {
+                CastError::Key(key)
+            } else if T::INVALID != crate::params::DEFAULT_FROM_PARAM_INVALID {
+                CastError::Message(T::INVALID)
+            } else {
+                CastError::Key("invalid")
+            };
+            self.0.insert(name.to_string(), (value.to_string(), err));
         }
     }
 
     pub fn validate(&self, errors: &mut Errors) {
-        for (name, (_, key)) in &self.0 {
-            errors.add_key(name, key, &[]);
+        for (name, (_, err)) in &self.0 {
+            match err {
+                CastError::Key(key) => errors.add_key(name, key, &[]),
+                CastError::Message(message) => errors.add(name, *message),
+            }
         }
     }
 
@@ -2280,28 +2296,38 @@ impl Errors {
             equal_to: options.equal_to,
             other_than: options.other_than,
         };
-        self.validates_comparison_of(attribute, &number, bounds);
+        self.validates_comparison_with(attribute, &number, bounds, |count| (*count).into());
     }
 
     /// `validates :ends_at, comparison: { greater_than: starts_at }`
     pub fn validates_comparison_of<T: PartialOrd + Display>(&mut self, attribute: &str, value: &T, options: Comparison<T>) {
+        self.validates_comparison_with(attribute, value, options, |count| count.to_string().into());
+    }
+
+    fn validates_comparison_with<T: PartialOrd>(
+        &mut self,
+        attribute: &str,
+        value: &T,
+        options: Comparison<T>,
+        mut to_arg: impl FnMut(&T) -> crate::i18n::ArgValue,
+    ) {
         if let Some(count) = options.greater_than.filter(|count| value <= count) {
-            self.add_key(attribute, "greater_than", &[("count", count.to_string().into())]);
+            self.add_key(attribute, "greater_than", &[("count", to_arg(&count))]);
         }
         if let Some(count) = options.greater_than_or_equal_to.filter(|count| value < count) {
-            self.add_key(attribute, "greater_than_or_equal_to", &[("count", count.to_string().into())]);
+            self.add_key(attribute, "greater_than_or_equal_to", &[("count", to_arg(&count))]);
         }
         if let Some(count) = options.less_than.filter(|count| value >= count) {
-            self.add_key(attribute, "less_than", &[("count", count.to_string().into())]);
+            self.add_key(attribute, "less_than", &[("count", to_arg(&count))]);
         }
         if let Some(count) = options.less_than_or_equal_to.filter(|count| value > count) {
-            self.add_key(attribute, "less_than_or_equal_to", &[("count", count.to_string().into())]);
+            self.add_key(attribute, "less_than_or_equal_to", &[("count", to_arg(&count))]);
         }
         if let Some(count) = options.equal_to.filter(|count| value != count) {
-            self.add_key(attribute, "equal_to", &[("count", count.to_string().into())]);
+            self.add_key(attribute, "equal_to", &[("count", to_arg(&count))]);
         }
         if let Some(count) = options.other_than.filter(|count| value == count) {
-            self.add_key(attribute, "other_than", &[("count", count.to_string().into())]);
+            self.add_key(attribute, "other_than", &[("count", to_arg(&count))]);
         }
     }
 

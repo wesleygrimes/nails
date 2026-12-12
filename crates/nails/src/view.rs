@@ -131,21 +131,10 @@ const VIEW_REQUEST: &str = "__nails_view_request";
 
 impl ViewRequest {
     fn value(host: String, token: String) -> Value {
-        Value::from_object(Self {
-            host,
-            token: Some(token),
-            default_url_options: BTreeMap::new(),
-            fragment_cache_keys: Vec::new(),
-            state: Mutex::default(),
-        })
+        Value::from_object(Self { host, token: Some(token), default_url_options: BTreeMap::new(), fragment_cache_keys: Vec::new(), state: Mutex::default() })
     }
 
-    fn new_lazy(
-        host: String,
-        existing_token: Option<String>,
-        default_url_options: BTreeMap<String, String>,
-        fragment_cache_keys: Vec<String>,
-    ) -> Arc<Self> {
+    fn new_lazy(host: String, existing_token: Option<String>, default_url_options: BTreeMap<String, String>, fragment_cache_keys: Vec<String>) -> Arc<Self> {
         Arc::new(Self { host, token: existing_token, default_url_options, fragment_cache_keys, state: Mutex::default() })
     }
 

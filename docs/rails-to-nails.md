@@ -193,7 +193,7 @@ When a gap closes, update its row in the same pull request.
 | `index.es.html.erb` localized templates | `index.es.html.jinja` (checked across fallback locales before `index.html.jinja`; works for pages, layouts, partials and mailers) |
 | `User.model_name.human`, `User.human_attribute_name(:login)` | `User::human_model_name()`, `User::human_attribute_name("login")`, plus 5-level `activerecord.errors.*` validation cascade and `errors.format` |
 | `default_i18n_subject(user:)` in Action Mailer | `Mail::default_i18n_subject(&[("user", &name)])` (automatic `<mailer>.<action>.subject` lookup when no subject is set) |
-| `ActiveJob` locale preservation | `JobEnvelope::locale` captured on enqueue, restored via `with_locale` during `perform` (persisted by `nails-queue`) |
+| `ActiveJob` locale preservation | `JobEnvelope::locale` captured on enqueue, restored during `perform`, `on_error`, and `after_discard` (persisted by `nails-queue`) |
 
 ## Caching and Solid Cache
 

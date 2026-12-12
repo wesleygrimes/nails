@@ -156,8 +156,9 @@ impl Route {
         let mut params_left = self.segments.iter().filter(|s| matches!(s, Segment::Param(_) | Segment::Glob(_))).count();
         let mut next_arg = |name: &str, sigil: char| -> std::result::Result<String, String> {
             params_left -= 1;
+            let opt = remaining_opts.remove(name);
             if positional_left <= params_left
-                && let Some(opt) = remaining_opts.remove(name)
+                && let Some(opt) = opt
             {
                 return Ok(opt);
             }
@@ -832,5 +833,22 @@ admin_post_comments GET  /admin/posts/:post_id/comments(.:format)     admin/comm
 
         let m = r.recognize_with_format("GET", "/files/data.json").unwrap();
         assert_eq!((m.route.pattern.as_str(), m.params, m.format.as_deref()), ("/files/*path", vec![("path".into(), "data.json".into())], None));
+    }
+
+    // Rails: ActionDispatch::Routing::RouteSet default_url_options
+    // https://guides.rubyonrails.org/v8.1/i18n.html#setting-the-locale-from-url-params
+    #[test]
+    fn path_with_options_drops_default_when_positional_arg_fills_segment() {
+        let mut r = Routes::new();
+        r.get("/:locale/books/:id", PostsController::show).as_("localized_book");
+        r.get("/books/:id", PostsController::show).as_("book");
+
+        let locale_en = std::collections::BTreeMap::from([("locale".into(), "en".into())]);
+        assert_eq!(r.path_with_options("localized_book", &["es".into(), "42".into()], &locale_en).as_deref(), Ok("/es/books/42"));
+        assert_eq!(r.path_with_options("localized_book", &["42".into()], &locale_en).as_deref(), Ok("/en/books/42"));
+
+        let with_extra = std::collections::BTreeMap::from([("locale".into(), "en".into()), ("tab".into(), "reviews".into())]);
+        assert_eq!(r.path_with_options("localized_book", &["es".into(), "42".into()], &with_extra).as_deref(), Ok("/es/books/42?tab=reviews"));
+        assert_eq!(r.path_with_options("book", &["42".into()], &locale_en).as_deref(), Ok("/books/42?locale=en"));
     }
 }
